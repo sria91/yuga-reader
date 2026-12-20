@@ -106,6 +106,10 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: android-actions/setup-android@v3
+        with:
+          # The default also requests the legacy `tools` package, which no
+          # longer exists in Google's repository and makes sdkmanager fail.
+          packages: platform-tools
       - name: Install Android NDK
         run: |
           sdkmanager "ndk;${NDK_VERSION}"
