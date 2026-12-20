@@ -42,11 +42,22 @@ pnpm lint && pnpm typecheck
 cargo clippy --workspace --all-targets
 ```
 
-Mobile (first time):
+## Mobile
+
+The generated projects live in `apps/app/src-tauri/gen/android` and `gen/apple` and are committed.
+
+**Android:** Android SDK, NDK 30 (`sdkmanager "ndk;30.0.16248370"`) and JDK 17+.
 
 ```bash
-pnpm --filter @yuga/app tauri android init
-pnpm --filter @yuga/app tauri ios init
-pnpm --filter @yuga/app tauri android dev
-pnpm --filter @yuga/app tauri ios dev
+export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+pnpm --filter @yuga/app tauri android dev          # emulator or USB device
+pnpm --filter @yuga/app tauri android build --debug --apk
+```
+
+**iOS:** Xcode with the iOS platform installed (`xcodebuild -downloadPlatform iOS`), plus
+`brew install xcodegen cocoapods`. Device builds need `APPLE_DEVELOPMENT_TEAM` set.
+
+```bash
+pnpm --filter @yuga/app tauri ios dev              # simulator
+pnpm --filter @yuga/app tauri ios build --debug --target aarch64-sim
 ```
