@@ -1,0 +1,15 @@
+node_modules/
+dist/
+target/
+coverage/
+playwright-report/
+test-results/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+# Tauri generated
+apps/app/src-tauri/gen/schemas/
+# wasm-pack output
+crates/core-wasm/pkg/

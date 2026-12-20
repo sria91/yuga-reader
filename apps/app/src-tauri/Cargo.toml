@@ -1,0 +1,23 @@
+[package]
+name = "yuga-app"
+description = "Tauri shell for Yuga Reader (desktop + mobile)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# `_lib` suffix avoids a name clash with the binary on Windows (cargo#8519).
+name = "yuga_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = "2.8.1"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+tauri = "2.13.1"
+yuga-core = { path = "../../../crates/core" }
