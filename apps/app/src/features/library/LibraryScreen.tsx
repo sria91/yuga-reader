@@ -6,7 +6,7 @@ export function LibraryScreen() {
   const { data: info } = useQuery({ queryKey: ['platform-info'], queryFn: () => platform.info() });
 
   return (
-    <div className="flex min-h-screen flex-col bg-stone-50 text-stone-900 dark:bg-stone-900 dark:text-stone-100">
+    <div className="flex min-h-dvh flex-col bg-stone-50 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-stone-900 dark:bg-stone-900 dark:text-stone-100">
       <header className="flex items-center justify-between border-b border-stone-200 px-6 py-4 dark:border-stone-700">
         <h1 className="text-xl font-semibold">Library</h1>
         <button
