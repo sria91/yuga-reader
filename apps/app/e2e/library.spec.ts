@@ -22,7 +22,12 @@ test('imports an EPUB and keeps it after reload', async ({ page }) => {
   await expect(page.getByRole('status')).toHaveText('Imported 1 book.');
   const book = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
   await expect(book.getByText('Ada Example')).toBeVisible();
+  // The book's 60x90 PNG cover is stored as a JPEG thumbnail (never upscaled).
   await expect(book.locator('img')).toHaveJSProperty('naturalWidth', 60);
+  const coverType = await book
+    .locator('img')
+    .evaluate(async (img: HTMLImageElement) => (await (await fetch(img.src)).blob()).type);
+  expect(coverType).toBe('image/jpeg');
 
   await page.getByTestId('import-input').setInputFiles(corpus('core/synthetic-epub3.epub'));
   await expect(page.getByRole('status')).toHaveText('1 already in your library.');

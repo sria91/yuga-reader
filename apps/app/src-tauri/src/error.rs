@@ -9,6 +9,8 @@ pub enum CommandError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Epub(#[from] yuga_core::EpubError),
+    #[error(transparent)]
+    Thumbnail(#[from] yuga_core::ThumbnailError),
     #[error("{0}")]
     Invalid(String),
 }

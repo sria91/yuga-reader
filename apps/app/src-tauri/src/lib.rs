@@ -44,6 +44,7 @@ pub fn run() {
             platform_info,
             core_cmds::core_inspect,
             core_cmds::core_extract_cover,
+            core_cmds::core_thumbnail,
             db::db_select,
             db::db_execute,
             db::db_batch,

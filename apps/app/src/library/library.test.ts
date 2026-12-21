@@ -1,9 +1,10 @@
 import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it } from 'vitest';
-import { createFakePlatform, fakeFile } from '../test/fakePlatform.ts';
+import { createFakePlatform, fakeFile, fakeThumbnail } from '../test/fakePlatform.ts';
 import { createLibrary, sortTitle, titleFromFileName } from './library.ts';
 
 const COVER = new Uint8Array([0xff, 0xd8, 1, 2]);
+const SVG_COVER = new TextEncoder().encode('<svg/>');
 
 const BOOKS = {
   pride: {
@@ -22,6 +23,16 @@ const BOOKS = {
     ],
   },
   untitled: {},
+  svgCover: {
+    title: 'Vector',
+    cover: { path: 'cover.svg', mediaType: 'image/svg+xml' },
+    coverBytes: SVG_COVER,
+  },
+  oddCover: {
+    title: 'Odd',
+    cover: { path: 'cover.tiff', mediaType: 'image/tiff' },
+    coverBytes: SVG_COVER,
+  },
 };
 
 async function setup() {
@@ -52,7 +63,7 @@ describe('library', () => {
       'pride',
     );
     expect(Array.from(platform.storage.files.get(`covers/${bookId}.jpg`)!)).toEqual(
-      Array.from(COVER),
+      Array.from(fakeThumbnail(COVER)),
     );
     expect(await platform.db.select('SELECT name, sort_name FROM authors')).toEqual([
       { name: 'Jane Austen', sort_name: 'Austen, Jane' },
@@ -77,7 +88,27 @@ describe('library', () => {
     expect(books[1]!.coverPath).toMatch(/^covers\/.+\.jpg$/);
     const cover = await library.readCover(books[1]!.coverPath!);
     expect(cover?.type).toBe('image/jpeg');
-    expect(Array.from(new Uint8Array(await cover!.arrayBuffer()))).toEqual(Array.from(COVER));
+    expect(Array.from(new Uint8Array(await cover!.arrayBuffer()))).toEqual(
+      Array.from(fakeThumbnail(COVER)),
+    );
+  });
+
+  it('keeps a cover the core cannot thumbnail if browsers can show it', async () => {
+    const { platform, library } = await setup();
+    const [result] = await library.importBooks([fakeFile('v.epub', 'svgCover')]);
+    const bookId = result!.status === 'imported' ? result!.bookId : '';
+    const [book] = await library.listBooks();
+    expect(book!.coverPath).toBe(`covers/${bookId}.svg`);
+    expect(platform.storage.files.get(`covers/${bookId}.svg`)).toEqual(SVG_COVER);
+    expect((await library.readCover(book!.coverPath!))?.type).toBe('image/svg+xml');
+  });
+
+  it('imports without a cover it can neither thumbnail nor show', async () => {
+    const { platform, library } = await setup();
+    const [result] = await library.importBooks([fakeFile('o.epub', 'oddCover')]);
+    expect(result).toMatchObject({ status: 'imported' });
+    expect((await library.listBooks())[0]!.coverPath).toBeNull();
+    expect([...platform.storage.files.keys()].filter((p) => p.startsWith('covers/'))).toEqual([]);
   });
 
   it('shares an author row between books', async () => {

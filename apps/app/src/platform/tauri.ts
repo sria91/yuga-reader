@@ -19,6 +19,9 @@ export function createTauriAdapter(): PlatformAdapter {
       const cover = new Uint8Array(await invoke<ArrayBuffer>('core_extract_cover', bytes));
       return cover.byteLength > 0 ? cover : null;
     },
+    async thumbnail(image) {
+      return new Uint8Array(await invoke<ArrayBuffer>('core_thumbnail', image));
+    },
   };
 
   const db: Database = {

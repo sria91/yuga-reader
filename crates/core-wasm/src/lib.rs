@@ -33,6 +33,13 @@ pub fn extract_cover(bytes: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
     Ok(cover.map(|c| c.bytes))
 }
 
+/// A JPEG library-grid thumbnail of a cover image (JPEG, PNG, GIF or WebP);
+/// throws the error message if the image cannot be decoded.
+#[wasm_bindgen]
+pub fn thumbnail(image: &[u8]) -> Result<Vec<u8>, JsError> {
+    yuga_core::thumbnail(image).map_err(|e| JsError::new(&e.to_string()))
+}
+
 #[wasm_bindgen(js_name = coreVersion)]
 pub fn core_version() -> String {
     yuga_core::VERSION.to_string()

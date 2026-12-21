@@ -90,12 +90,15 @@ export function createLibrary(platform: PlatformAdapter): Library {
 
       // A broken cover never blocks the import.
       let coverPath: string | null = null;
-      const ext = metadata.cover && COVER_EXTENSIONS[metadata.cover.mediaType];
-      if (ext) {
-        const cover = await core.extractCover(bytes).catch(() => null);
-        if (cover) {
+      const cover = metadata.cover && (await core.extractCover(bytes).catch(() => null));
+      if (cover) {
+        // The grid shows a small JPEG. Covers the core cannot decode (e.g. SVG)
+        // are kept as they are, if a browser can show them.
+        const thumb = await core.thumbnail(cover).catch(() => null);
+        const ext = thumb ? 'jpg' : COVER_EXTENSIONS[metadata.cover!.mediaType];
+        if (ext) {
           coverPath = `covers/${bookId}.${ext}`;
-          await storage.write(coverPath, cover);
+          await storage.write(coverPath, thumb ?? cover);
           written.push(coverPath);
         }
       }

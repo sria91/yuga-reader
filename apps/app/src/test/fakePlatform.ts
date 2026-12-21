@@ -18,9 +18,14 @@ export const emptyMetadata: BookMetadata = {
   spineLen: 1,
 };
 
+/** What the fake core's `thumbnail` returns for `image`. */
+export const fakeThumbnail = (image: Uint8Array) =>
+  new Uint8Array([...new TextEncoder().encode('thumb:'), ...image]);
+
 /**
  * Fake core: a "book" is its UTF-8 bytes. `inspect` looks the text up in
  * `books` (unknown text = not an EPUB); the content hash is the text itself.
+ * `thumbnail` decodes anything except images starting with `<` (as SVG would).
  */
 export function fakeCore(
   books: Record<string, Partial<BookMetadata> & { coverBytes?: Uint8Array }>,
@@ -37,6 +42,10 @@ export function fakeCore(
     },
     async extractCover(bytes: Uint8Array) {
       return books[decode(bytes)]?.coverBytes ?? null;
+    },
+    async thumbnail(image: Uint8Array) {
+      if (image[0] === '<'.charCodeAt(0)) throw new Error('unrecognised image format');
+      return fakeThumbnail(image);
     },
   };
 }

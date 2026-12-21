@@ -22,6 +22,9 @@ export function createWebAdapter(): PlatformAdapter {
     async extractCover(bytes) {
       return (await wasm).extractCover(bytes) ?? null;
     },
+    async thumbnail(image) {
+      return (await wasm).thumbnail(image);
+    },
   };
 
   const db: Database = {

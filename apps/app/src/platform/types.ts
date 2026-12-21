@@ -53,6 +53,11 @@ export interface CoreApi {
   inspect(bytes: Uint8Array): Promise<BookInspection>;
   /** The cover image bytes, or null if the book has none. */
   extractCover(bytes: Uint8Array): Promise<Uint8Array | null>;
+  /**
+   * A JPEG of a cover image (JPEG, PNG, GIF or WebP) scaled to fit the library
+   * grid. Rejects if the image cannot be decoded or is implausibly large.
+   */
+  thumbnail(image: Uint8Array): Promise<Uint8Array>;
 }
 
 /**

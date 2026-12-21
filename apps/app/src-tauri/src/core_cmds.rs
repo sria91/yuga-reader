@@ -31,3 +31,10 @@ pub fn core_extract_cover(request: Request<'_>) -> CommandResult<Response> {
     let cover = yuga_core::Epub::open(&bytes)?.cover()?;
     Ok(Response::new(cover.map(|c| c.bytes).unwrap_or_default()))
 }
+
+/// `invoke('core_thumbnail', imageBytes)`: a JPEG library-grid thumbnail.
+#[tauri::command]
+pub fn core_thumbnail(request: Request<'_>) -> CommandResult<Response> {
+    let bytes = body_bytes(&request)?;
+    Ok(Response::new(yuga_core::thumbnail(&bytes)?))
+}
