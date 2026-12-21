@@ -49,6 +49,15 @@ export function createWebAdapter(): PlatformAdapter {
     core,
     db,
     storage,
+    // The OS never hands books to a web page.
+    inbox: {
+      list: async () => [],
+      read: async (name) => {
+        throw new Error(`No inbox entry ${name}`);
+      },
+      remove: async () => {},
+      subscribe: () => () => {},
+    },
     async openExternal(url) {
       // noopener: the page gets no handle back to the app.
       window.open(url, '_blank', 'noopener,noreferrer');

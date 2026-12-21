@@ -74,9 +74,41 @@ export function memoryStorage() {
   };
 }
 
-export async function createFakePlatform(
-  books: Parameters<typeof fakeCore>[0] = {},
-): Promise<PlatformAdapter & { storage: ReturnType<typeof memoryStorage>; opened: string[] }> {
+/** An inbox the test fills with `deliver`, as the OS would. */
+export function memoryInbox() {
+  const entries = new Map<string, Uint8Array>();
+  const listeners = new Set<() => void>();
+  return {
+    entries,
+    deliver(name: string, text: string) {
+      entries.set(name, new TextEncoder().encode(text));
+      for (const l of listeners) l();
+    },
+    async list() {
+      return [...entries.keys()].sort();
+    },
+    async read(name: string) {
+      const bytes = entries.get(name);
+      if (!bytes) throw new Error(`No inbox entry ${name}`);
+      return bytes.slice();
+    },
+    async remove(name: string) {
+      entries.delete(name);
+    },
+    subscribe(onArrival: () => void) {
+      listeners.add(onArrival);
+      return () => void listeners.delete(onArrival);
+    },
+  };
+}
+
+export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] = {}): Promise<
+  PlatformAdapter & {
+    storage: ReturnType<typeof memoryStorage>;
+    inbox: ReturnType<typeof memoryInbox>;
+    opened: string[];
+  }
+> {
   const db = createMemoryDatabase();
   await migrate(db);
   const opened: string[] = [];
@@ -85,6 +117,7 @@ export async function createFakePlatform(
     core: fakeCore(books),
     db,
     storage: memoryStorage(),
+    inbox: memoryInbox(),
     opened,
     async openExternal(url) {
       opened.push(url);

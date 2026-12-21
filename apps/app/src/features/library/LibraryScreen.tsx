@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef } from 'react';
-import type { ImportResult } from '../../library/library.ts';
+import type { ImportFile, ImportResult } from '../../library/library.ts';
+import { useInboxImport } from '../../library/useInbox.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { BookCover } from './BookCover.tsx';
@@ -16,9 +17,11 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
   const { data: books } = useQuery({ queryKey: ['books'], queryFn: () => library.listBooks() });
 
   const importBooks = useMutation({
-    mutationFn: (files: File[]) => library.importBooks(files),
+    mutationFn: (files: ImportFile[]) => library.importBooks(files),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ['books'] }),
   });
+  // Books shared to the app or opened with it from the OS.
+  useInboxImport(importBooks.mutateAsync, importBooks.isPending);
   const dragging = useFileDrop((files) => {
     if (!importBooks.isPending) importBooks.mutate(files);
   });

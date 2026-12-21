@@ -73,12 +73,26 @@ export interface BookStorage {
   remove(path: string): Promise<void>;
 }
 
+/**
+ * Books the OS handed to the app (share sheet, "Open with", Finder or Files)
+ * wait here until imported. Names sort oldest first. Empty on the web.
+ */
+export interface Inbox {
+  list(): Promise<string[]>;
+  read(name: string): Promise<Uint8Array>;
+  /** Succeeds if the entry is already gone. */
+  remove(name: string): Promise<void>;
+  /** Calls `onArrival` when books may have arrived. Returns an unsubscribe function. */
+  subscribe(onArrival: () => void): () => void;
+}
+
 export interface PlatformAdapter {
   info(): Promise<PlatformInfo>;
   core: CoreApi;
   /** Migrated before the adapter is handed to the UI. */
   db: Database;
   storage: BookStorage;
+  inbox: Inbox;
   /**
    * Opens an http(s) or mailto URL outside the app: in the system browser or
    * mail client natively, in a new tab on the web.

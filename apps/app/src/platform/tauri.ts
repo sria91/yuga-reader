@@ -1,10 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type { Database, Row, SqlValue, Statement } from '@yuga/db';
 import type {
   BookInspection,
   BookStorage,
   CoreApi,
+  Inbox,
   PlatformAdapter,
   PlatformInfo,
 } from './types.ts';
@@ -38,11 +40,28 @@ export function createTauriAdapter(): PlatformAdapter {
     remove: (path) => invoke<void>('storage_remove', { path }),
   };
 
+  const inbox: Inbox = {
+    list: () => invoke<string[]>('inbox_list'),
+    read: async (name) => new Uint8Array(await invoke<ArrayBuffer>('inbox_read', { name })),
+    remove: (name) => invoke<void>('inbox_remove', { name }),
+    subscribe(onArrival) {
+      // macOS/iOS: Rust emits after RunEvent::Opened. Android: MainActivity.kt
+      // dispatches a DOM event once a shared book is copied in.
+      const unlisten = listen('inbox-changed', () => onArrival());
+      window.addEventListener('yuga:inbox', onArrival);
+      return () => {
+        void unlisten.then((stop) => stop());
+        window.removeEventListener('yuga:inbox', onArrival);
+      };
+    },
+  };
+
   return {
     info: () => invoke<PlatformInfo>('platform_info'),
     core,
     db,
     storage,
+    inbox,
     // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.
     openExternal: (url) => openUrl(url),
   };
