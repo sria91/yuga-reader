@@ -1,0 +1,22 @@
+--- a/paginator.js
++++ b/paginator.js
+@@ -416,7 +416,8 @@
+         return this.#overlayer
+     }
+     destroy() {
+-        if (this.document) this.#observer.unobserve(this.document.body)
++        // Yuga Reader patch (patches/0001): disconnect, so a queued resize can't run on a destroyed view.
++        this.#observer.disconnect()
+     }
+ }
+ 
+@@ -1119,7 +1120,8 @@
+         this.#view.document.defaultView.focus()
+     }
+     destroy() {
+-        this.#observer.unobserve(this)
++        // Yuga Reader patch (patches/0001): the observer watches #container, not `this`.
++        this.#observer.disconnect()
+         this.#view.destroy()
+         this.#view = null
+         this.sections[this.#index]?.unload?.()

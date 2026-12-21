@@ -36,9 +36,19 @@ const COVER_EXTENSIONS: Record<string, string> = {
   'image/avif': 'avif',
 };
 
+export interface ReadingState {
+  cfi: string | null;
+  progressPct: number;
+  status: 'unread' | 'reading' | 'finished';
+}
+
 export interface Library {
   importBooks(files: readonly ImportFile[]): Promise<ImportResult[]>;
   listBooks(): Promise<BookSummary[]>;
+  getBook(bookId: string): Promise<{ id: string; title: string } | null>;
+  getReadingState(bookId: string): Promise<ReadingState | null>;
+  /** Records where the reader is. `fraction` is 0–1 over the whole book. */
+  saveReadingPosition(bookId: string, position: { cfi: string; fraction: number }): Promise<void>;
   readBookBytes(bookId: string): Promise<Uint8Array>;
   /** The cover as a Blob of the right type, or null. */
   readCover(coverPath: string): Promise<Blob | null>;
@@ -136,7 +146,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
               WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position)) AS authors
          FROM books b LEFT JOIN reading_state rs ON rs.book_id = b.id
          WHERE b.deleted_at IS NULL
-         ORDER BY b.added_at DESC, b.id DESC`,
+         ORDER BY b.added_at DESC, b.rowid DESC`,
         )
         .then((rows) =>
           rows.map((r) => ({
@@ -148,6 +158,39 @@ export function createLibrary(platform: PlatformAdapter): Library {
             addedAt: r.added_at,
           })),
         ),
+
+    async getBook(bookId) {
+      const [row] = await db.select<{ id: string; title: string }>(
+        'SELECT id, title FROM books WHERE id = ? AND deleted_at IS NULL',
+        [bookId],
+      );
+      return row ?? null;
+    },
+
+    async getReadingState(bookId) {
+      const [row] = await db.select<{
+        cfi: string | null;
+        progress_pct: number;
+        status: ReadingState['status'];
+      }>('SELECT cfi, progress_pct, status FROM reading_state WHERE book_id = ?', [bookId]);
+      return row ? { cfi: row.cfi, progressPct: row.progress_pct, status: row.status } : null;
+    },
+
+    async saveReadingPosition(bookId, { cfi, fraction }) {
+      const pct = Math.round(Math.min(Math.max(fraction, 0), 1) * 10000) / 100;
+      // A book counts as finished once the reader reaches its last 0.5%.
+      await db.execute(
+        `INSERT INTO reading_state (book_id, cfi, progress_pct, status, last_opened_at, updated_at)
+         VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT (book_id) DO UPDATE SET
+           cfi = excluded.cfi,
+           progress_pct = excluded.progress_pct,
+           status = CASE WHEN reading_state.status = 'finished' THEN 'finished' ELSE excluded.status END,
+           last_opened_at = excluded.last_opened_at,
+           updated_at = excluded.updated_at`,
+        [bookId, cfi, pct, pct >= 99.5 ? 'finished' : 'reading'],
+      );
+    },
 
     async readBookBytes(bookId) {
       const [row] = await db.select<{ file_path: string }>(

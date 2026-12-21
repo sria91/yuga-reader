@@ -1,14 +1,29 @@
-import { test as base } from '@playwright/test';
+import { test as base, expect } from '@playwright/test';
 
 /**
- * Playwright's default WebKit contexts are ephemeral, like a private window,
- * and WebKit refuses OPFS there. Run WebKit tests in a fresh persistent
- * profile instead, which behaves like normal Safari.
+ * Isolation for storage-heavy tests:
+ *
+ * - Each test run gets its own origin (`<test-id>-<random>.localhost`), so OPFS
+ *   and every other per-origin store start empty. WebKit keeps OPFS outside the
+ *   profile and across runs, so neither a fresh profile nor a stable per-test
+ *   origin is enough.
+ * - Playwright's default WebKit contexts are ephemeral, like a private window,
+ *   and WebKit refuses OPFS there. WebKit tests run in a persistent profile.
  */
 export const test = base.extend({
-  context: async ({ browserName, context, playwright }, use, testInfo) => {
+  baseURL: async ({ baseURL }, use, testInfo) => {
+    const url = new URL(baseURL ?? 'http://localhost:4173');
+    const nonce = Math.random().toString(36).slice(2, 8);
+    const id =
+      `${testInfo.testId}-${testInfo.project.name}-${testInfo.repeatEachIndex}-${testInfo.retry}-${nonce}`
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '-');
+    url.hostname = `${id}.${url.hostname}`;
+    await use(url.origin);
+  },
+  context: async ({ browserName, context, playwright, baseURL }, use, testInfo) => {
     if (browserName !== 'webkit') return use(context);
-    const { baseURL, viewport } = testInfo.project.use;
+    const { viewport } = testInfo.project.use;
     const persistent = await playwright.webkit.launchPersistentContext(
       testInfo.outputPath('profile'),
       {
@@ -20,8 +35,13 @@ export const test = base.extend({
     await persistent.close();
   },
   page: async ({ context }, use) => {
-    await use(context.pages()[0] ?? (await context.newPage()));
+    const page = context.pages()[0] ?? (await context.newPage());
+    // Any uncaught error in the app or the reader fails the test.
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await use(page);
+    expect(errors, 'uncaught page errors').toEqual([]);
   },
 });
 
-export { expect } from '@playwright/test';
+export { expect };

@@ -317,6 +317,9 @@ importers:
 
   packages/reader:
     devDependencies:
+      jsdom:
+        specifier: ^31.3.0
+        version: 31.3.0
       typescript:
         specifier: ~6.0.3
         version: 6.0.3

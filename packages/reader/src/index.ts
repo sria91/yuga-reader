@@ -1,10 +1,8 @@
 /**
- * @yuga/reader: typed wrapper around foliate-js.
- *
- * Phase 0 defines the public API only. Phase 1 vendors foliate-js into
- * `packages/reader/vendor/foliate-js` (pinned commit) and implements it.
- * Book content is untrusted: render it sandboxed, with scripts and network
- * access blocked (docs/DEVELOPMENT_PLAN.md §6.7).
+ * @yuga/reader: typed wrapper around foliate-js (vendored at a pinned commit in
+ * `vendor/foliate-js`). Book content is untrusted: every chapter is sanitised
+ * and gets a CSP that blocks scripts and network access (src/sanitize.ts,
+ * docs/DEVELOPMENT_PLAN.md §6.7).
  */
 
 /** An EPUB Canonical Fragment Identifier, e.g. `epubcfi(/6/4!/4/2/1:0)`. */
@@ -43,20 +41,34 @@ export interface RelocateEvent {
   cfi: Cfi;
   /** 0–1 over the whole book. */
   fraction: number;
-  tocItem?: TocItem;
+  /** The TOC entry the current position falls under. */
+  tocItem?: Pick<TocItem, 'label' | 'href'>;
 }
 
 export interface ReaderEvents {
   relocate: (e: RelocateEvent) => void;
+  /** Non-fatal problems, e.g. a saved position that no longer resolves. */
   error: (e: Error) => void;
+  /** A link to outside the book was activated. The reader never opens it itself. */
+  'external-link': (href: string) => void;
 }
 
 export interface ReaderController {
-  open(book: ArrayBuffer, options?: { startAt?: Cfi }): Promise<{ toc: TocItem[] }>;
+  /** Opens at `startAt`, or at the start of the main text. Falls back to the start if `startAt` is invalid. */
+  open(
+    book: ArrayBuffer | Uint8Array,
+    options?: { startAt?: Cfi },
+  ): Promise<{ toc: TocItem[]; layout: 'reflowable' | 'fixed' }>;
   next(): Promise<void>;
   prev(): Promise<void>;
+  /** A CFI or a TOC href. */
   goTo(target: Cfi | string): Promise<void>;
+  goToFraction(fraction: number): Promise<void>;
   applySettings(settings: Partial<ReaderSettings>): void;
   on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]): () => void;
   destroy(): void;
 }
+
+export { createReader } from './reader.ts';
+export { BOOK_CSP, sanitizeDocument } from './sanitize.ts';
+export { THEMES } from './styles.ts';

@@ -26,7 +26,7 @@ test('imports an EPUB and keeps it after reload', async ({ page }) => {
   await expect(page.getByRole('status')).toHaveText('1 already in your library.');
 
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'The Synthetic Voyage' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /The Synthetic Voyage/ })).toBeVisible();
   await expect(page.getByRole('article')).toHaveCount(1);
 });
 

@@ -1,4 +1,4 @@
-//! Checks every book in packages/test-corpus/{core,i18n} against its
+//! Checks every book in packages/test-corpus/{core,i18n,hostile} against its
 //! `*.expected.json` (docs/DEVELOPMENT_PLAN.md §6.6).
 
 use std::fs;
@@ -64,7 +64,7 @@ fn check(book: &Path) -> Result<(), String> {
 
 #[test]
 fn corpus_books_match_expected_metadata() {
-    let books: Vec<PathBuf> = ["core", "i18n"]
+    let books: Vec<PathBuf> = ["core", "i18n", "hostile"]
         .iter()
         .flat_map(|t| corpus_books(t))
         .collect();

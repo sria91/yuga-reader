@@ -1,0 +1,9 @@
+{
+  "title": "Hostile Scripts",
+  "authors": ["Ada Example"],
+  "chapters": 1,
+  "hasCover": true,
+  "expectRender": "scripts and network requests are blocked",
+  "source": "packages/test-corpus/scripts/make_synthetic.py",
+  "licence": "Synthetic (CC0)"
+}

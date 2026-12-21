@@ -137,6 +137,57 @@ describe('library', () => {
   });
 });
 
+describe('reading position', () => {
+  it('starts unread, then saves and restores the CFI and progress', async () => {
+    const { library } = await setup();
+    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
+    const bookId = r!.status === 'imported' ? r!.bookId : '';
+    expect(await library.getReadingState(bookId)).toEqual({
+      cfi: null,
+      progressPct: 0,
+      status: 'unread',
+    });
+
+    await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/4!/4/2/1:0)', fraction: 0.1234 });
+    expect(await library.getReadingState(bookId)).toEqual({
+      cfi: 'epubcfi(/6/4!/4/2/1:0)',
+      progressPct: 12.34,
+      status: 'reading',
+    });
+    expect((await library.listBooks())[0]!.progressPct).toBe(12.34);
+  });
+
+  it('marks a book finished at the end and keeps it finished on re-reads', async () => {
+    const { library } = await setup();
+    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
+    const bookId = r!.status === 'imported' ? r!.bookId : '';
+    await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/20!/4/2/1:0)', fraction: 0.999 });
+    expect((await library.getReadingState(bookId))!.status).toBe('finished');
+    await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/2!/4/2/1:0)', fraction: 0.01 });
+    expect(await library.getReadingState(bookId)).toMatchObject({
+      status: 'finished',
+      progressPct: 1,
+    });
+  });
+
+  it('clamps out-of-range fractions', async () => {
+    const { library } = await setup();
+    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
+    const bookId = r!.status === 'imported' ? r!.bookId : '';
+    await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/2!)', fraction: 1.7 });
+    expect((await library.getReadingState(bookId))!.progressPct).toBe(100);
+  });
+
+  it('finds books by id', async () => {
+    const { library } = await setup();
+    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
+    expect(await library.getBook(r!.status === 'imported' ? r!.bookId : '')).toMatchObject({
+      title: 'Emma',
+    });
+    expect(await library.getBook('missing')).toBeNull();
+  });
+});
+
 describe('sortTitle', () => {
   it('strips English leading articles only', () => {
     expect(sortTitle('The Hobbit', 'en-GB')).toBe('hobbit');

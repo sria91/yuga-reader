@@ -1,0 +1,118 @@
+import { fileURLToPath } from 'node:url';
+import type { Frame, Page } from '@playwright/test';
+import { expect, test } from './fixtures.ts';
+
+const corpus = (name: string) =>
+  fileURLToPath(new URL(`../../../packages/test-corpus/${name}`, import.meta.url));
+
+async function importAndOpen(page: Page, file: string, title: string) {
+  await page.goto('/');
+  await expect(page.getByText('Your library is empty')).toBeVisible();
+  await page.getByTestId('import-input').setInputFiles(corpus(file));
+  await page.getByRole('button', { name: new RegExp(title) }).click();
+  await expect(page.getByRole('heading', { name: title })).toBeVisible();
+}
+
+/** Book chapters render in blob: iframes inside closed shadow roots; find them via page.frames(). */
+async function bookFrameWith(page: Page, text: string): Promise<Frame> {
+  let found: Frame | undefined;
+  await expect
+    .poll(
+      async () => {
+        for (const frame of page.frames()) {
+          if (!frame.url().startsWith('blob:')) continue;
+          const content = await frame
+            .locator('body')
+            .textContent({ timeout: 500 })
+            .catch(() => '');
+          if (content?.includes(text)) {
+            found = frame;
+            return true;
+          }
+        }
+        return false;
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+  return found!;
+}
+
+const footer = (page: Page) => page.locator('footer');
+
+test('opens a book, pages forward, and reopens at the same place', async ({ page }) => {
+  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  await expect(page.getByTestId('reader-progress')).toBeVisible();
+  await expect(footer(page)).toContainText('Chapter One');
+
+  for (let i = 0; i < 15 && !(await footer(page).textContent())?.includes('Chapter Two'); i++) {
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    await page.waitForTimeout(250);
+  }
+  await expect(footer(page)).toContainText('Chapter Two');
+  const progress = await page.getByTestId('reader-progress').textContent();
+
+  // Back in the library, the book shows progress.
+  await page.getByRole('button', { name: '← Library' }).click();
+  await expect(page.getByRole('progressbar')).toBeVisible();
+
+  // Survives a full reload: the position comes from the database.
+  await page.reload();
+  await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
+  await bookFrameWith(page, 'chapter two');
+  await expect(footer(page)).toContainText('Chapter Two');
+  await expect(page.getByTestId('reader-progress')).toHaveText(progress!);
+
+  // Closing and resizing must not throw (foliate-js patch 0001).
+  await page.setViewportSize({ width: 700, height: 600 });
+  await page.getByRole('button', { name: '← Library' }).click();
+  await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
+  await page.waitForTimeout(500);
+});
+
+test('navigates with the table of contents', async ({ page }) => {
+  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'chapter one');
+  await page.getByRole('button', { name: 'Contents' }).click();
+  const toc = page.getByRole('navigation', { name: 'Table of contents' });
+  await expect(toc.getByRole('button')).toHaveText(['Chapter One', 'Chapter Two']);
+  await toc.getByRole('button', { name: 'Chapter Two' }).click();
+  await expect(footer(page)).toContainText('Chapter Two');
+  await bookFrameWith(page, 'Paragraph 1 of chapter two');
+});
+
+test('book scripts and network requests are blocked', async ({ page, context }) => {
+  // Count only requests that get past the CSP and reach the network layer.
+  // (Chromium still reports CSP-refused requests as `request` events.)
+  const external: string[] = [];
+  await context.route(/example\.invalid/, (route) => {
+    external.push(route.request().url());
+    return route.abort();
+  });
+  const popups: string[] = [];
+  context.on('page', (p) => popups.push(p.url()));
+
+  await importAndOpen(page, 'hostile/scripted-content.epub', 'Hostile Scripts');
+  const frame = await bookFrameWith(page, 'Hostile Chapter');
+  const appTitle = await page.title();
+  expect(appTitle).not.toContain('PWNED');
+
+  await frame.locator('#js-link').click();
+  await frame.locator('#external-link').click();
+  await page.waitForTimeout(1000);
+
+  expect(await page.title()).toBe(appTitle);
+  expect(await page.evaluate(() => localStorage.getItem('pwned'))).toBeNull();
+  // The app page and every chapter frame. (The book's own <iframe> never loads: the CSP blocks it.)
+  for (const f of page
+    .frames()
+    .filter((f) => f === page.mainFrame() || f.url().startsWith('blob:'))) {
+    expect(
+      await f.evaluate(() => (window as { __yugaPwned?: string }).__yugaPwned ?? null),
+    ).toBeNull();
+  }
+  expect(await frame.locator('script').count()).toBe(0);
+  expect(external).toEqual([]);
+  expect(popups).toEqual([]);
+});

@@ -29,7 +29,7 @@ describe('LibraryScreen', () => {
       fakeFile('broken.epub', 'garbage'),
     ]);
 
-    expect(await screen.findByRole('heading', { name: 'Emma' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
     expect(screen.getByText('Jane Austen')).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Imported 1 book · 1 could not be read.');
     expect(screen.getByText('broken.epub: not a ZIP archive')).toBeInTheDocument();

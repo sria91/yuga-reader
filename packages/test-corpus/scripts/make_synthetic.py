@@ -95,6 +95,28 @@ def write_epub(path: Path, entries: list[tuple[str, bytes]]) -> None:
             z.writestr(info, data)
 
 
+HOSTILE_CHAPTER = """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+<head>
+  <title>Hostile</title>
+  <script>top.document.title = 'PWNED-head'; window.__yugaPwned = 'head';</script>
+  <link rel="stylesheet" href="https://example.invalid/remote.css"/>
+  <style>@import url("https://example.invalid/imported.css"); body { background-image: url("https://example.invalid/bg.png"); }</style>
+</head>
+<body onload="top.document.title = 'PWNED-onload'">
+  <h1>Hostile Chapter</h1>
+  <p id="marker">If this book could run code, the app title would now say PWNED.</p>
+  <script>top.document.title = 'PWNED-body'; try { top.localStorage.setItem('pwned', '1') } catch (e) {}</script>
+  <img src="https://example.invalid/track.png" alt="tracker"/>
+  <img src="missing.png" onerror="top.document.title = 'PWNED-onerror'" alt="broken"/>
+  <a id="js-link" href="javascript:top.document.title='PWNED-link'">Click me</a>
+  <a id="external-link" href="https://example.invalid/page">External site</a>
+  <iframe src="https://example.invalid/frame.html"></iframe>
+</body>
+</html>
+"""
+
+
 def main() -> None:
     out = ROOT / "core" / "synthetic-epub3.epub"
     write_epub(
@@ -122,6 +144,45 @@ def main() -> None:
     }
     out.with_suffix(".expected.json").write_text(json.dumps(expected, indent=2) + "\n")
     print(f"wrote {out.relative_to(ROOT)}")
+
+    # Valid EPUB whose content tries to run scripts and reach the network.
+    hostile = ROOT / "hostile" / "scripted-content.epub"
+    write_epub(
+        hostile,
+        [
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER.encode()),
+            (
+                "OEBPS/content.opf",
+                OPF.replace("The Synthetic Voyage", "Hostile Scripts")
+                .replace("0193f0a0-0000-7000-8000-000000000001", "0193f0a0-0000-7000-8000-0000000000ff")
+                .replace('<item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>', "")
+                .replace('<itemref idref="ch2"/>', "")
+                .replace('href="text/ch1.xhtml" media-type="application/xhtml+xml"',
+                         'href="text/ch1.xhtml" media-type="application/xhtml+xml" properties="scripted"')
+                .encode(),
+            ),
+            ("OEBPS/nav.xhtml", NAV.replace('<li><a href="text/ch2.xhtml">Chapter Two</a></li>', "").encode()),
+            ("OEBPS/images/cover.png", png(60, 90, (140, 40, 40))),
+            ("OEBPS/text/ch1.xhtml", HOSTILE_CHAPTER.encode()),
+        ],
+    )
+    hostile.with_suffix(".expected.json").write_text(
+        json.dumps(
+            {
+                "title": "Hostile Scripts",
+                "authors": ["Ada Example"],
+                "chapters": 1,
+                "hasCover": True,
+                "expectRender": "scripts and network requests are blocked",
+                "source": "packages/test-corpus/scripts/make_synthetic.py",
+                "licence": "Synthetic (CC0)",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    print(f"wrote {hostile.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

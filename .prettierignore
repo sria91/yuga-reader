@@ -4,3 +4,4 @@ dist/
 coverage/
 apps/app/src-tauri/gen/
 packages/test-corpus/**/*.epub
+packages/reader/vendor/
