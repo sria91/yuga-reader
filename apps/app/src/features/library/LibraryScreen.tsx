@@ -4,6 +4,7 @@ import type { ImportResult } from '../../library/library.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { BookCover } from './BookCover.tsx';
+import { useFileDrop } from './useFileDrop.ts';
 
 export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) => void }) {
   const platform = usePlatform();
@@ -17,6 +18,9 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
   const importBooks = useMutation({
     mutationFn: (files: File[]) => library.importBooks(files),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ['books'] }),
+  });
+  const dragging = useFileDrop((files) => {
+    if (!importBooks.isPending) importBooks.mutate(files);
   });
 
   return (
@@ -93,10 +97,19 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
           <p className="text-lg font-medium">{books ? 'Your library is empty' : 'Loading…'}</p>
           {books && (
             <p className="text-sm text-stone-500 dark:text-stone-400">
-              Books you import will appear here.
+              Import EPUB books, or drop them here.
             </p>
           )}
         </main>
+      )}
+
+      {dragging && (
+        <div
+          data-testid="drop-overlay"
+          className="pointer-events-none fixed inset-3 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-stone-500 bg-stone-50/90 text-lg font-medium dark:border-stone-400 dark:bg-stone-900/90"
+        >
+          {importBooks.isPending ? 'Wait for the current import to finish' : 'Drop books to import'}
+        </div>
       )}
 
       <footer className="px-6 py-3 text-xs text-stone-500 dark:text-stone-400">
