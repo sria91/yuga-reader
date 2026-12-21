@@ -116,7 +116,16 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: 30.0.16248370
+      # Four ABIs of debug build output overflow the runner's disk; symbols are
+      # most of it, and this job only checks that the APK builds.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
+      - name: Free disk space
+        # Preinstalled toolchains this job never uses (.NET, Haskell, Swift, CodeQL, Boost).
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
         with:
