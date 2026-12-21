@@ -47,29 +47,13 @@ pub fn verify_epub_container(bytes: &[u8]) -> Result<(), ContainerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
-    fn build_zip(entries: &[(&str, &str)]) -> Vec<u8> {
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut w = zip::ZipWriter::new(&mut buf);
-            let opts =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            for (name, body) in entries {
-                w.start_file(*name, opts).unwrap();
-                w.write_all(body.as_bytes()).unwrap();
-            }
-            w.finish().unwrap();
-        }
-        buf.into_inner()
-    }
+    use crate::test_support::build_zip;
 
     #[test]
     fn accepts_minimal_epub() {
         let epub = build_zip(&[
-            ("mimetype", EPUB_MIMETYPE),
-            ("META-INF/container.xml", "<container/>"),
+            ("mimetype", EPUB_MIMETYPE.as_bytes()),
+            ("META-INF/container.xml", b"<container/>"),
         ]);
         assert_eq!(verify_epub_container(&epub), Ok(()));
     }
@@ -84,7 +68,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_mimetype() {
-        let zip = build_zip(&[("mimetype", "application/zip")]);
+        let zip = build_zip(&[("mimetype", b"application/zip")]);
         assert!(matches!(
             verify_epub_container(&zip),
             Err(ContainerError::WrongMimetype(_))
@@ -93,7 +77,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_container_xml() {
-        let zip = build_zip(&[("mimetype", EPUB_MIMETYPE)]);
+        let zip = build_zip(&[("mimetype", EPUB_MIMETYPE.as_bytes())]);
         assert_eq!(
             verify_epub_container(&zip),
             Err(ContainerError::MissingContainerXml)

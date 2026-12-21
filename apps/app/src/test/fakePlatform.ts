@@ -1,0 +1,83 @@
+import { migrate } from '@yuga/db';
+import { createMemoryDatabase } from '@yuga/db/testing';
+import type { BookInspection, BookMetadata, PlatformAdapter } from '../platform/types.ts';
+import { isValidStoragePath } from '../platform/types.ts';
+
+export const emptyMetadata: BookMetadata = {
+  epubVersion: '3.0',
+  identifier: null,
+  title: null,
+  authors: [],
+  language: null,
+  publisher: null,
+  publishedAt: null,
+  description: null,
+  series: null,
+  layout: 'reflowable',
+  cover: null,
+  spineLen: 1,
+};
+
+/**
+ * Fake core: a "book" is its UTF-8 bytes. `inspect` looks the text up in
+ * `books` (unknown text = not an EPUB); the content hash is the text itself.
+ */
+export function fakeCore(
+  books: Record<string, Partial<BookMetadata> & { coverBytes?: Uint8Array }>,
+) {
+  const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+  return {
+    async inspect(bytes: Uint8Array): Promise<BookInspection> {
+      const key = decode(bytes);
+      const book = books[key];
+      if (!book) throw new Error('not a ZIP archive');
+      const metadata = { ...book };
+      delete metadata.coverBytes;
+      return { contentHash: `hash:${key}`, metadata: { ...emptyMetadata, ...metadata } };
+    },
+    async extractCover(bytes: Uint8Array) {
+      return books[decode(bytes)]?.coverBytes ?? null;
+    },
+  };
+}
+
+export function memoryStorage() {
+  const files = new Map<string, Uint8Array>();
+  const check = (path: string) => {
+    if (!isValidStoragePath(path)) throw new Error(`Invalid storage path \`${path}\``);
+  };
+  return {
+    files,
+    async write(path: string, bytes: Uint8Array) {
+      check(path);
+      files.set(path, bytes.slice());
+    },
+    async read(path: string) {
+      check(path);
+      const bytes = files.get(path);
+      if (!bytes) throw new Error(`No file ${path}`);
+      return bytes.slice();
+    },
+    async remove(path: string) {
+      check(path);
+      files.delete(path);
+    },
+  };
+}
+
+export async function createFakePlatform(
+  books: Parameters<typeof fakeCore>[0] = {},
+): Promise<PlatformAdapter & { storage: ReturnType<typeof memoryStorage> }> {
+  const db = createMemoryDatabase();
+  await migrate(db);
+  return {
+    info: async () => ({ kind: 'desktop', os: 'testos', coreVersion: '0.0.0-test' }),
+    core: fakeCore(books),
+    db,
+    storage: memoryStorage(),
+  };
+}
+
+export function fakeFile(name: string, text: string) {
+  return new File([text], name, { type: 'application/epub+zip' });
+}

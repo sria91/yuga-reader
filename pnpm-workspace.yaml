@@ -1,3 +1,7 @@
 packages:
   - apps/*
   - packages/*
+
+# Ships prebuilt dist/; its postinstall only downloads the PowerSync extension, which we do not use.
+allowBuilds:
+  '@journeyapps/wa-sqlite': false

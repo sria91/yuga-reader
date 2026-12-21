@@ -1,4 +1,11 @@
+mod core_cmds;
+mod db;
+mod error;
+mod ipc;
+mod storage;
+
 use serde::Serialize;
+use tauri::Manager;
 
 /// Mirrors `PlatformInfo` in apps/app/src/platform/types.ts.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -26,7 +33,24 @@ fn platform_info() -> PlatformInfo {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![platform_info])
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            app.manage(db::Db::open(&data_dir.join("yuga.db"))?);
+            app.manage(storage::Storage::new(data_dir.join("library")));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            platform_info,
+            core_cmds::core_inspect,
+            core_cmds::core_extract_cover,
+            db::db_select,
+            db::db_execute,
+            db::db_batch,
+            storage::storage_write,
+            storage::storage_read,
+            storage::storage_remove,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Yuga Reader");
 }

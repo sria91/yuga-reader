@@ -1,5 +1,5 @@
 //! WASM bindings over `yuga-core`, consumed by the web `PlatformAdapter`.
-//! Build with: `wasm-pack build crates/core-wasm --target web`
+//! Built for the web by `pnpm --filter @yuga/core-wasm build` (packages/core-wasm).
 
 use wasm_bindgen::prelude::*;
 
@@ -14,6 +14,23 @@ pub fn verify_epub_container(bytes: &[u8]) -> Option<String> {
     yuga_core::verify_epub_container(bytes)
         .err()
         .map(|e| e.to_string())
+}
+
+/// Parses the book's OPF. Resolves to a `BookMetadata` object (camelCase keys);
+/// throws the error message if the book cannot be read.
+#[wasm_bindgen(js_name = readMetadata)]
+pub fn read_metadata(bytes: &[u8]) -> Result<JsValue, JsError> {
+    let metadata = yuga_core::read_metadata(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+    serde_wasm_bindgen::to_value(&metadata).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Returns the cover image bytes, or `undefined` if the book has none.
+/// The media type is in `readMetadata(bytes).cover.mediaType`.
+#[wasm_bindgen(js_name = extractCover)]
+pub fn extract_cover(bytes: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+    let mut epub = yuga_core::Epub::open(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+    let cover = epub.cover().map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(cover.map(|c| c.bytes))
 }
 
 #[wasm_bindgen(js_name = coreVersion)]

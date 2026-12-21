@@ -20,3 +20,8 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Web build of yuga-core-wasm: wasm-bindgen needs the `target_features` section that `strip` removes.
+[profile.wasm-release]
+inherits = "release"
+strip = false

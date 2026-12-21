@@ -7,15 +7,16 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm --filter @yuga/app dev",
+    "dev": "pnpm build:wasm && pnpm --filter @yuga/app dev",
     "dev:desktop": "pnpm --filter @yuga/app tauri dev",
+    "build:wasm": "pnpm --filter @yuga/core-wasm build",
     "build": "pnpm -r build",
-    "build:web": "pnpm --filter @yuga/app build",
+    "build:web": "pnpm build:wasm && pnpm --filter @yuga/app build",
     "build:desktop": "pnpm --filter @yuga/app tauri build",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm build:wasm && pnpm -r typecheck",
     "test": "pnpm -r test && cargo test --workspace",
     "test:e2e": "pnpm --filter @yuga/app test:e2e"
   },

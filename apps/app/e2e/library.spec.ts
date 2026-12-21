@@ -1,11 +1,44 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures.ts';
+import { fileURLToPath } from 'node:url';
+
+const corpus = (name: string) =>
+  fileURLToPath(new URL(`../../../packages/test-corpus/${name}`, import.meta.url));
 
 test('library loads with empty state on web', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
   await expect(page.getByText('Your library is empty')).toBeVisible();
-  await expect(page.getByText(/^web · web/)).toBeVisible();
+  await expect(page.getByText(/^web · web · core \d+\.\d+\.\d+$/)).toBeVisible();
+});
+
+test('imports an EPUB and keeps it after reload', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByText('Your library is empty')).toBeVisible();
+
+  await page.getByTestId('import-input').setInputFiles(corpus('core/synthetic-epub3.epub'));
+  await expect(page.getByRole('status')).toHaveText('Imported 1 book.');
+  const book = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
+  await expect(book.getByText('Ada Example')).toBeVisible();
+  await expect(book.locator('img')).toHaveJSProperty('naturalWidth', 60);
+
+  await page.getByTestId('import-input').setInputFiles(corpus('core/synthetic-epub3.epub'));
+  await expect(page.getByRole('status')).toHaveText('1 already in your library.');
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'The Synthetic Voyage' })).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(1);
+});
+
+test('reports a file that is not an EPUB', async ({ page }) => {
+  await page.goto('/');
+  await page.getByTestId('import-input').setInputFiles({
+    name: 'notes.epub',
+    mimeType: 'application/epub+zip',
+    buffer: Buffer.from('%PDF-1.7 not a book'),
+  });
+  await expect(page.getByRole('status')).toContainText('1 could not be read');
+  await expect(page.getByText('notes.epub: not a ZIP archive')).toBeVisible();
 });
 
 test('library has no accessibility violations', async ({ page }) => {

@@ -8,7 +8,7 @@ A multiplatform EPUB library manager and e-reader for Windows, macOS, Linux, iOS
 ## Stack
 
 Tauri 2 · React + TypeScript + Vite · Tailwind CSS · foliate-js · Rust core (native + WASM) ·
-SQLite / wa-sqlite + OPFS · pnpm workspaces · Cargo workspace
+SQLite (rusqlite) / wa-sqlite + OPFS · pnpm workspaces · Cargo workspace
 
 ## Layout
 
@@ -17,6 +17,7 @@ apps/app/            React frontend (web PWA + Tauri UI)
 apps/app/src-tauri/  Tauri 2 shell (desktop + mobile)
 crates/core/         Rust library logic (EPUB parsing, hashing, search)
 crates/core-wasm/    WASM bindings of core for the web build
+packages/core-wasm/  Generated JS package of those bindings (`pnpm build:wasm`)
 packages/reader/     foliate-js wrapper and reader API
 packages/db/         SQL schema and migrations (shared by native and web)
 packages/test-corpus/ EPUB fixtures for tests
@@ -27,6 +28,8 @@ server/              Sync server (Phase 4)
 
 - Node 24+ and pnpm (`npm i -g pnpm`, or prefix commands with `npx pnpm`)
 - Rust stable (installed automatically from `rust-toolchain.toml`)
+- `wasm-bindgen-cli` matching the crate version, for the web build:
+  `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
 - [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS
 - Mobile: Xcode (iOS) and Android Studio with the NDK (Android)
 

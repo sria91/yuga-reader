@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest';
+import { createFakePlatform, fakeFile } from '../test/fakePlatform.ts';
+import { createLibrary, sortTitle, titleFromFileName } from './library.ts';
+
+const COVER = new Uint8Array([0xff, 0xd8, 1, 2]);
+
+const BOOKS = {
+  pride: {
+    title: 'Pride and Prejudice',
+    language: 'en',
+    authors: [{ name: 'Jane Austen', sortName: 'Austen, Jane', role: 'aut' }],
+    series: { name: 'Classics', index: 2 },
+    cover: { path: 'OEBPS/cover.jpg', mediaType: 'image/jpeg' },
+    coverBytes: COVER,
+  },
+  emma: {
+    title: 'Emma',
+    authors: [
+      { name: 'Jane Austen', sortName: null, role: null },
+      { name: 'An Editor', sortName: null, role: 'edt' },
+    ],
+  },
+  untitled: {},
+};
+
+async function setup() {
+  const platform = await createFakePlatform(BOOKS);
+  return { platform, library: createLibrary(platform) };
+}
+
+describe('library', () => {
+  it('imports a book with metadata, authors, series, cover and search row', async () => {
+    const { platform, library } = await setup();
+    const [result] = await library.importBooks([fakeFile('pride.epub', 'pride')]);
+    expect(result).toMatchObject({ status: 'imported', title: 'Pride and Prejudice' });
+    const bookId = result!.status === 'imported' ? result!.bookId : '';
+
+    const [book] = await platform.db.select('SELECT * FROM books');
+    expect(book).toMatchObject({
+      id: bookId,
+      content_hash: 'hash:pride',
+      title: 'Pride and Prejudice',
+      sort_title: 'pride and prejudice',
+      language: 'en',
+      file_path: `books/${bookId}.epub`,
+      cover_path: `covers/${bookId}.jpg`,
+      file_size: 5,
+      layout: 'reflowable',
+    });
+    expect(new TextDecoder().decode(platform.storage.files.get(`books/${bookId}.epub`))).toBe(
+      'pride',
+    );
+    expect(Array.from(platform.storage.files.get(`covers/${bookId}.jpg`)!)).toEqual(
+      Array.from(COVER),
+    );
+    expect(await platform.db.select('SELECT name, sort_name FROM authors')).toEqual([
+      { name: 'Jane Austen', sort_name: 'Austen, Jane' },
+    ]);
+    expect(await platform.db.select('SELECT idx FROM book_series')).toEqual([{ idx: 2 }]);
+    expect(
+      await platform.db.select('SELECT book_id FROM books_fts WHERE books_fts MATCH ?', ['austen']),
+    ).toEqual([{ book_id: bookId }]);
+    expect(await platform.db.select('SELECT status FROM reading_state')).toEqual([
+      { status: 'unread' },
+    ]);
+  });
+
+  it('lists books newest first with primary authors and covers', async () => {
+    const { library } = await setup();
+    await library.importBooks([fakeFile('pride.epub', 'pride'), fakeFile('emma.epub', 'emma')]);
+    const books = await library.listBooks();
+    expect(books.map((b) => [b.title, b.authors, b.progressPct])).toEqual([
+      ['Emma', 'Jane Austen', 0],
+      ['Pride and Prejudice', 'Jane Austen', 0],
+    ]);
+    expect(books[1]!.coverPath).toMatch(/^covers\/.+\.jpg$/);
+    const cover = await library.readCover(books[1]!.coverPath!);
+    expect(cover?.type).toBe('image/jpeg');
+    expect(Array.from(new Uint8Array(await cover!.arrayBuffer()))).toEqual(Array.from(COVER));
+  });
+
+  it('shares an author row between books', async () => {
+    const { platform, library } = await setup();
+    await library.importBooks([fakeFile('pride.epub', 'pride'), fakeFile('emma.epub', 'emma')]);
+    expect(await platform.db.select('SELECT count(*) AS n FROM authors')).toEqual([{ n: 2 }]);
+    expect(await platform.db.select('SELECT role FROM book_authors ORDER BY role')).toEqual([
+      { role: 'aut' },
+      { role: 'aut' },
+      { role: 'edt' },
+    ]);
+  });
+
+  it('detects duplicates by content hash', async () => {
+    const { platform, library } = await setup();
+    const [first] = await library.importBooks([fakeFile('pride.epub', 'pride')]);
+    const [again] = await library.importBooks([fakeFile('copy of pride.epub', 'pride')]);
+    expect(again).toMatchObject({
+      status: 'duplicate',
+      bookId: first!.status === 'imported' ? first!.bookId : '',
+    });
+    expect(platform.storage.files.size).toBe(2);
+  });
+
+  it('reports unreadable files without stopping the batch', async () => {
+    const { library } = await setup();
+    const results = await library.importBooks([
+      fakeFile('notes.pdf', '%PDF'),
+      fakeFile('emma.epub', 'emma'),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(['failed', 'imported']);
+    expect(results[0]).toMatchObject({ fileName: 'notes.pdf', error: 'not a ZIP archive' });
+  });
+
+  it('falls back to the file name for a book without a title', async () => {
+    const { library } = await setup();
+    const [r] = await library.importBooks([fakeFile('My_Notes.epub', 'untitled')]);
+    expect(r).toMatchObject({ status: 'imported', title: 'My Notes' });
+  });
+
+  it('removes stored files when the database write fails', async () => {
+    const { platform, library } = await setup();
+    const batch = platform.db.batch;
+    platform.db.batch = () => Promise.reject(new Error('disk full'));
+    const [r] = await library.importBooks([fakeFile('pride.epub', 'pride')]);
+    platform.db.batch = batch;
+    expect(r).toMatchObject({ status: 'failed', error: 'disk full' });
+    expect(platform.storage.files.size).toBe(0);
+    expect(await library.listBooks()).toEqual([]);
+  });
+
+  it('reads book bytes back by id', async () => {
+    const { library } = await setup();
+    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
+    const bytes = await library.readBookBytes(r!.status === 'imported' ? r!.bookId : '');
+    expect(new TextDecoder().decode(bytes)).toBe('emma');
+    await expect(library.readBookBytes('missing')).rejects.toThrow('No book');
+  });
+});
+
+describe('sortTitle', () => {
+  it('strips English leading articles only', () => {
+    expect(sortTitle('The Hobbit', 'en-GB')).toBe('hobbit');
+    expect(sortTitle('A Tale of Two Cities', null)).toBe('tale of two cities');
+    expect(sortTitle('Die Verwandlung', 'de')).toBe('die verwandlung');
+    expect(sortTitle('Theory', 'en')).toBe('theory');
+  });
+});
+
+describe('titleFromFileName', () => {
+  it('drops the extension and underscores', () => {
+    expect(titleFromFileName('War_and_Peace.EPUB')).toBe('War and Peace');
+    expect(titleFromFileName('.epub')).toBe('Untitled');
+  });
+});

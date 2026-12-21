@@ -1,0 +1,11 @@
+{
+  "title": "The Synthetic Voyage",
+  "authors": ["Ada Example"],
+  "language": "en",
+  "layout": "reflowable",
+  "chapters": 2,
+  "tocDepth": 1,
+  "hasCover": true,
+  "source": "packages/test-corpus/scripts/make_synthetic.py",
+  "licence": "Synthetic (CC0)"
+}

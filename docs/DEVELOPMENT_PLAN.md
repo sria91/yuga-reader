@@ -51,16 +51,18 @@
 
 ### Key architectural rule: the `PlatformAdapter`
 
-All platform-specific behaviour sits behind one TypeScript interface so the UI never branches on platform:
+All platform-specific behaviour sits behind one TypeScript interface so the UI never branches on platform.
+Adapters expose **primitives only**; library operations (import, listing, reading) are written once on top of
+them in `apps/app/src/library`, so native and web cannot drift apart (ADR-0002):
 
 ```ts
 interface PlatformAdapter {
-  importBooks(source: ImportSource): Promise<ImportResult[]>;
-  readBookBytes(bookId: string): Promise<ArrayBuffer>;
-  db: Database; // same query API over sqlx (native) or wa-sqlite (web)
-  fs: BookStorage; // app data dir vs OPFS
-  share?(file: ExportFile): Promise<void>;
-  tts?: SpeechEngine;
+  info(): Promise<PlatformInfo>;
+  core: CoreApi; // yuga-core: Tauri commands (native) or WASM (web)
+  db: Database; // @yuga/db query API over rusqlite (native) or wa-sqlite (web)
+  storage: BookStorage; // app data dir vs OPFS
+  share?(file: ExportFile): Promise<void>; // later phases
+  tts?: SpeechEngine; // later phases
 }
 ```
 
