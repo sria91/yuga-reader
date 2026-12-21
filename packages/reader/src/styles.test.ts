@@ -15,9 +15,12 @@ describe('reader styles', () => {
     expect(css).toContain('line-height: 1.8');
   });
 
-  it('quotes custom font names', () => {
-    expect(readerCss({ ...defaultReaderSettings, fontFamily: 'Literata' })).toContain(
-      '"Literata", serif',
+  it("keeps the book's fonts for 'original' and overrides them otherwise", () => {
+    expect(readerCss({ ...defaultReaderSettings, fontFamily: 'original' })).not.toContain(
+      'font-family',
+    );
+    expect(readerCss({ ...defaultReaderSettings, fontFamily: 'sans-serif' })).toMatch(
+      /font-family: system-ui/,
     );
   });
 

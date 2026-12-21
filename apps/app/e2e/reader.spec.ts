@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { fileURLToPath } from 'node:url';
 import type { Frame, Page } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
@@ -7,7 +8,8 @@ const corpus = (name: string) =>
 
 async function importAndOpen(page: Page, file: string, title: string) {
   await page.goto('/');
-  await expect(page.getByText('Your library is empty')).toBeVisible();
+  // First load starts the SQLite worker and WASM core; allow for a cold start under parallel load.
+  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('import-input').setInputFiles(corpus(file));
   await page.getByRole('button', { name: new RegExp(title) }).click();
   await expect(page.getByRole('heading', { name: title })).toBeVisible();
@@ -115,4 +117,39 @@ test('book scripts and network requests are blocked', async ({ page, context }) 
   expect(await frame.locator('script').count()).toBe(0);
   expect(external).toEqual([]);
   expect(popups).toEqual([]);
+});
+
+test('reading settings apply to the book and persist', async ({ page }) => {
+  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  let frame = await bookFrameWith(page, 'chapter one');
+  const fontSize = () =>
+    frame.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
+  const background = () =>
+    frame.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+  const before = await fontSize();
+
+  await page.getByRole('button', { name: 'Reading settings' }).click();
+  const panel = page.getByRole('region', { name: 'Reading settings' });
+  await panel.getByText('Dark', { exact: true }).click();
+  await panel.getByRole('button', { name: 'Larger text' }).click();
+  await panel.getByRole('button', { name: 'Larger text' }).click();
+  await panel.getByText('Scroll', { exact: true }).click();
+
+  await expect.poll(background).toBe('rgb(28, 25, 23)');
+  await expect.poll(fontSize).toBeCloseTo(before * 1.2, 0);
+  await expect(page.locator('[data-theme]')).toHaveAttribute('data-theme', 'dark');
+  await expect(panel.getByRole('group', { name: 'Text size' })).toContainText('120%');
+
+  const axe = await new AxeBuilder({ page }).include('[data-theme]').analyze();
+  expect(axe.violations).toEqual([]);
+
+  // Wait for the debounced save, then check a fresh load.
+  await page.waitForTimeout(800);
+  await page.reload();
+  await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
+  frame = await bookFrameWith(page, 'chapter one');
+  await expect.poll(background).toBe('rgb(28, 25, 23)');
+  await page.getByRole('button', { name: 'Reading settings' }).click();
+  await expect(page.getByRole('radio', { name: 'Dark' })).toBeChecked();
+  await expect(page.getByRole('radio', { name: 'Scroll' })).toBeChecked();
 });

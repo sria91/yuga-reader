@@ -8,13 +8,15 @@ const corpus = (name: string) =>
 test('library loads with empty state on web', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
-  await expect(page.getByText('Your library is empty')).toBeVisible();
+  // First load starts the SQLite worker and WASM core; allow for a cold start under parallel load.
+  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText(/^web · web · core \d+\.\d+\.\d+$/)).toBeVisible();
 });
 
 test('imports an EPUB and keeps it after reload', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByText('Your library is empty')).toBeVisible();
+  // First load starts the SQLite worker and WASM core; allow for a cold start under parallel load.
+  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
 
   await page.getByTestId('import-input').setInputFiles(corpus('core/synthetic-epub3.epub'));
   await expect(page.getByRole('status')).toHaveText('Imported 1 book.');

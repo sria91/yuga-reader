@@ -1,4 +1,5 @@
 import type { TocItem } from '@yuga/reader';
+import { usePanel } from './usePanel.ts';
 
 export function TocPanel({
   items,
@@ -11,9 +12,12 @@ export function TocPanel({
   onSelect: (href: string) => void;
   onClose: () => void;
 }) {
+  const panel = usePanel<HTMLElement>(onClose);
   return (
-    <div className="absolute inset-0 z-10 flex" onKeyDown={(e) => e.key === 'Escape' && onClose()}>
+    <div className="absolute inset-0 z-10 flex">
       <nav
+        ref={panel}
+        tabIndex={-1}
         aria-label="Table of contents"
         className="h-full w-80 max-w-[85%] overflow-y-auto border-r border-stone-200 bg-stone-50 p-2 shadow-lg dark:border-stone-700 dark:bg-stone-900"
       >

@@ -1,6 +1,7 @@
-import { act, screen } from '@testing-library/react';
+import { act, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReaderController, ReaderEvents, RelocateEvent } from '@yuga/reader';
+import { defaultReaderSettings } from '@yuga/reader';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLibrary } from '../../library/library.ts';
 import { createFakePlatform, fakeFile } from '../../test/fakePlatform.ts';
@@ -12,11 +13,16 @@ const fake = vi.hoisted(() => ({
   relocate: null as ((e: RelocateEvent) => void) | null,
   goTo: [] as string[],
   destroyed: 0,
+  /** Every call to applySettings and open, in order, to check sequencing. */
+  calls: [] as string[],
+  applied: [] as Record<string, unknown>[],
 }));
 
-vi.mock('@yuga/reader', () => ({
+vi.mock('@yuga/reader', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@yuga/reader')>()),
   createReader: async (): Promise<ReaderController> => ({
     async open(bytes, options) {
+      fake.calls.push('open');
       fake.opened.push({ bytes: new Uint8Array(bytes as ArrayBuffer), startAt: options?.startAt });
       return {
         toc: [
@@ -30,7 +36,10 @@ vi.mock('@yuga/reader', () => ({
     prev: async () => {},
     goTo: async (t) => void fake.goTo.push(t),
     goToFraction: async () => {},
-    applySettings: () => {},
+    applySettings: (s) => {
+      fake.calls.push('applySettings');
+      fake.applied.push({ ...s });
+    },
     on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]) {
       if (event === 'relocate') fake.relocate = handler as (e: RelocateEvent) => void;
       return () => {};
@@ -62,6 +71,8 @@ describe('ReaderScreen', () => {
     fake.relocate = null;
     fake.goTo = [];
     fake.destroyed = 0;
+    fake.calls = [];
+    fake.applied = [];
   });
   afterEach(() => vi.useRealTimers());
 
@@ -131,5 +142,52 @@ describe('ReaderScreen', () => {
     await renderWithProviders(<ReaderScreen bookId={bookId} onClose={onClose} />, platform);
     await userEvent.click(await screen.findByRole('button', { name: '← Library' }));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('applies saved settings before the book renders', async () => {
+    const { platform, library, bookId } = await setup();
+    await library.saveReaderSettings({ ...defaultReaderSettings, theme: 'dark', fontScale: 140 });
+    await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+    await vi.waitFor(() => expect(fake.opened).toHaveLength(1));
+    expect(fake.calls.slice(0, 2)).toEqual(['applySettings', 'open']);
+    expect(fake.applied[0]).toMatchObject({ theme: 'dark', fontScale: 140 });
+    expect(document.querySelector('[data-theme]')).toHaveAttribute('data-theme', 'dark');
+  });
+
+  it('applies changes live and saves them', async () => {
+    const { platform, library, bookId } = await setup();
+    await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+    await vi.waitFor(() => expect(fake.opened).toHaveLength(1));
+
+    await userEvent.click(screen.getByRole('button', { name: 'Reading settings' }));
+    const panel = screen.getByRole('region', { name: 'Reading settings' });
+    await userEvent.click(within(panel).getByRole('radio', { name: 'Sepia' }));
+    await userEvent.click(within(panel).getByRole('button', { name: 'Larger text' }));
+    await userEvent.click(within(panel).getByRole('radio', { name: 'Scroll' }));
+
+    expect(fake.applied.at(-1)).toMatchObject({ theme: 'sepia', fontScale: 110, flow: 'scrolled' });
+    expect(within(panel).getByRole('group', { name: 'Text size' })).toHaveTextContent('110%');
+    expect(document.querySelector('[data-theme]')).toHaveAttribute('data-theme', 'sepia');
+    await vi.waitFor(async () =>
+      expect(await library.getReaderSettings()).toMatchObject({
+        theme: 'sepia',
+        fontScale: 110,
+        flow: 'scrolled',
+      }),
+    );
+  });
+
+  it('stops steppers at their limits and closes with Escape', async () => {
+    const { platform, library, bookId } = await setup();
+    await library.saveReaderSettings({ ...defaultReaderSettings, fontScale: 240 });
+    await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+    await vi.waitFor(() => expect(fake.opened).toHaveLength(1));
+    await userEvent.click(screen.getByRole('button', { name: 'Reading settings' }));
+    const larger = screen.getByRole('button', { name: 'Larger text' });
+    await userEvent.click(larger);
+    expect(larger).toBeDisabled();
+    expect(screen.getByRole('group', { name: 'Text size' })).toHaveTextContent('250%');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: 'Reading settings' })).toBeNull();
   });
 });

@@ -3,6 +3,7 @@
  * native and web behave identically.
  */
 import type { Statement } from '@yuga/db';
+import { normalizeSettings, type ReaderSettings } from '@yuga/reader';
 import type { BookMetadata, PlatformAdapter } from '../platform/types.ts';
 import { uuidv7 } from './ids.ts';
 
@@ -47,6 +48,9 @@ export interface Library {
   listBooks(): Promise<BookSummary[]>;
   getBook(bookId: string): Promise<{ id: string; title: string } | null>;
   getReadingState(bookId: string): Promise<ReadingState | null>;
+  /** Global reader settings, always valid (see `normalizeSettings`). */
+  getReaderSettings(): Promise<ReaderSettings>;
+  saveReaderSettings(settings: ReaderSettings): Promise<ReaderSettings>;
   /** Records where the reader is. `fraction` is 0–1 over the whole book. */
   saveReadingPosition(bookId: string, position: { cfi: string; fraction: number }): Promise<void>;
   readBookBytes(bookId: string): Promise<Uint8Array>;
@@ -165,6 +169,28 @@ export function createLibrary(platform: PlatformAdapter): Library {
         [bookId],
       );
       return row ?? null;
+    },
+
+    async getReaderSettings() {
+      const [row] = await db.select<{ value_json: string }>(
+        "SELECT value_json FROM settings WHERE scope = 'global' AND key = 'reader'",
+      );
+      if (!row) return normalizeSettings(undefined);
+      try {
+        return normalizeSettings(JSON.parse(row.value_json));
+      } catch {
+        return normalizeSettings(undefined);
+      }
+    },
+
+    async saveReaderSettings(settings) {
+      const valid = normalizeSettings(settings);
+      await db.execute(
+        `INSERT INTO settings (scope, key, value_json) VALUES ('global', 'reader', ?)
+         ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
+        [JSON.stringify(valid)],
+      );
+      return valid;
     },
 
     async getReadingState(bookId) {

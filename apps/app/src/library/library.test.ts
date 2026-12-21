@@ -1,3 +1,4 @@
+import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it } from 'vitest';
 import { createFakePlatform, fakeFile } from '../test/fakePlatform.ts';
 import { createLibrary, sortTitle, titleFromFileName } from './library.ts';
@@ -185,6 +186,26 @@ describe('reading position', () => {
       title: 'Emma',
     });
     expect(await library.getBook('missing')).toBeNull();
+  });
+});
+
+describe('reader settings', () => {
+  it('defaults until saved, then round-trips', async () => {
+    const { library } = await setup();
+    expect(await library.getReaderSettings()).toEqual(defaultReaderSettings);
+    const dark = { ...defaultReaderSettings, theme: 'dark' as const, fontScale: 130 };
+    expect(await library.saveReaderSettings(dark)).toEqual(dark);
+    expect(await library.getReaderSettings()).toEqual(dark);
+    await library.saveReaderSettings({ ...dark, flow: 'scrolled' });
+    expect((await library.getReaderSettings()).flow).toBe('scrolled');
+  });
+
+  it('stores only valid values and survives corrupt rows', async () => {
+    const { platform, library } = await setup();
+    const saved = await library.saveReaderSettings({ ...defaultReaderSettings, fontScale: 9000 });
+    expect(saved.fontScale).toBe(250);
+    await platform.db.execute("UPDATE settings SET value_json = '{not json' WHERE key = 'reader'");
+    expect(await library.getReaderSettings()).toEqual(defaultReaderSettings);
   });
 });
 

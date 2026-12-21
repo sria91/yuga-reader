@@ -1,4 +1,4 @@
-import type { ReaderSettings, Theme } from './index.ts';
+import type { FontFamily, ReaderSettings, Theme } from './index.ts';
 
 export const THEMES: Record<Theme, { background: string; text: string; link: string }> = {
   light: { background: '#fafaf9', text: '#1c1917', link: '#1d4ed8' },
@@ -6,7 +6,7 @@ export const THEMES: Record<Theme, { background: string; text: string; link: str
   dark: { background: '#1c1917', text: '#e7e5e4', link: '#93c5fd' },
 };
 
-const FONT_STACKS: Record<string, string> = {
+const FONT_STACKS: Record<Exclude<FontFamily, 'original'>, string> = {
   serif: 'Georgia, "Iowan Old Style", "Times New Roman", serif',
   'sans-serif': 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
   monospace: 'ui-monospace, Menlo, Consolas, monospace',
@@ -15,7 +15,7 @@ const FONT_STACKS: Record<string, string> = {
 /** The stylesheet injected into each chapter. Overrides colours and fonts, not layout. */
 export function readerCss(s: ReaderSettings): string {
   const theme = THEMES[s.theme];
-  const font = FONT_STACKS[s.fontFamily] ?? `${JSON.stringify(s.fontFamily)}, serif`;
+  const font = s.fontFamily === 'original' ? null : FONT_STACKS[s.fontFamily];
   return `
     @namespace epub "http://www.idpf.org/2007/ops";
     html {
@@ -25,7 +25,7 @@ export function readerCss(s: ReaderSettings): string {
       font-size: ${s.fontScale}% !important;
     }
     body, p, li, blockquote, dd, div, span {
-      font-family: ${font} !important;
+      ${font ? `font-family: ${font} !important;` : ''}
       line-height: ${s.lineHeight} !important;
     }
     body { color: inherit !important; background: none !important; }

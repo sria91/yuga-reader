@@ -11,10 +11,22 @@ export type Cfi = string & { readonly __brand: 'Cfi' };
 export type Flow = 'paginated' | 'scrolled';
 export type Theme = 'light' | 'sepia' | 'dark';
 
+/** `original` keeps the book's own fonts. */
+export const FONT_FAMILIES = ['original', 'serif', 'sans-serif', 'monospace'] as const;
+export type FontFamily = (typeof FONT_FAMILIES)[number];
+export const THEME_NAMES = ['light', 'sepia', 'dark'] as const;
+
+/** Allowed ranges. Values outside them are clamped by `normalizeSettings`. */
+export const SETTING_LIMITS = {
+  fontScale: { min: 60, max: 250, step: 10 },
+  lineHeight: { min: 1, max: 2.4, step: 0.1 },
+  marginPct: { min: 0, max: 20, step: 2 },
+} as const;
+
 export interface ReaderSettings {
   flow: Flow;
   theme: Theme;
-  fontFamily: string;
+  fontFamily: FontFamily;
   /** Font size as a percentage of the default, e.g. 100. */
   fontScale: number;
   lineHeight: number;
@@ -25,11 +37,37 @@ export interface ReaderSettings {
 export const defaultReaderSettings: ReaderSettings = {
   flow: 'paginated',
   theme: 'light',
-  fontFamily: 'serif',
+  fontFamily: 'original',
   fontScale: 100,
   lineHeight: 1.5,
   marginPct: 6,
 };
+
+/**
+ * Makes any stored value safe to apply: unknown keys are dropped, invalid or
+ * missing values fall back to the defaults, and numbers are clamped and
+ * rounded to their step. Settings come from storage and may be old or edited.
+ */
+export function normalizeSettings(value: unknown): ReaderSettings {
+  const v = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  const pick = <T extends string>(allowed: readonly T[], x: unknown, fallback: T): T =>
+    allowed.includes(x as T) ? (x as T) : fallback;
+  const num = (key: keyof typeof SETTING_LIMITS): number => {
+    const { min, max, step } = SETTING_LIMITS[key];
+    const x = v[key];
+    if (typeof x !== 'number' || !Number.isFinite(x)) return defaultReaderSettings[key];
+    const clamped = Math.min(max, Math.max(min, x));
+    return Math.round(Math.round(clamped / step) * step * 100) / 100;
+  };
+  return {
+    flow: pick(['paginated', 'scrolled'], v.flow, defaultReaderSettings.flow),
+    theme: pick(THEME_NAMES, v.theme, defaultReaderSettings.theme),
+    fontFamily: pick(FONT_FAMILIES, v.fontFamily, defaultReaderSettings.fontFamily),
+    fontScale: num('fontScale'),
+    lineHeight: num('lineHeight'),
+    marginPct: num('marginPct'),
+  };
+}
 
 export interface TocItem {
   label: string;
