@@ -23,6 +23,8 @@ const MAX_NAME: usize = 120;
 
 pub struct Inbox {
     dir: PathBuf,
+    // Only macOS and iOS hand files over in Rust; Android copies in MainActivity.kt.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     counter: AtomicU64,
 }
 
@@ -35,6 +37,7 @@ impl Inbox {
     }
 
     /// Copies `source` into the inbox; returns the inbox name.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     pub fn accept(&self, source: &Path) -> io::Result<String> {
         fs::create_dir_all(&self.dir)?;
         let original = source
@@ -102,6 +105,7 @@ fn is_valid_name(name: &str) -> bool {
 }
 
 /// A safe file name that keeps as much of the original as is readable.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 fn sanitise(name: &str) -> String {
     let cleaned: String = name
         .chars()

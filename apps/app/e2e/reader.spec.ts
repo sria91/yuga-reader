@@ -86,15 +86,28 @@ test('arrow keys turn pages while the book itself has focus', async ({ page }) =
   await page.keyboard.press('ArrowRight');
   await expect(progress).not.toHaveText(start!);
 
+  // Chapter One may span several pages (fonts differ by platform); page on to Chapter Two.
+  // foliate ignores turns while one is still settling, so each press is retried until it lands.
+  await expect(async () => {
+    await page.keyboard.press('ArrowRight');
+    await expect(footer(page)).toContainText('Chapter Two', { timeout: 1000 });
+  }).toPass({ timeout: 20_000 });
+
   // Each chapter has its own document: keys from a newly loaded one work too.
   const next = await bookFrameWith(page, 'Paragraph 1 of chapter two');
   await next.getByText('Paragraph 1 of chapter two').click();
-  // foliate ignores turns while one is still settling; retry the key until it lands.
-  // (Going back from the first page is a no-op, so a repeat cannot overshoot.)
+  expect(await next.evaluate(() => document.hasFocus())).toBe(true);
   await expect(async () => {
     await page.keyboard.press('ArrowLeft');
-    await expect(progress).toHaveText(start!, { timeout: 1000 });
-  }).toPass({ timeout: 10_000 });
+    await expect(footer(page)).toContainText('Chapter One', { timeout: 1000 });
+  }).toPass({ timeout: 20_000 });
+  // That turn swapped the chapter's document under the focus; keys must still turn pages
+  // (forward, since Chapter One may be a single page with nothing before it).
+  const backInChapterOne = await progress.textContent();
+  await expect(async () => {
+    await page.keyboard.press('ArrowRight');
+    await expect(progress).not.toHaveText(backInChapterOne!, { timeout: 1000 });
+  }).toPass({ timeout: 20_000 });
 });
 
 test('navigates with the table of contents', async ({ page }) => {
