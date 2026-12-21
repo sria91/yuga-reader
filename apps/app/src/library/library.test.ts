@@ -254,4 +254,14 @@ describe('titleFromFileName', () => {
     expect(titleFromFileName('War_and_Peace.EPUB')).toBe('War and Peace');
     expect(titleFromFileName('.epub')).toBe('Untitled');
   });
+
+  it('treats a missing or empty cover file as no cover', async () => {
+    const { platform, library } = await setup();
+    await library.importBooks([fakeFile('pride.epub', 'pride')]);
+    const [book] = await library.listBooks();
+    platform.storage.files.set(book!.coverPath!, new Uint8Array());
+    expect(await library.readCover(book!.coverPath!)).toBeNull();
+    platform.storage.files.delete(book!.coverPath!);
+    expect(await library.readCover(book!.coverPath!)).toBeNull();
+  });
 });

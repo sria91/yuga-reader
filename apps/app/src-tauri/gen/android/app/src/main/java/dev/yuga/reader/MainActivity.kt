@@ -82,7 +82,11 @@ class MainActivity : TauriActivity() {
           val name = "${System.currentTimeMillis()}-${counter.getAndIncrement()}-${sanitise(displayName(uri))}"
           val partial = File(inbox, "$name.partial")
           val copied = contentResolver.openInputStream(uri)?.use { input ->
-            partial.outputStream().use { input.copyTo(it) }
+            partial.outputStream().use {
+              input.copyTo(it)
+              // Durable before the rename, or a crash can leave an empty book (see src/durable.rs).
+              it.fd.sync()
+            }
             true
           } ?: false
           if (copied && partial.renameTo(File(inbox, name))) received = true else partial.delete()

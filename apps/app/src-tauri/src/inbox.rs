@@ -50,7 +50,7 @@ impl Inbox {
         let target = self.dir.join(&name);
         let partial = self.dir.join(format!("{name}{PARTIAL}"));
         fs::copy(source, &partial)?;
-        fs::rename(&partial, &target)?;
+        crate::durable::persist(&partial, &target)?;
         Ok(name)
     }
 

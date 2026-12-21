@@ -40,10 +40,12 @@ impl Storage {
         let target = self.resolve(path)?;
         let dir = target.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
-        // Write then rename, so a crash never leaves a half-written book.
+        // Write, sync, then rename: a crash never leaves a half-written or
+        // empty book (see durable.rs). The caller inserts the database row
+        // that refers to it only after this returns.
         let tmp = target.with_extension("partial");
         fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &target)?;
+        crate::durable::persist(&tmp, &target)?;
         Ok(())
     }
 

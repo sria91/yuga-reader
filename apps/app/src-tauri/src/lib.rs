@@ -1,5 +1,6 @@
 mod core_cmds;
 mod db;
+mod durable;
 mod error;
 mod inbox;
 mod ipc;

@@ -235,7 +235,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
       const type = Object.entries(COVER_EXTENSIONS).find(([, e]) => e === ext)?.[0];
       if (!type) return null;
       const bytes = await storage.read(coverPath).catch(() => null);
-      return bytes ? new Blob([bytes as Uint8Array<ArrayBuffer>], { type }) : null;
+      // Empty: lost in a crash before writes were synced. Show the placeholder.
+      return bytes?.byteLength ? new Blob([bytes as Uint8Array<ArrayBuffer>], { type }) : null;
     },
   };
 }
