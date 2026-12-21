@@ -19,7 +19,7 @@ export function TocPanel({
         ref={panel}
         tabIndex={-1}
         aria-label="Table of contents"
-        className="h-full w-80 max-w-[85%] overflow-y-auto border-r border-stone-200 bg-stone-50 p-2 shadow-lg dark:border-stone-700 dark:bg-stone-900"
+        className="h-full w-80 max-w-[85%] overflow-y-auto border-r border-current/15 bg-(--reader-bg) p-2 shadow-lg"
       >
         <TocList items={items} currentHref={currentHref} onSelect={onSelect} depth={0} />
       </nav>
@@ -52,7 +52,7 @@ function TocList({
             type="button"
             aria-current={item.href === currentHref ? 'location' : undefined}
             style={{ paddingLeft: `${0.75 + depth}rem` }}
-            className="w-full rounded px-3 py-2 text-left text-sm hover:bg-stone-200 aria-[current]:font-semibold dark:hover:bg-stone-700"
+            className="w-full rounded px-3 py-2 text-left text-sm hover:bg-current/10 aria-[current]:font-semibold"
             onClick={() => onSelect(item.href)}
           >
             {item.label}

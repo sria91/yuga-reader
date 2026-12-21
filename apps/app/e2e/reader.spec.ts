@@ -84,6 +84,21 @@ test('navigates with the table of contents', async ({ page }) => {
   await bookFrameWith(page, 'Paragraph 1 of chapter two');
 });
 
+test('contents follow the reading theme, not the system theme', async ({ page }) => {
+  // System dark mode + the default light reading theme: dark-mode panel colours would
+  // put the theme's dark text on a dark background.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'chapter one');
+  await page.getByRole('button', { name: 'Contents' }).click();
+  const toc = page.getByRole('navigation', { name: 'Table of contents' });
+  const readerBg = await page
+    .locator('[data-theme]')
+    .evaluate((el) => getComputedStyle(el).backgroundColor);
+  await expect(toc).toHaveCSS('background-color', readerBg);
+  await expect(toc.getByRole('button').first()).toHaveCSS('color', 'rgb(28, 25, 23)');
+});
+
 test('book scripts and network requests are blocked', async ({ page, context }) => {
   // Count only requests that get past the CSP and reach the network layer.
   // (Chromium still reports CSP-refused requests as `request` events.)
