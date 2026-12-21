@@ -79,6 +79,11 @@ export interface PlatformAdapter {
   /** Migrated before the adapter is handed to the UI. */
   db: Database;
   storage: BookStorage;
+  /**
+   * Opens an http(s) or mailto URL outside the app: in the system browser or
+   * mail client natively, in a new tab on the web.
+   */
+  openExternal(url: string): Promise<void>;
 }
 
 const STORAGE_PATH = /^(books|covers)\/(?!\.)[A-Za-z0-9._-]+$/;

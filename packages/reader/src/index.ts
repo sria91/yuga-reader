@@ -87,8 +87,11 @@ export interface ReaderEvents {
   relocate: (e: RelocateEvent) => void;
   /** Non-fatal problems, e.g. a saved position that no longer resolves. */
   error: (e: Error) => void;
-  /** A link to outside the book was activated. The reader never opens it itself. */
-  'external-link': (href: string) => void;
+  /**
+   * A link to outside the book was activated: an http(s) or mailto URL, already
+   * normalised (see `safeExternalUrl`). The reader never opens it itself.
+   */
+  'external-link': (url: string) => void;
 }
 
 export interface ReaderController {
@@ -108,5 +111,6 @@ export interface ReaderController {
 }
 
 export { createReader } from './reader.ts';
+export { safeExternalUrl } from './links.ts';
 export { BOOK_CSP, sanitizeDocument } from './sanitize.ts';
 export { THEMES } from './styles.ts';

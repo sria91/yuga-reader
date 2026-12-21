@@ -10,6 +10,8 @@ import {
 } from '@yuga/reader';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useLibrary } from '../../library/useLibrary.ts';
+import { usePlatform } from '../../platform/PlatformContext.tsx';
+import { LinkDialog } from './LinkDialog.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
 
@@ -19,6 +21,7 @@ type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message
 
 export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () => void }) {
   const library = useLibrary();
+  const platform = usePlatform();
   const container = useRef<HTMLDivElement>(null);
   const controller = useRef<ReaderController | null>(null);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
@@ -27,6 +30,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const [location, setLocation] = useState<RelocateEvent | null>(null);
   const [panel, setPanel] = useState<'toc' | 'settings' | null>(null);
   const [settings, setSettings] = useState<ReaderSettings>(defaultReaderSettings);
+  const [link, setLink] = useState<string | null>(null);
   const settingsSave = useRef<{
     timer?: ReturnType<typeof setTimeout>;
     pending?: ReaderSettings | undefined;
@@ -88,6 +92,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         timer = setTimeout(flush, SAVE_DELAY_MS);
       });
       reader.on('error', (e) => console.warn('Reader:', e.message));
+      reader.on('external-link', setLink);
       // Before open, so the first page renders with the reader's settings.
       reader.applySettings(saved);
       const opened = await reader.open(
@@ -117,13 +122,18 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (panel) return;
-      if (e.key === 'ArrowRight' || e.key === 'PageDown') void controller.current?.next();
-      if (e.key === 'ArrowLeft' || e.key === 'PageUp') void controller.current?.prev();
+      if (panel || link || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        void controller.current?.next();
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        void controller.current?.prev();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [panel]);
+  }, [panel, link]);
 
   const percent = location ? Math.round(location.fraction * 100) : null;
   // Chrome follows the reading theme; hovers and borders derive from the text colour.
@@ -202,6 +212,9 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
             onChange={changeSettings}
             onClose={() => setPanel(null)}
           />
+        )}
+        {link && (
+          <LinkDialog url={link} onOpen={platform.openExternal} onClose={() => setLink(null)} />
         )}
       </main>
 

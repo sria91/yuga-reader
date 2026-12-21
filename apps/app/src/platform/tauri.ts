@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import type { Database, Row, SqlValue, Statement } from '@yuga/db';
 import type {
   BookInspection,
@@ -42,5 +43,7 @@ export function createTauriAdapter(): PlatformAdapter {
     core,
     db,
     storage,
+    // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.
+    openExternal: (url) => openUrl(url),
   };
 }

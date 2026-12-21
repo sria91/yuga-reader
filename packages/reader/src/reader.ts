@@ -11,6 +11,7 @@ import {
   type ReaderSettings,
   type TocItem,
 } from './index.ts';
+import { safeExternalUrl } from './links.ts';
 import { isSanitizedType, sanitizeDocument } from './sanitize.ts';
 import { readerCss, rendererAttributes, THEMES } from './styles.ts';
 
@@ -48,11 +49,35 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       h({ cfi: loc.cfi as Cfi, fraction: loc.fraction ?? 0, ...(tocItem && { tocItem }) });
   });
 
-  // Never let a book open windows. The app decides what to do with external links.
+  // Keys pressed after clicking into the book go to its iframe, never reaching
+  // the app's shortcuts. Re-dispatch them on the app's window; if the app
+  // handles one (preventDefault), cancel the original too.
+  const host = container.ownerDocument.defaultView ?? window;
+  view.addEventListener('load', (e) => {
+    const { doc } = (e as CustomEvent<{ doc: Document }>).detail;
+    doc.addEventListener('keydown', (event) => {
+      if (isEditable(event.target)) return;
+      const forwarded = new KeyboardEvent('keydown', {
+        key: event.key,
+        code: event.code,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        repeat: event.repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      if (!host.dispatchEvent(forwarded)) event.preventDefault();
+    });
+  });
+
+  // Never let a book open windows. The app decides what to do with external
+  // links, and only sees those safe to open (see `safeExternalUrl`).
   view.addEventListener('external-link', (e) => {
     e.preventDefault();
-    const { href_ } = (e as CustomEvent<{ href_: string }>).detail;
-    for (const h of handlers['external-link']) h(href_);
+    const url = safeExternalUrl((e as CustomEvent<{ href_: string }>).detail.href_);
+    if (url) for (const h of handlers['external-link']) h(url);
   });
 
   function applyToRenderer() {
@@ -125,4 +150,11 @@ function toTocItem(item: FoliateTocItem): TocItem {
     href: item.href,
     children: (item.subitems ?? []).map(toTocItem),
   };
+}
+
+function isEditable(target: EventTarget | null): boolean {
+  // The target lives in the book's realm, so `instanceof HTMLElement` would fail.
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.tagName !== 'string') return false;
+  return el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
 }

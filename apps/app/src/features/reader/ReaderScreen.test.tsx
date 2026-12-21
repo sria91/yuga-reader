@@ -11,6 +11,7 @@ import { ReaderScreen } from './ReaderScreen.tsx';
 const fake = vi.hoisted(() => ({
   opened: [] as { bytes: Uint8Array; startAt: string | undefined }[],
   relocate: null as ((e: RelocateEvent) => void) | null,
+  externalLink: null as ((url: string) => void) | null,
   goTo: [] as string[],
   destroyed: 0,
   /** Every call to applySettings and open, in order, to check sequencing. */
@@ -42,6 +43,7 @@ vi.mock('@yuga/reader', async (importOriginal) => ({
     },
     on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]) {
       if (event === 'relocate') fake.relocate = handler as (e: RelocateEvent) => void;
+      if (event === 'external-link') fake.externalLink = handler as (url: string) => void;
       return () => {};
     },
     destroy: () => void fake.destroyed++,
@@ -69,6 +71,7 @@ describe('ReaderScreen', () => {
   beforeEach(() => {
     fake.opened = [];
     fake.relocate = null;
+    fake.externalLink = null;
     fake.goTo = [];
     fake.destroyed = 0;
     fake.calls = [];
@@ -189,5 +192,48 @@ describe('ReaderScreen', () => {
     expect(screen.getByRole('group', { name: 'Text size' })).toHaveTextContent('250%');
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByRole('region', { name: 'Reading settings' })).toBeNull();
+  });
+
+  it('asks before opening an external link, showing the real address', async () => {
+    const { platform, bookId } = await setup();
+    await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+    await vi.waitFor(() => expect(fake.externalLink).not.toBeNull());
+    act(() => fake.externalLink!('https://example.com/errata'));
+
+    const dialog = screen.getByRole('alertdialog', { name: 'Open this link in your browser?' });
+    expect(dialog).toHaveTextContent('https://example.com/errata');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(platform.opened).toEqual([]);
+
+    act(() => fake.externalLink!('https://example.com/errata'));
+    await userEvent.click(screen.getByRole('button', { name: 'Open link' }));
+    expect(platform.opened).toEqual(['https://example.com/errata']);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('offers email links as mail and closes with Escape', async () => {
+    const { platform, bookId } = await setup();
+    await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+    await vi.waitFor(() => expect(fake.externalLink).not.toBeNull());
+    act(() => fake.externalLink!('mailto:author@example.com'));
+    const dialog = screen.getByRole('alertdialog', { name: 'Write an email?' });
+    expect(dialog).toHaveTextContent('author@example.com');
+    expect(within(dialog).getByRole('button', { name: 'Open mail' })).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(platform.opened).toEqual([]);
+  });
+
+  it('keeps the dialog open with the reason if the link cannot be opened', async () => {
+    const { platform, bookId } = await setup();
+    platform.openExternal = async () => {
+      throw new Error('no browser');
+    };
+    await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+    await vi.waitFor(() => expect(fake.externalLink).not.toBeNull());
+    act(() => fake.externalLink!('https://example.com/'));
+    await userEvent.click(screen.getByRole('button', { name: 'Open link' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not open it: no browser');
   });
 });

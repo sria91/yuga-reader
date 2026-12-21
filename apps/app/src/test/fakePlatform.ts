@@ -76,14 +76,19 @@ export function memoryStorage() {
 
 export async function createFakePlatform(
   books: Parameters<typeof fakeCore>[0] = {},
-): Promise<PlatformAdapter & { storage: ReturnType<typeof memoryStorage> }> {
+): Promise<PlatformAdapter & { storage: ReturnType<typeof memoryStorage>; opened: string[] }> {
   const db = createMemoryDatabase();
   await migrate(db);
+  const opened: string[] = [];
   return {
     info: async () => ({ kind: 'desktop', os: 'testos', coreVersion: '0.0.0-test' }),
     core: fakeCore(books),
     db,
     storage: memoryStorage(),
+    opened,
+    async openExternal(url) {
+      opened.push(url);
+    },
   };
 }
 

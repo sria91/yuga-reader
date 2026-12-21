@@ -73,6 +73,30 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
   await page.waitForTimeout(500);
 });
 
+test('arrow keys turn pages while the book itself has focus', async ({ page }) => {
+  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const progress = page.getByTestId('reader-progress');
+  await expect(progress).toBeVisible();
+  const start = await progress.textContent();
+
+  // Clicking the text moves focus into the book's iframe; keys then go there.
+  await book.getByText('Paragraph 1 of chapter one').click();
+  expect(await book.evaluate(() => document.hasFocus())).toBe(true);
+  await page.keyboard.press('ArrowRight');
+  await expect(progress).not.toHaveText(start!);
+
+  // Each chapter has its own document: keys from a newly loaded one work too.
+  const next = await bookFrameWith(page, 'Paragraph 1 of chapter two');
+  await next.getByText('Paragraph 1 of chapter two').click();
+  // foliate ignores turns while one is still settling; retry the key until it lands.
+  // (Going back from the first page is a no-op, so a repeat cannot overshoot.)
+  await expect(async () => {
+    await page.keyboard.press('ArrowLeft');
+    await expect(progress).toHaveText(start!, { timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
+});
+
 test('navigates with the table of contents', async ({ page }) => {
   await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
   await bookFrameWith(page, 'chapter one');
@@ -97,6 +121,42 @@ test('contents follow the reading theme, not the system theme', async ({ page })
     .evaluate((el) => getComputedStyle(el).backgroundColor);
   await expect(toc).toHaveCSS('background-color', readerBg);
   await expect(toc.getByRole('button').first()).toHaveCSS('color', 'rgb(28, 25, 23)');
+});
+
+test('external links ask first and only web and mail links leave the book', async ({
+  page,
+  context,
+}) => {
+  await context.route('https://example.com/**', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '<title>Errata</title>' }),
+  );
+  await importAndOpen(page, 'hostile/external-links.epub', 'Outbound Links');
+  const book = await bookFrameWith(page, 'Links out of the book');
+  const dialog = page.getByRole('alertdialog');
+
+  // Refused schemes and disguised hosts: nothing is offered and nothing opens.
+  for (const id of ['file', 'userinfo', 'custom']) {
+    await book.locator(`#${id}`).click();
+  }
+  await page.waitForTimeout(300);
+  await expect(dialog).toBeHidden();
+  expect(context.pages()).toHaveLength(1);
+
+  await book.locator('#mail').click();
+  await expect(dialog).toHaveAccessibleName('Write an email?');
+  await expect(dialog).toContainText('author@example.com');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toBeHidden();
+
+  await book.locator('#web').click();
+  await expect(dialog).toHaveAccessibleName('Open this link in your browser?');
+  await expect(dialog).toContainText('https://example.com/errata?ed=2');
+  const popup = context.waitForEvent('page');
+  await dialog.getByRole('button', { name: 'Open link' }).click();
+  expect((await popup).url()).toBe('https://example.com/errata?ed=2');
+  await expect(dialog).toBeHidden();
+  // The reader is still there.
+  await expect(page.getByRole('heading', { name: 'Outbound Links' })).toBeVisible();
 });
 
 test('book scripts and network requests are blocked', async ({ page, context }) => {

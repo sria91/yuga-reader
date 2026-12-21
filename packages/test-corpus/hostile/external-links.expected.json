@@ -1,0 +1,9 @@
+{
+  "title": "Outbound Links",
+  "authors": ["Ada Example"],
+  "chapters": 1,
+  "hasCover": true,
+  "expectRender": "only http, https and mailto links are offered; others do nothing",
+  "source": "packages/test-corpus/scripts/make_synthetic.py",
+  "licence": "Synthetic (CC0)"
+}

@@ -49,6 +49,10 @@ export function createWebAdapter(): PlatformAdapter {
     core,
     db,
     storage,
+    async openExternal(url) {
+      // noopener: the page gets no handle back to the app.
+      window.open(url, '_blank', 'noopener,noreferrer');
+    },
   };
 }
 

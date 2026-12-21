@@ -116,6 +116,21 @@ HOSTILE_CHAPTER = """<?xml version="1.0" encoding="UTF-8"?>
 </html>
 """
 
+LINKS_CHAPTER = """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+<head><title>Chapter One</title></head>
+<body><h1 id="ch1">Chapter One</h1>
+<p>Links out of the book.</p>
+<ul>
+<li><a id="web" href="https://example.com/errata?ed=2">Errata page</a></li>
+<li><a id="mail" href="mailto:author@example.com">Write to the author</a></li>
+<li><a id="file" href="file:///etc/passwd">A local file</a></li>
+<li><a id="userinfo" href="https://bank.example@evil.example/">Your bank</a></li>
+<li><a id="custom" href="x-yuga-test:open">An app link</a></li>
+</ul>
+</body></html>
+"""
+
 
 def main() -> None:
     out = ROOT / "core" / "synthetic-epub3.epub"
@@ -146,35 +161,66 @@ def main() -> None:
     print(f"wrote {out.relative_to(ROOT)}")
 
     # Valid EPUB whose content tries to run scripts and reach the network.
-    hostile = ROOT / "hostile" / "scripted-content.epub"
+    one_chapter_book(
+        ROOT / "hostile" / "scripted-content.epub",
+        title="Hostile Scripts",
+        uuid_suffix="ff",
+        chapter=HOSTILE_CHAPTER,
+        scripted=True,
+        cover_rgb=(140, 40, 40),
+        expect="scripts and network requests are blocked",
+    )
+
+    # Links to outside the book: only http(s) and mailto may be offered to the reader.
+    one_chapter_book(
+        ROOT / "hostile" / "external-links.epub",
+        title="Outbound Links",
+        uuid_suffix="fe",
+        chapter=LINKS_CHAPTER,
+        scripted=False,
+        cover_rgb=(40, 120, 60),
+        expect="only http, https and mailto links are offered; others do nothing",
+    )
+
+
+def one_chapter_book(
+    path: Path,
+    *,
+    title: str,
+    uuid_suffix: str,
+    chapter: str,
+    scripted: bool,
+    cover_rgb: tuple[int, int, int],
+    expect: str,
+) -> None:
+    chapter_item = 'href="text/ch1.xhtml" media-type="application/xhtml+xml"'
+    opf = (
+        OPF.replace("The Synthetic Voyage", title)
+        .replace("0193f0a0-0000-7000-8000-000000000001", f"0193f0a0-0000-7000-8000-0000000000{uuid_suffix}")
+        .replace('<item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>', "")
+        .replace('<itemref idref="ch2"/>', "")
+    )
+    if scripted:
+        opf = opf.replace(chapter_item, chapter_item + ' properties="scripted"')
     write_epub(
-        hostile,
+        path,
         [
             ("mimetype", b"application/epub+zip"),
             ("META-INF/container.xml", CONTAINER.encode()),
-            (
-                "OEBPS/content.opf",
-                OPF.replace("The Synthetic Voyage", "Hostile Scripts")
-                .replace("0193f0a0-0000-7000-8000-000000000001", "0193f0a0-0000-7000-8000-0000000000ff")
-                .replace('<item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>', "")
-                .replace('<itemref idref="ch2"/>', "")
-                .replace('href="text/ch1.xhtml" media-type="application/xhtml+xml"',
-                         'href="text/ch1.xhtml" media-type="application/xhtml+xml" properties="scripted"')
-                .encode(),
-            ),
+            ("OEBPS/content.opf", opf.encode()),
             ("OEBPS/nav.xhtml", NAV.replace('<li><a href="text/ch2.xhtml">Chapter Two</a></li>', "").encode()),
-            ("OEBPS/images/cover.png", png(60, 90, (140, 40, 40))),
-            ("OEBPS/text/ch1.xhtml", HOSTILE_CHAPTER.encode()),
+            ("OEBPS/images/cover.png", png(60, 90, cover_rgb)),
+            ("OEBPS/text/ch1.xhtml", chapter.encode()),
         ],
     )
-    hostile.with_suffix(".expected.json").write_text(
+    path.with_suffix(".expected.json").write_text(
         json.dumps(
             {
-                "title": "Hostile Scripts",
+                "title": title,
                 "authors": ["Ada Example"],
                 "chapters": 1,
                 "hasCover": True,
-                "expectRender": "scripts and network requests are blocked",
+                "expectRender": expect,
                 "source": "packages/test-corpus/scripts/make_synthetic.py",
                 "licence": "Synthetic (CC0)",
             },
@@ -182,7 +228,7 @@ def main() -> None:
         )
         + "\n"
     )
-    print(f"wrote {hostile.relative_to(ROOT)}")
+    print(f"wrote {path.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
