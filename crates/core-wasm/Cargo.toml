@@ -13,5 +13,6 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
+serde-wasm-bindgen = "0.6.5"
 wasm-bindgen = "0.2.130"
 yuga-core = { path = "../core" }

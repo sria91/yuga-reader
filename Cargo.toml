@@ -20,3 +20,22 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Web build of yuga-core-wasm: wasm-bindgen needs the `target_features` section that `strip` removes.
+# Image decoding/resizing is ~20x slower unoptimised; keep `tauri dev` imports fast.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+strip = false

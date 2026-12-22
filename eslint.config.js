@@ -12,7 +12,6 @@ export default tseslint.config(
       '**/coverage/**',
       '**/playwright-report/**',
       '**/src-tauri/gen/**',
-      'crates/core-wasm/pkg/**',
       'packages/reader/vendor/**',
     ],
   },
@@ -26,5 +25,10 @@ export default tseslint.config(
       ...reactHooks.configs.recommended.rules,
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
     },
+  },
+  {
+    // Playwright fixtures call `use()`, which is not React's hook.
+    files: ['**/e2e/**/*.ts'],
+    rules: { 'react-hooks/rules-of-hooks': 'off' },
   },
 );

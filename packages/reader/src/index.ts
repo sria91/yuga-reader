@@ -1,10 +1,8 @@
 /**
- * @yuga/reader: typed wrapper around foliate-js.
- *
- * Phase 0 defines the public API only. Phase 1 vendors foliate-js into
- * `packages/reader/vendor/foliate-js` (pinned commit) and implements it.
- * Book content is untrusted: render it sandboxed, with scripts and network
- * access blocked (docs/DEVELOPMENT_PLAN.md §6.7).
+ * @yuga/reader: typed wrapper around foliate-js (vendored at a pinned commit in
+ * `vendor/foliate-js`). Book content is untrusted: every chapter is sanitised
+ * and gets a CSP that blocks scripts and network access (src/sanitize.ts,
+ * docs/DEVELOPMENT_PLAN.md §6.7).
  */
 
 /** An EPUB Canonical Fragment Identifier, e.g. `epubcfi(/6/4!/4/2/1:0)`. */
@@ -13,10 +11,22 @@ export type Cfi = string & { readonly __brand: 'Cfi' };
 export type Flow = 'paginated' | 'scrolled';
 export type Theme = 'light' | 'sepia' | 'dark';
 
+/** `original` keeps the book's own fonts. */
+export const FONT_FAMILIES = ['original', 'serif', 'sans-serif', 'monospace'] as const;
+export type FontFamily = (typeof FONT_FAMILIES)[number];
+export const THEME_NAMES = ['light', 'sepia', 'dark'] as const;
+
+/** Allowed ranges. Values outside them are clamped by `normalizeSettings`. */
+export const SETTING_LIMITS = {
+  fontScale: { min: 60, max: 250, step: 10 },
+  lineHeight: { min: 1, max: 2.4, step: 0.1 },
+  marginPct: { min: 0, max: 20, step: 2 },
+} as const;
+
 export interface ReaderSettings {
   flow: Flow;
   theme: Theme;
-  fontFamily: string;
+  fontFamily: FontFamily;
   /** Font size as a percentage of the default, e.g. 100. */
   fontScale: number;
   lineHeight: number;
@@ -27,11 +37,37 @@ export interface ReaderSettings {
 export const defaultReaderSettings: ReaderSettings = {
   flow: 'paginated',
   theme: 'light',
-  fontFamily: 'serif',
+  fontFamily: 'original',
   fontScale: 100,
   lineHeight: 1.5,
   marginPct: 6,
 };
+
+/**
+ * Makes any stored value safe to apply: unknown keys are dropped, invalid or
+ * missing values fall back to the defaults, and numbers are clamped and
+ * rounded to their step. Settings come from storage and may be old or edited.
+ */
+export function normalizeSettings(value: unknown): ReaderSettings {
+  const v = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  const pick = <T extends string>(allowed: readonly T[], x: unknown, fallback: T): T =>
+    allowed.includes(x as T) ? (x as T) : fallback;
+  const num = (key: keyof typeof SETTING_LIMITS): number => {
+    const { min, max, step } = SETTING_LIMITS[key];
+    const x = v[key];
+    if (typeof x !== 'number' || !Number.isFinite(x)) return defaultReaderSettings[key];
+    const clamped = Math.min(max, Math.max(min, x));
+    return Math.round(Math.round(clamped / step) * step * 100) / 100;
+  };
+  return {
+    flow: pick(['paginated', 'scrolled'], v.flow, defaultReaderSettings.flow),
+    theme: pick(THEME_NAMES, v.theme, defaultReaderSettings.theme),
+    fontFamily: pick(FONT_FAMILIES, v.fontFamily, defaultReaderSettings.fontFamily),
+    fontScale: num('fontScale'),
+    lineHeight: num('lineHeight'),
+    marginPct: num('marginPct'),
+  };
+}
 
 export interface TocItem {
   label: string;
@@ -43,20 +79,38 @@ export interface RelocateEvent {
   cfi: Cfi;
   /** 0–1 over the whole book. */
   fraction: number;
-  tocItem?: TocItem;
+  /** The TOC entry the current position falls under. */
+  tocItem?: Pick<TocItem, 'label' | 'href'>;
 }
 
 export interface ReaderEvents {
   relocate: (e: RelocateEvent) => void;
+  /** Non-fatal problems, e.g. a saved position that no longer resolves. */
   error: (e: Error) => void;
+  /**
+   * A link to outside the book was activated: an http(s) or mailto URL, already
+   * normalised (see `safeExternalUrl`). The reader never opens it itself.
+   */
+  'external-link': (url: string) => void;
 }
 
 export interface ReaderController {
-  open(book: ArrayBuffer, options?: { startAt?: Cfi }): Promise<{ toc: TocItem[] }>;
+  /** Opens at `startAt`, or at the start of the main text. Falls back to the start if `startAt` is invalid. */
+  open(
+    book: ArrayBuffer | Uint8Array,
+    options?: { startAt?: Cfi },
+  ): Promise<{ toc: TocItem[]; layout: 'reflowable' | 'fixed' }>;
   next(): Promise<void>;
   prev(): Promise<void>;
+  /** A CFI or a TOC href. */
   goTo(target: Cfi | string): Promise<void>;
+  goToFraction(fraction: number): Promise<void>;
   applySettings(settings: Partial<ReaderSettings>): void;
   on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]): () => void;
   destroy(): void;
 }
+
+export { createReader } from './reader.ts';
+export { safeExternalUrl } from './links.ts';
+export { BOOK_CSP, sanitizeDocument } from './sanitize.ts';
+export { THEMES } from './styles.ts';

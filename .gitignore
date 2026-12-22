@@ -12,4 +12,4 @@ test-results/
 # Tauri generated
 apps/app/src-tauri/gen/schemas/
 # wasm-pack output
-crates/core-wasm/pkg/
+packages/core-wasm/dist/

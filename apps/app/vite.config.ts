@@ -27,6 +27,10 @@ export default defineConfig({
         },
       }),
   ],
+  define: { __NATIVE__: JSON.stringify(isTauri) },
+  worker: { format: 'es' },
+  // Both load .wasm relative to their own module URL; pre-bundling would break that.
+  optimizeDeps: { exclude: ['@journeyapps/wa-sqlite', '@yuga/core-wasm'] },
   clearScreen: false,
   server: {
     port: 1420,
