@@ -63,6 +63,30 @@ export interface BookSummary {
   addedAt: string;
 }
 
+/** What can be edited about a book. Edits live in the library, never in the file (ADR-0004). */
+export interface BookEdit {
+  title: string;
+  /** Primary authors, in order. Other contributors (editors, translators) are kept as they are. */
+  authors: string[];
+  series: { name: string; index: number | null } | null;
+  tags: string[];
+}
+
+export interface BookDetails extends BookEdit {
+  id: string;
+  coverPath: string | null;
+  /** Where the book is, relative to the library folder. */
+  filePath: string;
+}
+
+/** Thrown by `updateBook` and `replaceCover` for input that cannot be saved. */
+export class BookEditError extends Error {
+  override name = 'BookEditError';
+}
+
+/** The largest image accepted as a replacement cover. */
+export const MAX_COVER_IMAGE_BYTES = 32 * 1024 * 1024;
+
 const COVER_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -99,6 +123,14 @@ export interface Library {
   readBookBytes(bookId: string): Promise<Uint8Array>;
   /** The cover as a Blob of the right type, or null. */
   readCover(coverPath: string): Promise<Blob | null>;
+  /** Everything the edit form shows, or null if the book is not in the library. */
+  getBookDetails(bookId: string): Promise<BookDetails | null>;
+  /** Saves an edit (trimmed, without blanks or repeats) and returns what was saved. */
+  updateBook(bookId: string, edit: BookEdit): Promise<BookDetails>;
+  /** Makes `image` (JPEG, PNG, GIF or WebP) the book's cover; returns the new cover path. */
+  replaceCover(bookId: string, image: Uint8Array): Promise<string>;
+  /** Every tag in use, for suggestions. */
+  listTags(): Promise<string[]>;
 }
 
 export function createLibrary(platform: PlatformAdapter): Library {
@@ -461,7 +493,199 @@ export function createLibrary(platform: PlatformAdapter): Library {
       // Empty: lost in a crash before writes were synced. Show the placeholder.
       return bytes?.byteLength ? new Blob([bytes as Uint8Array<ArrayBuffer>], { type }) : null;
     },
+
+    getBookDetails,
+
+    async updateBook(bookId, edit) {
+      const clean = normalizeEdit(edit);
+      const [book] = await db.select<{ language: string | null }>(
+        'SELECT language FROM books WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL',
+        [bookId],
+      );
+      if (!book) throw new BookEditError('This book is no longer in your library.');
+
+      const statements: Statement[] = [
+        {
+          sql: `UPDATE books SET title = ?, sort_title = ?,
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
+          params: [clean.title, sortTitle(clean.title, book.language), bookId],
+        },
+        { sql: "DELETE FROM book_authors WHERE book_id = ? AND role = 'aut'", params: [bookId] },
+        ...clean.authors.flatMap((name, position) => [
+          {
+            sql: 'INSERT OR IGNORE INTO authors (id, name, sort_name) VALUES (?, ?, ?)',
+            params: [uuidv7(), name, authorSortName(name)],
+          },
+          {
+            sql: `INSERT OR IGNORE INTO book_authors (book_id, author_id, role, position)
+                  SELECT ?, id, 'aut', ? FROM authors WHERE name = ?`,
+            params: [bookId, position, name],
+          },
+        ]),
+        { sql: 'DELETE FROM book_series WHERE book_id = ?', params: [bookId] },
+        ...(clean.series
+          ? [
+              {
+                sql: 'INSERT OR IGNORE INTO series (id, name) VALUES (?, ?)',
+                params: [uuidv7(), clean.series.name],
+              },
+              {
+                sql: 'INSERT INTO book_series (book_id, series_id, idx) SELECT ?, id, ? FROM series WHERE name = ?',
+                params: [bookId, clean.series.index, clean.series.name],
+              },
+            ]
+          : []),
+        { sql: 'DELETE FROM book_tags WHERE book_id = ?', params: [bookId] },
+        // Tags match whatever case they were first written in: "sci-fi" is "Sci-Fi".
+        ...clean.tags.flatMap((name) => [
+          {
+            sql: `INSERT INTO tags (id, name) SELECT ?, ?
+                  WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name = ? COLLATE NOCASE)`,
+            params: [uuidv7(), name, name],
+          },
+          {
+            sql: `INSERT OR IGNORE INTO book_tags (book_id, tag_id)
+                  SELECT ?, id FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1`,
+            params: [bookId, name],
+          },
+        ]),
+        ...refreshSearchRow(bookId),
+        // Names no book uses any more would only clutter suggestions.
+        { sql: 'DELETE FROM authors WHERE id NOT IN (SELECT author_id FROM book_authors)' },
+        { sql: 'DELETE FROM series WHERE id NOT IN (SELECT series_id FROM book_series)' },
+        { sql: 'DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM book_tags)' },
+      ];
+      await db.batch(statements);
+      return (await getBookDetails(bookId))!;
+    },
+
+    async replaceCover(bookId, image) {
+      if (image.byteLength > MAX_COVER_IMAGE_BYTES)
+        throw new BookEditError('That image is too large (over 32 MB).');
+      const [book] = await db.select<{ cover_path: string | null }>(
+        'SELECT cover_path FROM books WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL',
+        [bookId],
+      );
+      if (!book) throw new BookEditError('This book is no longer in your library.');
+      const thumb = await core.thumbnail(image).catch(() => {
+        throw new BookEditError(
+          'Yuga can’t read that image. Choose a JPEG, PNG, GIF or WebP file.',
+        );
+      });
+      // A new name each time: the old one may be cached by the grid.
+      const coverPath = `covers/${bookId}.${Date.now().toString(36)}.jpg`;
+      await storage.write(coverPath, thumb);
+      try {
+        await db.execute(
+          `UPDATE books SET cover_path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`,
+          [coverPath, bookId],
+        );
+      } catch (e) {
+        await storage.remove(coverPath).catch(() => undefined);
+        throw e;
+      }
+      if (book.cover_path) await storage.remove(book.cover_path).catch(() => undefined);
+      return coverPath;
+    },
+
+    async listTags() {
+      const rows = await db.select<{ name: string }>('SELECT name FROM tags');
+      return rows.map((r) => r.name).sort(compareText);
+    },
   };
+
+  async function getBookDetails(bookId: string): Promise<BookDetails | null> {
+    const [book] = await db.select<{
+      id: string;
+      title: string;
+      cover_path: string | null;
+      file_path: string;
+    }>(
+      `SELECT id, title, cover_path, file_path FROM books
+       WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL`,
+      [bookId],
+    );
+    if (!book) return null;
+    const [authors, series, tags] = await Promise.all([
+      db.select<{ name: string }>(
+        `SELECT a.name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
+         WHERE ba.book_id = ? AND ba.role = 'aut' ORDER BY ba.position`,
+        [bookId],
+      ),
+      db.select<{ name: string; idx: number | null }>(
+        `SELECT s.name, bs.idx FROM book_series bs JOIN series s ON s.id = bs.series_id
+         WHERE bs.book_id = ? LIMIT 1`,
+        [bookId],
+      ),
+      db.select<{ name: string }>(
+        'SELECT t.name FROM book_tags bt JOIN tags t ON t.id = bt.tag_id WHERE bt.book_id = ?',
+        [bookId],
+      ),
+    ]);
+    return {
+      id: book.id,
+      title: book.title,
+      authors: authors.map((a) => a.name),
+      series: series[0] ? { name: series[0].name, index: series[0].idx } : null,
+      tags: tags.map((t) => t.name).sort(compareText),
+      coverPath: book.cover_path,
+      filePath: book.file_path,
+    };
+  }
+}
+
+/** Rebuilds a book's search row from what the library now says about it. */
+function refreshSearchRow(bookId: string): Statement[] {
+  return [
+    { sql: 'DELETE FROM books_fts WHERE book_id = ?', params: [bookId] },
+    {
+      sql: `INSERT INTO books_fts (book_id, title, authors, series, tags, description)
+            SELECT b.id, b.title,
+              coalesce((SELECT group_concat(a.name, ' ') FROM book_authors ba
+                        JOIN authors a ON a.id = ba.author_id WHERE ba.book_id = b.id), ''),
+              coalesce((SELECT group_concat(s.name, ' ') FROM book_series bs
+                        JOIN series s ON s.id = bs.series_id WHERE bs.book_id = b.id), ''),
+              coalesce((SELECT group_concat(t.name, ' ') FROM book_tags bt
+                        JOIN tags t ON t.id = bt.tag_id WHERE bt.book_id = b.id), ''),
+              coalesce(b.description, '')
+            FROM books b WHERE b.id = ?`,
+      params: [bookId],
+    },
+  ];
+}
+
+/** An edit with whitespace trimmed and blank or repeated entries dropped. */
+export function normalizeEdit(edit: BookEdit): BookEdit {
+  const title = edit.title.trim().replace(/\s+/g, ' ');
+  if (!title) throw new BookEditError('A book needs a title.');
+  const unique = (names: string[]) => {
+    const seen = new Set<string>();
+    return names
+      .map((n) => n.trim().replace(/\s+/g, ' '))
+      .filter((n) => n && !seen.has(n.toLocaleLowerCase()) && seen.add(n.toLocaleLowerCase()));
+  };
+  const seriesName = edit.series?.name.trim().replace(/\s+/g, ' ');
+  const index = edit.series?.index;
+  if (index != null && !(Number.isFinite(index) && index >= 0))
+    throw new BookEditError('A series number can’t be negative.');
+  return {
+    title,
+    authors: unique(edit.authors),
+    series: seriesName ? { name: seriesName, index: index ?? null } : null,
+    tags: unique(edit.tags),
+  };
+}
+
+/**
+ * How a name sorts when the book doesn't say: "J. R. R. Tolkien" as
+ * "Tolkien, J. R. R.". Names already written that way, and single names, are
+ * left alone.
+ */
+export function authorSortName(name: string): string {
+  const parts = name.trim().split(/\s+/);
+  if (name.includes(',') || parts.length < 2) return name.trim();
+  return `${parts.at(-1)}, ${parts.slice(0, -1).join(' ')}`;
 }
 
 const ORDER_BY: Record<BookSort, string> = {
@@ -574,7 +798,7 @@ function insertBook(b: {
     statements.push(
       {
         sql: 'INSERT OR IGNORE INTO authors (id, name, sort_name) VALUES (?, ?, ?)',
-        params: [uuidv7(), a.name, a.sortName ?? a.name],
+        params: [uuidv7(), a.name, a.sortName ?? authorSortName(a.name)],
       },
       {
         sql: `INSERT OR IGNORE INTO book_authors (book_id, author_id, role, position)

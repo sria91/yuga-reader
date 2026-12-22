@@ -122,7 +122,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 
 ### Phase 2 — Library management (weeks 7–9)
 
-- Metadata editing (title, authors, series, tags, cover replacement).
+- Metadata editing (title, authors, series, tags, cover replacement), kept in the library, not written into the files (ADR-0004).
 - Collections (manual and smart rules), sorting, filtering, multi-select bulk actions.
 - Full-text library search (FTS5) with instant results.
 - Folder watch (rescan on change), Calibre library import (desktop).

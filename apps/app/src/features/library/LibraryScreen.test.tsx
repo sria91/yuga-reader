@@ -1,7 +1,11 @@
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
-import { createFakeLibraryPlatform, createFakePlatform } from '../../test/fakePlatform.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createFakeLibraryPlatform,
+  createFakePlatform,
+  fakeThumbnail,
+} from '../../test/fakePlatform.ts';
 import { renderWithProviders } from '../../test/render.tsx';
 import { createLibrary } from '../../library/library.ts';
 import { LibraryScreen } from './LibraryScreen.tsx';
@@ -144,6 +148,97 @@ describe('LibraryScreen', () => {
           status: 'reading',
         }),
       );
+    });
+  });
+
+  describe('editing a book', () => {
+    beforeEach(() => {
+      // Vitest cannot make object URLs from jsdom Files; the preview only needs a URL.
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+      vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined);
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    async function openEditor() {
+      const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+      await renderWithProviders(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Emma/ });
+      await userEvent.click(screen.getByRole('button', { name: 'Edit details' }));
+      const dialog = await screen.findByRole('dialog', { name: 'Edit book details' });
+      return { platform, dialog };
+    }
+
+    it('saves title, authors, series and tags, and the grid shows them', async () => {
+      const { platform } = await openEditor();
+      expect(screen.getByRole('button', { name: 'Edit details' })).toHaveAccessibleDescription(
+        'Emma',
+      );
+      const title = screen.getByRole('textbox', { name: 'Title' });
+      await userEvent.clear(title);
+      await userEvent.type(title, 'Emma (Annotated)');
+      await userEvent.click(screen.getByRole('button', { name: 'Add author' }));
+      await userEvent.type(screen.getByRole('textbox', { name: 'Author 2' }), 'Fiona Stafford');
+      await userEvent.type(screen.getByRole('textbox', { name: 'Series' }), 'Penguin Classics');
+      await userEvent.type(screen.getByRole('spinbutton', { name: 'Number' }), '12');
+      await userEvent.type(screen.getByRole('combobox', { name: 'Tags' }), 'Regency, Comedy');
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(
+        await screen.findByRole('button', { name: /^Emma \(Annotated\)/ }),
+      ).toBeInTheDocument();
+      expect(screen.getByText('Jane Austen, Fiona Stafford')).toBeInTheDocument();
+      const [book] = await createLibrary(platform).listBooks();
+      expect(await createLibrary(platform).getBookDetails(book!.id)).toMatchObject({
+        series: { name: 'Penguin Classics', index: 12 },
+        tags: ['Comedy', 'Regency'],
+      });
+    });
+
+    it('removes an author and refuses to save without a title', async () => {
+      await openEditor();
+      // A lone author has no remove button: clearing the field removes them.
+      expect(screen.queryByRole('button', { name: 'Remove author 1' })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Add author' }));
+      await userEvent.type(screen.getByRole('textbox', { name: 'Author 2' }), 'Fiona Stafford');
+      await userEvent.click(screen.getByRole('button', { name: 'Remove author 1' }));
+      expect(screen.getByRole('textbox', { name: 'Author 1' })).toHaveValue('Fiona Stafford');
+      expect(screen.queryByRole('textbox', { name: 'Author 2' })).not.toBeInTheDocument();
+
+      await userEvent.clear(screen.getByRole('textbox', { name: 'Title' }));
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    });
+
+    it('closes without saving on Cancel or Escape', async () => {
+      const { platform } = await openEditor();
+      await userEvent.type(screen.getByRole('textbox', { name: 'Title' }), ' changed');
+      await userEvent.keyboard('{Escape}');
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect((await createLibrary(platform).listBooks())[0]!.title).toBe('Emma');
+    });
+
+    it('replaces the cover with a chosen image', async () => {
+      const { platform } = await openEditor();
+      const file = new File([new Uint8Array([7, 7, 7])], 'cover.png', { type: 'image/png' });
+      await userEvent.upload(screen.getByLabelText('Change cover…'), file);
+      expect(screen.getByRole('img', { name: 'New cover' })).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      const [book] = await createLibrary(platform).listBooks();
+      expect(platform.storage.files.get(book!.coverPath!)).toEqual(
+        fakeThumbnail(new Uint8Array([7, 7, 7])),
+      );
+    });
+
+    it('says why a cover could not be used, keeping the dialog open', async () => {
+      await openEditor();
+      const svg = new File(['<svg/>'], 'cover.webp', { type: 'image/webp' });
+      await userEvent.upload(screen.getByLabelText('Change cover…'), svg);
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'The details were saved, but not the cover: Yuga can’t read that image.',
+      );
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
     });
   });
 });

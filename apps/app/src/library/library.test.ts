@@ -2,6 +2,8 @@ import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it, vi } from 'vitest';
 import { createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
 import {
+  authorSortName,
+  BookEditError,
   BookUnavailableError,
   createLibrary,
   defaultLibraryView,
@@ -530,6 +532,165 @@ describe('listing books', () => {
       `UPDATE settings SET value_json = '{"sort":"price","status":"reading"}' WHERE key = 'library-view'`,
     );
     expect(await library.getLibraryView()).toEqual({ sort: 'added', status: 'reading' });
+  });
+});
+
+describe('editing a book', () => {
+  const edit = {
+    title: 'Pride & Prejudice (Annotated)',
+    authors: ['Jane Austen', 'Patricia Meyer Spacks'],
+    series: { name: 'Annotated Classics', index: 3 },
+    tags: ['Romance', 'Classics'],
+  };
+
+  it('shows what the file says until edited', async () => {
+    const { library, ids } = await scanned({ 'Austen/pride.epub': 'pride' });
+    expect(await library.getBookDetails(ids['Austen/pride.epub']!)).toEqual({
+      id: ids['Austen/pride.epub'],
+      title: 'Pride and Prejudice',
+      authors: ['Jane Austen'],
+      series: { name: 'Classics', index: 2 },
+      tags: [],
+      coverPath: expect.stringMatching(/^covers\//),
+      filePath: 'Austen/pride.epub',
+    });
+    expect(await library.getBookDetails('missing')).toBeNull();
+  });
+
+  it('saves title, authors, series and tags, and lists and sorts by them', async () => {
+    const { library, ids } = await scanned({ 'pride.epub': 'pride', 'emma.epub': 'emma' });
+    const saved = await library.updateBook(ids['pride.epub']!, edit);
+    expect(saved).toMatchObject({ ...edit, tags: ['Classics', 'Romance'] });
+    expect(await library.getBookDetails(ids['pride.epub']!)).toEqual(saved);
+
+    const [pride] = (await library.listBooks()).filter((b) => b.id === ids['pride.epub']);
+    expect(pride).toMatchObject({
+      title: 'Pride & Prejudice (Annotated)',
+      authors: 'Jane Austen, Patricia Meyer Spacks',
+    });
+    expect((await library.getBook(ids['pride.epub']!))!.title).toBe(
+      'Pride & Prejudice (Annotated)',
+    );
+    expect(await library.listTags()).toEqual(['Classics', 'Romance']);
+  });
+
+  it('updates search to match the edit', async () => {
+    const { library, ids } = await scanned({ 'pride.epub': 'pride' });
+    await library.updateBook(ids['pride.epub']!, edit);
+    for (const search of ['annotated', 'spacks', 'romance', 'jane']) {
+      expect((await library.listBooks({ search })).map((b) => b.title)).toEqual([edit.title]);
+    }
+    expect(await library.listBooks({ search: 'annotated classics' })).toHaveLength(1);
+    await library.updateBook(ids['pride.epub']!, { ...edit, title: 'Untitled draft', tags: [] });
+    expect(await library.listBooks({ search: 'romance' })).toEqual([]);
+    expect(await library.listBooks({ search: 'pride' })).toEqual([]);
+  });
+
+  it('keeps contributors other than authors', async () => {
+    const { platform, library, ids } = await scanned({ 'emma.epub': 'emma' });
+    await library.updateBook(ids['emma.epub']!, { ...edit, authors: ['J. Austen'] });
+    const roles = await platform.db.select(
+      `SELECT a.name, ba.role FROM book_authors ba JOIN authors a ON a.id = ba.author_id
+       ORDER BY ba.role`,
+    );
+    expect(roles).toEqual([
+      { name: 'J. Austen', role: 'aut' },
+      { name: 'An Editor', role: 'edt' },
+    ]);
+  });
+
+  it('trims input, drops blanks and repeats, and reuses tags whatever their case', async () => {
+    const { library, ids } = await scanned({ 'pride.epub': 'pride', 'emma.epub': 'emma' });
+    await library.updateBook(ids['pride.epub']!, { ...edit, tags: ['Sci-Fi'] });
+    const saved = await library.updateBook(ids['emma.epub']!, {
+      title: '  Emma \n ',
+      authors: [' Jane  Austen ', '', 'jane austen'],
+      series: { name: '   ', index: 4 },
+      tags: ['sci-fi', ' ', 'Regency', 'regency'],
+    });
+    expect(saved).toMatchObject({
+      title: 'Emma',
+      authors: ['Jane Austen'],
+      series: null,
+      tags: ['Regency', 'Sci-Fi'],
+    });
+    expect(await library.listTags()).toEqual(['Regency', 'Sci-Fi']);
+  });
+
+  it('refuses a blank title or a negative series number, changing nothing', async () => {
+    const { library, ids } = await scanned({ 'pride.epub': 'pride' });
+    const id = ids['pride.epub']!;
+    await expect(library.updateBook(id, { ...edit, title: '  ' })).rejects.toThrow(BookEditError);
+    await expect(
+      library.updateBook(id, { ...edit, series: { name: 'S', index: -1 } }),
+    ).rejects.toThrow('can’t be negative');
+    await expect(library.updateBook('missing', edit)).rejects.toThrow('no longer in your library');
+    expect((await library.getBookDetails(id))!.title).toBe('Pride and Prejudice');
+  });
+
+  it('forgets names no book uses any more', async () => {
+    const { platform, library, ids } = await scanned({ 'pride.epub': 'pride' });
+    await library.updateBook(ids['pride.epub']!, edit);
+    await library.updateBook(ids['pride.epub']!, {
+      title: 'P',
+      authors: [],
+      series: null,
+      tags: ['Kept'],
+    });
+    expect(await platform.db.select('SELECT name FROM authors')).toEqual([]);
+    expect(await platform.db.select('SELECT name FROM series')).toEqual([]);
+    expect(await library.listTags()).toEqual(['Kept']);
+  });
+
+  it('keeps edits when the book is moved, rescanned, or goes missing and comes back', async () => {
+    const { platform, library, ids } = await scanned({ 'pride.epub': 'pride' });
+    await library.updateBook(ids['pride.epub']!, edit);
+    platform.source.move('pride.epub', 'Elsewhere/renamed.epub');
+    await library.scan();
+    platform.source.files.delete('Elsewhere/renamed.epub');
+    await library.scan();
+    platform.source.put('back.epub', 'pride');
+    expect(await library.scan()).toMatchObject({ restored: 1 });
+    expect(await library.getBookDetails(ids['pride.epub']!)).toMatchObject({
+      ...edit,
+      tags: ['Classics', 'Romance'],
+      filePath: 'back.epub',
+    });
+  });
+
+  it('replaces the cover with a thumbnail and removes the old one', async () => {
+    const { platform, library, ids } = await scanned({ 'pride.epub': 'pride' });
+    const id = ids['pride.epub']!;
+    const old = (await library.getBookDetails(id))!.coverPath!;
+    const image = new Uint8Array([1, 2, 3]);
+    const coverPath = await library.replaceCover(id, image);
+    expect(coverPath).toMatch(new RegExp(`^covers/${id}\\.[a-z0-9]+\\.jpg$`));
+    expect(platform.storage.files.get(coverPath)).toEqual(fakeThumbnail(image));
+    expect(platform.storage.files.has(old)).toBe(false);
+    expect((await library.listBooks())[0]!.coverPath).toBe(coverPath);
+  });
+
+  it('refuses images it cannot read, keeping the cover', async () => {
+    const { platform, library, ids } = await scanned({ 'pride.epub': 'pride' });
+    const id = ids['pride.epub']!;
+    const old = (await library.getBookDetails(id))!.coverPath;
+    // The fake core cannot thumbnail images starting with "<".
+    await expect(library.replaceCover(id, new TextEncoder().encode('<svg/>'))).rejects.toThrow(
+      'can’t read that image',
+    );
+    await expect(library.replaceCover(id, new Uint8Array(32 * 1024 * 1024 + 1))).rejects.toThrow(
+      'too large',
+    );
+    expect((await library.getBookDetails(id))!.coverPath).toBe(old);
+    expect([...platform.storage.files.keys()]).toEqual([old]);
+  });
+});
+
+describe('authorSortName', () => {
+  it('sorts by the last name unless the name says otherwise', () => {
+    expect(authorSortName('J. R. R. Tolkien')).toBe('Tolkien, J. R. R.');
+    expect(authorSortName('Austen, Jane')).toBe('Austen, Jane');
+    expect(authorSortName(' Homer ')).toBe('Homer');
   });
 });
 

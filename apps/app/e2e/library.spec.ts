@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { crc32, deflateSync } from 'node:zlib';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
 import { libraryFolder } from './libraryFolder.ts';
@@ -121,6 +122,73 @@ test('searches, sorts and filters the library, keeping the sort after reload', a
     timeout: 15_000,
   });
   await expect(titles).toHaveText(['Hostile Scripts', 'Outbound Links', 'The Synthetic Voyage']);
+});
+
+/** A solid-colour PNG, built here so the test needs no image fixtures. */
+function png(width: number, height: number): Buffer {
+  const chunk = (kind: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(kind), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * 3, 0x80)]);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+test('edits a book’s details and cover, keeping them after reload', async ({ page }, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('voyage.epub', VOYAGE);
+  await folder.choose();
+
+  const card = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
+  await card.hover();
+  await card.getByRole('button', { name: 'Edit details' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Edit book details' });
+  await expect(dialog.getByRole('textbox', { name: 'Title' })).toHaveValue('The Synthetic Voyage');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+
+  await dialog.getByRole('textbox', { name: 'Title' }).fill('The Edited Voyage');
+  await dialog.getByRole('textbox', { name: 'Author 1' }).fill('Grace Example');
+  await dialog.getByRole('textbox', { name: 'Series' }).fill('Voyages');
+  await dialog.getByRole('spinbutton', { name: 'Number' }).fill('2');
+  await dialog.getByRole('combobox', { name: 'Tags' }).fill('Sailing, Adventure');
+  await dialog.getByLabel('Change cover…').setInputFiles({
+    name: 'cover.png',
+    mimeType: 'image/png',
+    buffer: png(30, 45),
+  });
+  await expect(dialog.getByRole('img', { name: 'New cover' })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Save' }).click();
+  await expect(dialog).toBeHidden();
+
+  const edited = page.getByRole('article').filter({ hasText: 'The Edited Voyage' });
+  await expect(edited.getByText('Grace Example')).toBeVisible();
+  // The new cover, thumbnailed by the core (never upscaled).
+  await expect(edited.locator('img')).toHaveJSProperty('naturalWidth', 30);
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('sailing');
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  const again = page.getByRole('article').filter({ hasText: 'The Edited Voyage' });
+  await expect(again.getByText('Grace Example')).toBeVisible({ timeout: 15_000 });
+  await expect(again.locator('img')).toHaveJSProperty('naturalWidth', 30);
+  // A rescan reads the file again, but keeps the edits.
+  await folder.rescan();
+  await expect(again.getByText('Grace Example')).toBeVisible();
 });
 
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {

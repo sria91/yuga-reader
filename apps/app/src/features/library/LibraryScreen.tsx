@@ -11,6 +11,7 @@ import { useLibrary } from '../../library/useLibrary.ts';
 import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { BookGrid } from './BookGrid.tsx';
+import { EditBookDialog } from './EditBookDialog.tsx';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
@@ -30,6 +31,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
     queryFn: () => library.getLibraryView(),
   });
   const [search, setSearch] = useState('');
+  const [editing, setEditing] = useState<string | null>(null);
   // Typing stays responsive in a large library: the grid catches up.
   const deferredSearch = useDeferredValue(search.trim());
   const { data: books } = useQuery({
@@ -116,7 +118,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
         )}
 
         {books && books.length > 0 ? (
-          <BookGrid books={books} onOpenBook={onOpenBook} />
+          <BookGrid books={books} onOpenBook={onOpenBook} onEditBook={setEditing} />
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
             {!books || !folder ? (
@@ -165,6 +167,8 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
           </div>
         )}
       </main>
+
+      {editing && <EditBookDialog bookId={editing} onClose={() => setEditing(null)} />}
 
       <footer className="px-6 py-3 text-xs text-stone-500 dark:text-stone-400">
         {info ? `${info.kind} · ${info.os} · core ${info.coreVersion}` : 'Loading…'}

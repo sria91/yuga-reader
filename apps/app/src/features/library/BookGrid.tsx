@@ -1,5 +1,5 @@
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { BookSummary } from '../../library/library.ts';
 import { BookCover } from './BookCover.tsx';
 
@@ -17,9 +17,11 @@ const CAPTION = 64;
 export function BookGrid({
   books,
   onOpenBook,
+  onEditBook,
 }: {
   books: BookSummary[];
   onOpenBook?: ((bookId: string) => void) | undefined;
+  onEditBook?: ((bookId: string) => void) | undefined;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -80,7 +82,7 @@ export function BookGrid({
             }}
           >
             {books.slice(row.index * columns, (row.index + 1) * columns).map((book) => (
-              <BookCard key={book.id} book={book} onOpen={onOpenBook} />
+              <BookCard key={book.id} book={book} onOpen={onOpenBook} onEdit={onEditBook} />
             ))}
           </div>
         ))}
@@ -92,12 +94,15 @@ export function BookGrid({
 function BookCard({
   book,
   onOpen,
+  onEdit,
 }: {
   book: BookSummary;
   onOpen?: ((bookId: string) => void) | undefined;
+  onEdit?: ((bookId: string) => void) | undefined;
 }) {
+  const titleId = useId();
   return (
-    <article>
+    <article className="group relative">
       <button
         type="button"
         onClick={() => onOpen?.(book.id)}
@@ -118,7 +123,9 @@ function BookCard({
           </div>
         )}
         <span>
-          <span className="line-clamp-2 text-sm font-medium">{book.title}</span>
+          <span id={titleId} className="line-clamp-2 text-sm font-medium">
+            {book.title}
+          </span>
           {book.authors && (
             <span className="line-clamp-1 text-xs text-stone-500 dark:text-stone-400">
               {book.authors}
@@ -126,6 +133,18 @@ function BookCard({
           )}
         </span>
       </button>
+      {onEdit && (
+        // Shown on hover or focus where there is a pointer; always on touch screens.
+        <button
+          type="button"
+          aria-label="Edit details"
+          aria-describedby={titleId}
+          onClick={() => onEdit(book.id)}
+          className="absolute top-1.5 right-1.5 rounded-full bg-white/90 px-2 py-0.5 text-xs font-semibold text-stone-900 opacity-0 shadow group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+        >
+          Edit
+        </button>
+      )}
     </article>
   );
 }
