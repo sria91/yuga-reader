@@ -35,13 +35,14 @@ class Scanner {
     if (this.state.status === 'scanning') return;
     this.started = true;
     this.set({ status: 'scanning', progress: null });
-    let shown = 0;
+    let refreshedAt = Date.now();
     try {
       const summary = await library.scan((progress) => {
         this.set({ status: 'scanning', progress });
-        // A first scan of a big folder takes a while: show books as they arrive.
-        if (progress.phase === 'reading' && progress.done - shown >= 20) {
-          shown = progress.done;
+        // A first scan of a big folder takes a while: show books as they arrive,
+        // but not so often that re-listing thousands of books slows the scan.
+        if (progress.phase === 'reading' && Date.now() - refreshedAt >= REFRESH_MS) {
+          refreshedAt = Date.now();
           onBooksChanged();
         }
       });
@@ -53,6 +54,9 @@ class Scanner {
     }
   }
 }
+
+/** How often a running scan refreshes the library grid. */
+const REFRESH_MS = 2000;
 
 const scanners = new WeakMap<PlatformAdapter, Scanner>();
 function scannerFor(platform: PlatformAdapter): Scanner {

@@ -6,7 +6,6 @@
 
 use std::io::Cursor;
 
-use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, Limits, RgbImage};
 use thiserror::Error;
 
@@ -46,7 +45,9 @@ pub fn thumbnail_within(
 ) -> Result<Vec<u8>, ThumbnailError> {
     let mut img = decode(image)?;
     if img.width() > max_width || img.height() > max_height {
-        img = img.resize(max_width, max_height, FilterType::CatmullRom);
+        // Area averaging: as sharp as CatmullRom for downscaling a cover, and
+        // about four times faster, which dominates a large library's first scan.
+        img = img.thumbnail(max_width, max_height);
     }
     let rgb = flatten_onto_white(&img);
 

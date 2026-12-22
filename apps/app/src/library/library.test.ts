@@ -1,5 +1,5 @@
 import { defaultReaderSettings } from '@yuga/reader';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
 import {
   BookUnavailableError,
@@ -193,6 +193,46 @@ describe('library scan', () => {
       { path: 'Huge.epub', reason: 'larger than 512 MiB' },
       { path: 'notes.epub', reason: 'not a ZIP archive' },
     ]);
+  });
+
+  it('keeps scanning past a file that cannot be read', async () => {
+    const { platform, library } = await setup({ 'a.epub': 'emma', 'b.epub': 'pride' });
+    // The book is listed, then gone or unreadable by the time the scan reads it.
+    const read = vi.spyOn(platform.source, 'read');
+    read.mockImplementationOnce(async () => {
+      throw new Error('device not ready');
+    });
+    const summary = await library.scan();
+    expect(summary.added).toBe(1);
+    expect(summary.failed).toEqual([{ path: 'a.epub', reason: 'device not ready' }]);
+    expect(await titles(library)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('commits new books in groups, and keeps the rest when one will not insert', async () => {
+    const { platform, library } = await setup({
+      'a.epub': 'emma',
+      'b.epub': 'pride',
+      'c.epub': 'untitled',
+    });
+    const batch = platform.db.batch;
+    let batches = 0;
+    platform.db.batch = async (statements) => {
+      batches++;
+      if (statements.some((s) => s.params?.includes('hash:pride'))) throw new Error('disk full');
+      return batch(statements);
+    };
+    const summary = await library.scan();
+    expect(summary.added).toBe(2);
+    expect(summary.failed).toEqual([{ path: 'b.epub', reason: 'disk full' }]);
+    // One group for all three, then one try for each book to find the bad one.
+    expect(batches).toBe(4);
+    expect(await titles(library)).toEqual(['Emma', 'c']);
+    // The failed book's cover is not left behind.
+    expect([...platform.storage.files.keys()]).toEqual([]);
+
+    // Once it can be written, the next scan adds it.
+    platform.db.batch = batch;
+    expect(await library.scan()).toMatchObject({ added: 1, unchanged: 2, failed: [] });
   });
 
   it('falls back to the file name for a book without a title', async () => {

@@ -125,27 +125,37 @@ export function createLibrary(platform: PlatformAdapter): Library {
     );
   }
 
-  /** Reads, inspects and inserts a book new to the library; returns its id. */
-  async function addBook(file: SourceFile, bytes: Uint8Array, inspection: BookInspection) {
+  /**
+   * Prepares a book new to the library: writes its cover and returns the
+   * statements that insert it. Nothing is in the database until they run.
+   */
+  async function prepareBook(
+    file: SourceFile,
+    bytes: Uint8Array,
+    inspection: BookInspection,
+  ): Promise<PendingWrite & { bookId: string }> {
     const { contentHash, metadata } = inspection;
     const bookId = uuidv7();
-    const written: string[] = [];
-    try {
-      // A broken cover never keeps a book out of the library.
-      let coverPath: string | null = null;
-      const cover = metadata.cover && (await core.extractCover(bytes).catch(() => null));
-      if (cover) {
-        // The grid shows a small JPEG. Covers the core cannot decode (e.g. SVG)
-        // are kept as they are, if a browser can show them.
-        const thumb = await core.thumbnail(cover).catch(() => null);
-        const ext = thumb ? 'jpg' : COVER_EXTENSIONS[metadata.cover!.mediaType];
-        if (ext) {
-          coverPath = `covers/${bookId}.${ext}`;
-          await storage.write(coverPath, thumb ?? cover);
-          written.push(coverPath);
-        }
+    const covers: string[] = [];
+    // A broken cover never keeps a book out of the library.
+    let coverPath: string | null = null;
+    const cover = metadata.cover && (await core.extractCover(bytes).catch(() => null));
+    if (cover) {
+      // The grid shows a small JPEG. Covers the core cannot decode (e.g. SVG)
+      // are kept as they are, if a browser can show them.
+      const thumb = await core.thumbnail(cover).catch(() => null);
+      const ext = thumb ? 'jpg' : COVER_EXTENSIONS[metadata.cover!.mediaType];
+      if (ext) {
+        coverPath = `covers/${bookId}.${ext}`;
+        await storage.write(coverPath, thumb ?? cover);
+        covers.push(coverPath);
       }
-      await db.batch([
+    }
+    return {
+      bookId,
+      path: file.path,
+      covers,
+      statements: [
         releaseRef(file.ref, bookId),
         ...insertBook({
           bookId,
@@ -155,12 +165,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
           contentHash,
           metadata,
         }),
-      ]);
-      return bookId;
-    } catch (e) {
-      await Promise.all(written.map((p) => storage.remove(p).catch(() => undefined)));
-      throw e;
-    }
+      ],
+    };
   }
 
   async function runScan(onProgress?: (progress: ScanProgress) => void): Promise<ScanSummary> {
@@ -187,50 +193,107 @@ export function createLibrary(platform: PlatformAdapter): Library {
 
     // Unchanged files are not read: a rescan of a large folder stays quick.
     const toRead: SourceFile[] = [];
+    const moved: Statement[] = [];
     for (const file of files) {
       const row = present.get(file.ref);
       if (row && row.file_size === file.size && row.file_mtime === file.modifiedMs) {
         claimed.add(row.id);
         if (row.file_path !== file.path)
-          await db.execute('UPDATE books SET file_path = ? WHERE id = ?', [file.path, row.id]);
+          moved.push({
+            sql: 'UPDATE books SET file_path = ? WHERE id = ?',
+            params: [file.path, row.id],
+          });
       } else toRead.push(file);
     }
+    if (moved.length) await db.batch(moved);
 
-    // One at a time: books can be large, and this bounds memory use.
+    // Database writes are grouped: one transaction per book would cost more
+    // than reading the book. A group that fails is retried book by book.
+    let pending: (PendingWrite & { added?: string; claims: string; hash: string })[] = [];
+    let flushedAt = Date.now();
+    async function flush() {
+      const group = pending;
+      pending = [];
+      flushedAt = Date.now();
+      if (!group.length) return;
+      try {
+        await db.batch(group.flatMap((w) => w.statements));
+        summary.added += group.filter((w) => w.added).length;
+        return;
+      } catch {
+        // Find the books at fault, below.
+      }
+      for (const w of group) {
+        try {
+          await db.batch(w.statements);
+          if (w.added) summary.added++;
+        } catch (e) {
+          claimed.delete(w.claims);
+          if (w.added) byHash.delete(w.hash);
+          await Promise.all(w.covers.map((c) => storage.remove(c).catch(() => undefined)));
+          summary.failed.push({ path: w.path, reason: message(e) });
+        }
+      }
+    }
+
+    // One book in memory at a time, plus the next one being read.
+    const readAt = (i: number) =>
+      i < toRead.length
+        ? source.read(toRead[i]!.ref).then(
+            (bytes) => ({ bytes }),
+            (error: unknown) => ({ error }),
+          )
+        : null;
+    let next = readAt(0);
     for (const [i, file] of toRead.entries()) {
       onProgress?.({ phase: 'reading', done: i, total: toRead.length });
+      const read = (await next)!;
+      next = readAt(i + 1);
       try {
-        const bytes = await source.read(file.ref);
-        const inspection = await core.inspect(bytes);
+        if ('error' in read) throw read.error;
+        const inspection = await core.inspect(read.bytes);
         const known = byHash.get(inspection.contentHash);
         if (known && claimed.has(known.id)) {
           summary.duplicates.push(file.path);
         } else if (known) {
           // Moved, renamed, touched, or back after going missing.
           claimed.add(known.id);
-          await db.batch([
-            releaseRef(file.ref, known.id),
-            {
-              sql: `UPDATE books SET file_ref = ?, file_path = ?, file_size = ?, file_mtime = ?,
-                      missing_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                    WHERE id = ?`,
-              params: [file.ref, file.path, file.size, file.modifiedMs, known.id],
-            },
-          ]);
+          pending.push({
+            path: file.path,
+            covers: [],
+            claims: known.id,
+            hash: inspection.contentHash,
+            statements: [
+              releaseRef(file.ref, known.id),
+              {
+                sql: `UPDATE books SET file_ref = ?, file_path = ?, file_size = ?, file_mtime = ?,
+                        missing_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                      WHERE id = ?`,
+                params: [file.ref, file.path, file.size, file.modifiedMs, known.id],
+              },
+            ],
+          });
         } else {
-          const id = await addBook(file, bytes, inspection);
+          const write = await prepareBook(file, read.bytes, inspection);
           byHash.set(inspection.contentHash, {
             ...newRow,
-            id,
+            id: write.bookId,
             content_hash: inspection.contentHash,
           });
-          claimed.add(id);
-          summary.added++;
+          claimed.add(write.bookId);
+          pending.push({
+            ...write,
+            added: write.bookId,
+            claims: write.bookId,
+            hash: inspection.contentHash,
+          });
         }
       } catch (e) {
         summary.failed.push({ path: file.path, reason: message(e) });
       }
+      if (pending.length >= FLUSH_BOOKS || Date.now() - flushedAt >= FLUSH_MS) await flush();
     }
+    await flush();
     if (toRead.length)
       onProgress?.({ phase: 'reading', done: toRead.length, total: toRead.length });
 
@@ -447,6 +510,18 @@ type BookRow = {
   file_mtime: number | null;
   missing_at: string | null;
 };
+
+/** Database writes for one book, waiting to be committed with others. */
+interface PendingWrite {
+  path: string;
+  /** Cover files written for it: removed if its statements fail. */
+  covers: string[];
+  statements: Statement[];
+}
+
+/** A group of pending writes is committed at this many books, or after this long. */
+const FLUSH_BOOKS = 50;
+const FLUSH_MS = 1000;
 
 const newRow = { file_ref: null, file_path: '', file_size: 0, file_mtime: null, missing_at: null };
 

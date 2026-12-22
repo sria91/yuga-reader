@@ -54,6 +54,8 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
   const store = handleStore();
   let cached: Promise<DirectoryHandle | null> | undefined;
   const root = () => (cached ??= store.get().catch(() => null));
+  /** File handles from the last listing, by ref. */
+  let handles = new Map<string, FileHandle>();
 
   // Browsers without the permission methods grant a picked handle for good.
   async function permitted(handle: DirectoryHandle): Promise<boolean> {
@@ -83,6 +85,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
       }
       await store.set(handle);
       cached = Promise.resolve(handle);
+      handles = new Map();
       return { name: handle.name };
     },
     async access(): Promise<FolderAccess> {
@@ -97,9 +100,11 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     },
     async list(onProgress) {
       const listing: FolderListing = { files: [], skipped: [] };
+      const found = new Map<string, FileHandle>();
       const pending: [DirectoryHandle, string][] = [[await granted(), '']];
       while (pending.length) {
         const [dir, rel] = pending.shift()!;
+        const books: [string, FileHandle][] = [];
         try {
           for await (const entry of dir.values()) {
             if (entry.name.startsWith('.')) continue;
@@ -107,25 +112,34 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
             if (entry.kind === 'directory') {
               if (isEpubName(entry.name)) listing.skipped.push({ path, reason: unpacked });
               else pending.push([entry, path]);
-            } else if (isEpubName(entry.name)) {
-              const file = await entry.getFile();
-              addFile(listing, path, file);
-              if (listing.files.length % 50 === 0) onProgress?.(listing.files.length);
-            }
+            } else if (isEpubName(entry.name)) books.push([path, entry]);
           }
+          // Sizes and dates, a folder at a time: one by one, a large library lists slowly.
+          const files = await Promise.all(books.map(([, handle]) => handle.getFile()));
+          books.forEach(([path, handle], i) => {
+            addFile(listing, path, files[i]!);
+            found.set(path, handle);
+          });
+          onProgress?.(listing.files.length);
         } catch (e) {
           if (!rel) throw e;
           listing.skipped.push({ path: rel, reason: `Could not open the folder: ${message(e)}` });
         }
       }
+      handles = found;
       onProgress?.(listing.files.length);
       return listing;
     },
     async read(ref) {
       const parts = checkedRef(ref);
-      let dir = await granted();
-      for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
-      return readFile(await (await dir.getFileHandle(parts.at(-1)!)).getFile());
+      // A scan reads what it just listed: skip walking the path again.
+      let handle = handles.get(ref);
+      if (!handle) {
+        let dir = await granted();
+        for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+        handle = await dir.getFileHandle(parts.at(-1)!);
+      } else await granted();
+      return readFile(await handle.getFile());
     },
   };
 }

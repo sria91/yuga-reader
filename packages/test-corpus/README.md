@@ -27,3 +27,18 @@ Each `book.epub` sits next to `book.expected.json`:
 ```
 
 Hostile fixtures also include `"expectError": "<ContainerError variant>"`.
+
+## Generated fixtures
+
+`scripts/make_synthetic.py` writes the synthetic books checked in here.
+
+`scripts/make_large_library.py` writes a large library folder for the performance budgets
+(docs/DEVELOPMENT_PLAN.md §6.8). It is not checked in: 5,000 books are about 60 MB.
+
+```sh
+python3 packages/test-corpus/scripts/make_large_library.py /tmp/Books-5000 5000
+YUGA_PERF_LIBRARY=/tmp/Books-5000 pnpm --filter @yuga/app test:perf
+```
+
+The check scans the folder in Chromium, then times a rescan, searches, scrolling and a reload
+against the budgets.

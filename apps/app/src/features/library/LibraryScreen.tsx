@@ -10,7 +10,7 @@ import type {
 import { useLibrary } from '../../library/useLibrary.ts';
 import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
-import { BookCover } from './BookCover.tsx';
+import { BookGrid } from './BookGrid.tsx';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
@@ -116,40 +116,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
         )}
 
         {books && books.length > 0 ? (
-          <div className="grid flex-1 grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] content-start gap-6 p-6">
-            {books.map((book) => (
-              <article key={book.id}>
-                <button
-                  type="button"
-                  onClick={() => onOpenBook?.(book.id)}
-                  className="flex w-full flex-col gap-2 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-4"
-                >
-                  <BookCover coverPath={book.coverPath} title={book.title} />
-                  {book.progressPct > 0 && (
-                    <div
-                      role="progressbar"
-                      aria-label={`${Math.round(book.progressPct)}% read`}
-                      aria-valuenow={Math.round(book.progressPct)}
-                      className="h-1 overflow-hidden rounded bg-stone-200 dark:bg-stone-700"
-                    >
-                      <div
-                        className="h-full bg-stone-700 dark:bg-stone-300"
-                        style={{ width: `${book.progressPct}%` }}
-                      />
-                    </div>
-                  )}
-                  <span>
-                    <span className="line-clamp-2 text-sm font-medium">{book.title}</span>
-                    {book.authors && (
-                      <span className="line-clamp-1 text-xs text-stone-500 dark:text-stone-400">
-                        {book.authors}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              </article>
-            ))}
-          </div>
+          <BookGrid books={books} onOpenBook={onOpenBook} />
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
             {!books || !folder ? (
