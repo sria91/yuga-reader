@@ -88,6 +88,41 @@ test('a rescan adds new books and hides removed ones, which come back at their p
   await expect(page.getByTestId('reader-progress')).toHaveText(progress!);
 });
 
+test('searches, sorts and filters the library, keeping the sort after reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.put('c.epub', 'hostile/scripted-content.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(3);
+  const titles = page.getByRole('article').locator('.font-medium');
+
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('voy');
+  await expect(titles).toHaveText(['The Synthetic Voyage']);
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('ada host');
+  await expect(titles).toHaveText(['Hostile Scripts']);
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('');
+
+  // "The" is ignored when sorting by title.
+  await page.getByRole('combobox', { name: 'Sort' }).selectOption('Title');
+  await expect(titles).toHaveText(['Hostile Scripts', 'Outbound Links', 'The Synthetic Voyage']);
+
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Reading');
+  await expect(page.getByText('No matching books')).toBeVisible();
+  await page.getByRole('button', { name: 'Show all books' }).click();
+  await expect(titles).toHaveCount(3);
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  await expect(page.getByRole('combobox', { name: 'Sort' })).toHaveValue('title', {
+    timeout: 15_000,
+  });
+  await expect(titles).toHaveText(['Hostile Scripts', 'Outbound Links', 'The Synthetic Voyage']);
+});
+
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();

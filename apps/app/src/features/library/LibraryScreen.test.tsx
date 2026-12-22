@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { createFakeLibraryPlatform, createFakePlatform } from '../../test/fakePlatform.ts';
 import { renderWithProviders } from '../../test/render.tsx';
+import { createLibrary } from '../../library/library.ts';
 import { LibraryScreen } from './LibraryScreen.tsx';
 
 const EMMA = {
@@ -86,5 +87,63 @@ describe('LibraryScreen', () => {
     await renderWithProviders(<LibraryScreen />, platform);
     expect(await screen.findByRole('button', { name: 'Choose “Books” again' })).toBeInTheDocument();
     expect(screen.getByText(/can’t keep access to a folder between visits/)).toBeInTheDocument();
+  });
+
+  describe('toolbar', () => {
+    const SHELF = {
+      ...EMMA,
+      dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+    };
+    const shown = () =>
+      screen.getAllByRole('article').map((a) => a.querySelector('.font-medium')!.textContent);
+
+    async function shelf() {
+      const platform = await createFakeLibraryPlatform(SHELF, {
+        'a.epub': 'emma',
+        'b.epub': 'pride',
+        'c.epub': 'dune',
+      });
+      await renderWithProviders(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Dune/ });
+      return platform;
+    }
+
+    it('searches as you type, and clears with Escape', async () => {
+      await shelf();
+      const search = screen.getByRole('searchbox', { name: 'Search library' });
+      await userEvent.type(search, 'aust');
+      await waitFor(() => expect(shown()).toEqual(['Emma']));
+      expect(screen.getByTestId('book-count')).toHaveTextContent('1 book');
+      await userEvent.type(search, '{Escape}');
+      await waitFor(() => expect(shown()).toHaveLength(3));
+      expect(screen.getByTestId('book-count')).toHaveTextContent('3 books');
+    });
+
+    it('offers to show everything when nothing matches', async () => {
+      await shelf();
+      await userEvent.type(screen.getByRole('searchbox'), 'zzz');
+      await userEvent.click(await screen.findByRole('button', { name: 'Show all books' }));
+      await waitFor(() => expect(shown()).toHaveLength(3));
+      expect(screen.getByRole('searchbox')).toHaveValue('');
+    });
+
+    it('sorts and filters, and remembers both', async () => {
+      const platform = await shelf();
+      expect(shown()).toEqual(['Dune', 'Pride and Prejudice', 'Emma']);
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Sort' }), 'Title');
+      await waitFor(() => expect(shown()).toEqual(['Dune', 'Emma', 'Pride and Prejudice']));
+
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'Reading');
+      expect(await screen.findByText('No matching books')).toBeInTheDocument();
+      // The toolbar stays, so the filter can be changed back.
+      expect(screen.getByRole('combobox', { name: 'Show' })).toHaveValue('reading');
+
+      await waitFor(async () =>
+        expect(await createLibrary(platform).getLibraryView()).toEqual({
+          sort: 'title',
+          status: 'reading',
+        }),
+      );
+    });
   });
 });

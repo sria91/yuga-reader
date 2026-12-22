@@ -1,6 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
-import { useEffect } from 'react';
-import type { ScanProgress, ScanSummary } from '../../library/library.ts';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useDeferredValue, useEffect, useState } from 'react';
+import type {
+  BookSort,
+  BookStatusFilter,
+  LibraryView,
+  ScanProgress,
+  ScanSummary,
+} from '../../library/library.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
@@ -18,7 +24,29 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
     useLibraryFolder();
 
   const { data: info } = useQuery({ queryKey: ['platform-info'], queryFn: () => platform.info() });
-  const { data: books } = useQuery({ queryKey: ['books'], queryFn: () => library.listBooks() });
+  const queryClient = useQueryClient();
+  const { data: view } = useQuery({
+    queryKey: ['library-view'],
+    queryFn: () => library.getLibraryView(),
+  });
+  const [search, setSearch] = useState('');
+  // Typing stays responsive in a large library: the grid catches up.
+  const deferredSearch = useDeferredValue(search.trim());
+  const { data: books } = useQuery({
+    queryKey: ['books', { search: deferredSearch, ...view }],
+    queryFn: () => library.listBooks({ search: deferredSearch, ...view }),
+    enabled: !!view,
+    // Keeps the grid in place while the next results load, instead of flashing "Loading…".
+    placeholderData: keepPreviousData,
+  });
+  const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all';
+
+  const changeView = (change: Partial<LibraryView>) => {
+    if (!view) return;
+    const next = { ...view, ...change };
+    queryClient.setQueryData(['library-view'], next);
+    void library.saveLibraryView(next);
+  };
 
   useEffect(scanOnStart, [scanOnStart]);
   const scanning = scan.status === 'scanning';
@@ -76,78 +104,180 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
         <ScanStatus scan={scan} />
       </div>
 
-      {books && books.length > 0 ? (
-        <main className="grid flex-1 grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] content-start gap-6 p-6">
-          {books.map((book) => (
-            <article key={book.id}>
-              <button
-                type="button"
-                onClick={() => onOpenBook?.(book.id)}
-                className="flex w-full flex-col gap-2 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-4"
-              >
-                <BookCover coverPath={book.coverPath} title={book.title} />
-                {book.progressPct > 0 && (
-                  <div
-                    role="progressbar"
-                    aria-label={`${Math.round(book.progressPct)}% read`}
-                    aria-valuenow={Math.round(book.progressPct)}
-                    className="h-1 overflow-hidden rounded bg-stone-200 dark:bg-stone-700"
-                  >
+      <main className="flex flex-1 flex-col">
+        {view && books && (books.length > 0 || filtered) && (
+          <LibraryToolbar
+            view={view}
+            search={search}
+            count={books.length}
+            onSearch={setSearch}
+            onChange={changeView}
+          />
+        )}
+
+        {books && books.length > 0 ? (
+          <div className="grid flex-1 grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] content-start gap-6 p-6">
+            {books.map((book) => (
+              <article key={book.id}>
+                <button
+                  type="button"
+                  onClick={() => onOpenBook?.(book.id)}
+                  className="flex w-full flex-col gap-2 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-4"
+                >
+                  <BookCover coverPath={book.coverPath} title={book.title} />
+                  {book.progressPct > 0 && (
                     <div
-                      className="h-full bg-stone-700 dark:bg-stone-300"
-                      style={{ width: `${book.progressPct}%` }}
-                    />
-                  </div>
-                )}
-                <span>
-                  <span className="line-clamp-2 text-sm font-medium">{book.title}</span>
-                  {book.authors && (
-                    <span className="line-clamp-1 text-xs text-stone-500 dark:text-stone-400">
-                      {book.authors}
-                    </span>
+                      role="progressbar"
+                      aria-label={`${Math.round(book.progressPct)}% read`}
+                      aria-valuenow={Math.round(book.progressPct)}
+                      className="h-1 overflow-hidden rounded bg-stone-200 dark:bg-stone-700"
+                    >
+                      <div
+                        className="h-full bg-stone-700 dark:bg-stone-300"
+                        style={{ width: `${book.progressPct}%` }}
+                      />
+                    </div>
                   )}
-                </span>
-              </button>
-            </article>
-          ))}
-        </main>
-      ) : (
-        <main className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-          {!books || !folder ? (
-            <p className="text-lg font-medium">Loading…</p>
-          ) : folder.access === 'none' ? (
-            <>
-              <p className="text-lg font-medium">Choose your library folder</p>
-              <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
-                Yuga reads the EPUB books in a folder and its subfolders, where they are. Nothing is
-                copied.
-              </p>
-              <button
-                type="button"
-                onClick={() => void chooseFolder()}
-                className={primaryButtonClass}
-              >
-                Choose folder
-              </button>
-            </>
-          ) : scanning ? (
-            <p className="text-lg font-medium">Looking for books…</p>
-          ) : (
-            <>
-              <p className="text-lg font-medium">No books found</p>
-              {folder.access === 'granted' && (
-                <p className="text-sm text-stone-500 dark:text-stone-400">
-                  Add EPUB files to “{folder.folder?.name}”, then rescan.
+                  <span>
+                    <span className="line-clamp-2 text-sm font-medium">{book.title}</span>
+                    {book.authors && (
+                      <span className="line-clamp-1 text-xs text-stone-500 dark:text-stone-400">
+                        {book.authors}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            {!books || !folder ? (
+              <p className="text-lg font-medium">Loading…</p>
+            ) : folder.access === 'none' ? (
+              <>
+                <p className="text-lg font-medium">Choose your library folder</p>
+                <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
+                  Yuga reads the EPUB books in a folder and its subfolders, where they are. Nothing
+                  is copied.
                 </p>
-              )}
-            </>
-          )}
-        </main>
-      )}
+                <button
+                  type="button"
+                  onClick={() => void chooseFolder()}
+                  className={primaryButtonClass}
+                >
+                  Choose folder
+                </button>
+              </>
+            ) : filtered ? (
+              <>
+                <p className="text-lg font-medium">No matching books</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    changeView({ status: 'all' });
+                  }}
+                  className={buttonClass}
+                >
+                  Show all books
+                </button>
+              </>
+            ) : scanning ? (
+              <p className="text-lg font-medium">Looking for books…</p>
+            ) : (
+              <>
+                <p className="text-lg font-medium">No books found</p>
+                {folder.access === 'granted' && (
+                  <p className="text-sm text-stone-500 dark:text-stone-400">
+                    Add EPUB files to “{folder.folder?.name}”, then rescan.
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </main>
 
       <footer className="px-6 py-3 text-xs text-stone-500 dark:text-stone-400">
         {info ? `${info.kind} · ${info.os} · core ${info.coreVersion}` : 'Loading…'}
       </footer>
+    </div>
+  );
+}
+
+const SORT_LABELS: Record<BookSort, string> = {
+  added: 'Recently added',
+  title: 'Title',
+  author: 'Author',
+  recent: 'Recently read',
+};
+
+const STATUS_LABELS: Record<BookStatusFilter, string> = {
+  all: 'All books',
+  unread: 'Unread',
+  reading: 'Reading',
+  finished: 'Finished',
+};
+
+const fieldClass =
+  'rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm dark:border-stone-600 dark:bg-stone-800';
+
+function LibraryToolbar({
+  view,
+  search,
+  count: shown,
+  onSearch,
+  onChange,
+}: {
+  view: LibraryView;
+  search: string;
+  count: number;
+  onSearch: (search: string) => void;
+  onChange: (change: Partial<LibraryView>) => void;
+}) {
+  return (
+    <div role="search" className="flex flex-wrap items-center gap-3 px-6 pt-4">
+      <input
+        type="search"
+        aria-label="Search library"
+        placeholder="Search title, author, series…"
+        value={search}
+        onChange={(e) => onSearch(e.target.value)}
+        onKeyDown={(e) => e.key === 'Escape' && onSearch('')}
+        className={`${fieldClass} min-w-0 flex-1 basis-48`}
+      />
+      <label className="flex items-center gap-2 text-sm">
+        Sort
+        <select
+          value={view.sort}
+          onChange={(e) => onChange({ sort: e.target.value as BookSort })}
+          className={fieldClass}
+        >
+          {Object.entries(SORT_LABELS).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="flex items-center gap-2 text-sm">
+        Show
+        <select
+          value={view.status}
+          onChange={(e) => onChange({ status: e.target.value as BookStatusFilter })}
+          className={fieldClass}
+        >
+          {Object.entries(STATUS_LABELS).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="book-count">
+        {count(shown, 'book')}
+      </p>
     </div>
   );
 }

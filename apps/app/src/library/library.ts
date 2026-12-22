@@ -2,7 +2,7 @@
  * Library operations, written once against the PlatformAdapter primitives so
  * native and web behave identically.
  */
-import type { Statement } from '@yuga/db';
+import type { SqlValue, Statement } from '@yuga/db';
 import { normalizeSettings, type ReaderSettings } from '@yuga/reader';
 import type {
   BookInspection,
@@ -37,6 +37,22 @@ export class BookUnavailableError extends Error {
   override name = 'BookUnavailableError';
 }
 
+export type BookSort = 'added' | 'title' | 'author' | 'recent';
+export type BookStatusFilter = 'all' | 'unread' | 'reading' | 'finished';
+
+/** How the library grid is sorted and filtered; kept between visits. */
+export interface LibraryView {
+  sort: BookSort;
+  status: BookStatusFilter;
+}
+
+export const defaultLibraryView: LibraryView = { sort: 'added', status: 'all' };
+
+export interface BookQuery extends Partial<LibraryView> {
+  /** Words to find in title, authors, series, tags or description; each may be a prefix. */
+  search?: string;
+}
+
 export interface BookSummary {
   id: string;
   title: string;
@@ -69,7 +85,10 @@ export interface Library {
    * are read. A call while a scan runs joins it (and gets no progress).
    */
   scan(onProgress?: (progress: ScanProgress) => void): Promise<ScanSummary>;
-  listBooks(): Promise<BookSummary[]>;
+  /** Books in the folder, sorted and filtered; all of them, newest first, by default. */
+  listBooks(query?: BookQuery): Promise<BookSummary[]>;
+  getLibraryView(): Promise<LibraryView>;
+  saveLibraryView(view: LibraryView): Promise<LibraryView>;
   getBook(bookId: string): Promise<{ id: string; title: string } | null>;
   getReadingState(bookId: string): Promise<ReadingState | null>;
   /** Global reader settings, always valid (see `normalizeSettings`). */
@@ -84,6 +103,27 @@ export interface Library {
 
 export function createLibrary(platform: PlatformAdapter): Library {
   const { core, db, storage, source } = platform;
+
+  /** A global setting's parsed value; undefined if unset or unreadable. */
+  async function getSetting(key: string): Promise<unknown> {
+    const [row] = await db.select<{ value_json: string }>(
+      "SELECT value_json FROM settings WHERE scope = 'global' AND key = ?",
+      [key],
+    );
+    try {
+      return row ? JSON.parse(row.value_json) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function putSetting(key: string, value: unknown) {
+    await db.execute(
+      `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
+       ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
+      [key, JSON.stringify(value)],
+    );
+  }
 
   /** Reads, inspects and inserts a book new to the library; returns its id. */
   async function addBook(file: SourceFile, bytes: Uint8Array, inspection: BookInspection) {
@@ -220,34 +260,69 @@ export function createLibrary(platform: PlatformAdapter): Library {
       return running;
     },
 
-    listBooks: () =>
-      db
-        .select<{
-          id: string;
-          title: string;
-          authors: string | null;
-          cover_path: string | null;
-          progress_pct: number | null;
-          added_at: string;
-        }>(
-          `SELECT b.id, b.title, b.cover_path, b.added_at, rs.progress_pct,
+    async listBooks(query = {}) {
+      const { sort, status } = normalizeView(query);
+      const where = ['b.deleted_at IS NULL', 'b.missing_at IS NULL'];
+      const params: SqlValue[] = [];
+      const match = ftsQuery(query.search ?? '');
+      if (match) {
+        where.push('b.id IN (SELECT book_id FROM books_fts WHERE books_fts MATCH ?)');
+        params.push(match);
+      }
+      if (status !== 'all') {
+        where.push("coalesce(rs.status, 'unread') = ?");
+        params.push(status);
+      }
+      const rows = await db.select<{
+        id: string;
+        title: string;
+        sort_title: string;
+        authors: string | null;
+        author_sort: string | null;
+        cover_path: string | null;
+        progress_pct: number | null;
+        added_at: string;
+      }>(
+        `SELECT b.id, b.title, b.sort_title, b.cover_path, b.added_at, rs.progress_pct,
            (SELECT group_concat(name, ', ') FROM (
               SELECT a.name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
-              WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position)) AS authors
+              WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position)) AS authors,
+           (SELECT a.sort_name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
+              WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position LIMIT 1) AS author_sort
          FROM books b LEFT JOIN reading_state rs ON rs.book_id = b.id
-         WHERE b.deleted_at IS NULL AND b.missing_at IS NULL
-         ORDER BY b.added_at DESC, b.rowid DESC`,
-        )
-        .then((rows) =>
-          rows.map((r) => ({
-            id: r.id,
-            title: r.title,
-            authors: r.authors,
-            coverPath: r.cover_path,
-            progressPct: r.progress_pct ?? 0,
-            addedAt: r.added_at,
-          })),
-        ),
+         WHERE ${where.join(' AND ')}
+         ORDER BY ${ORDER_BY[sort]}`,
+        params,
+      );
+      // SQLite compares bytes ("Émile" after "Zola"); text sorts use the locale's rules.
+      if (sort === 'title') rows.sort((x, y) => compareText(x.sort_title, y.sort_title));
+      if (sort === 'author') {
+        rows.sort(
+          (x, y) =>
+            Number(x.author_sort === null) - Number(y.author_sort === null) ||
+            compareText(x.author_sort ?? '', y.author_sort ?? '') ||
+            compareText(x.sort_title, y.sort_title),
+        );
+      }
+      return rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        authors: r.authors,
+        coverPath: r.cover_path,
+        progressPct: r.progress_pct ?? 0,
+        addedAt: r.added_at,
+      }));
+    },
+
+    async getLibraryView() {
+      return normalizeView(await getSetting('library-view'));
+    },
+
+    async saveLibraryView(view) {
+      const valid = normalizeView(view);
+      await putSetting('library-view', valid);
+      return valid;
+    },
 
     async getBook(bookId) {
       const [row] = await db.select<{ id: string; title: string }>(
@@ -258,24 +333,12 @@ export function createLibrary(platform: PlatformAdapter): Library {
     },
 
     async getReaderSettings() {
-      const [row] = await db.select<{ value_json: string }>(
-        "SELECT value_json FROM settings WHERE scope = 'global' AND key = 'reader'",
-      );
-      if (!row) return normalizeSettings(undefined);
-      try {
-        return normalizeSettings(JSON.parse(row.value_json));
-      } catch {
-        return normalizeSettings(undefined);
-      }
+      return normalizeSettings(await getSetting('reader'));
     },
 
     async saveReaderSettings(settings) {
       const valid = normalizeSettings(settings);
-      await db.execute(
-        `INSERT INTO settings (scope, key, value_json) VALUES ('global', 'reader', ?)
-         ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
-        [JSON.stringify(valid)],
-      );
+      await putSetting('reader', valid);
       return valid;
     },
 
@@ -336,6 +399,43 @@ export function createLibrary(platform: PlatformAdapter): Library {
       return bytes?.byteLength ? new Blob([bytes as Uint8Array<ArrayBuffer>], { type }) : null;
     },
   };
+}
+
+const ORDER_BY: Record<BookSort, string> = {
+  added: 'b.added_at DESC, b.rowid DESC',
+  // Title and author are re-sorted with the locale's collation; rowid keeps ties stable.
+  title: 'b.rowid',
+  author: 'b.rowid',
+  // Most recently opened first; never-opened books after, newest first.
+  recent: 'rs.last_opened_at IS NULL, rs.last_opened_at DESC, b.added_at DESC, b.rowid DESC',
+};
+
+const SORTS = Object.keys(ORDER_BY) as BookSort[];
+const STATUSES: BookStatusFilter[] = ['all', 'unread', 'reading', 'finished'];
+
+/** Any stored or passed value as a valid view; unknown fields fall back to the default. */
+function normalizeView(value: unknown): LibraryView {
+  const v = (value && typeof value === 'object' ? value : {}) as Partial<Record<string, unknown>>;
+  return {
+    sort: SORTS.includes(v.sort as BookSort) ? (v.sort as BookSort) : defaultLibraryView.sort,
+    status: STATUSES.includes(v.status as BookStatusFilter)
+      ? (v.status as BookStatusFilter)
+      : defaultLibraryView.status,
+  };
+}
+
+/**
+ * Typed words as an FTS5 query: every word must match, each as a prefix, so
+ * results appear while typing. Words are quoted, so FTS5 syntax (AND, *, ")
+ * is searched for as text. Empty if there is nothing to search for.
+ */
+export function ftsQuery(search: string): string {
+  return search
+    .split(/\s+/)
+    .map((word) => word.replace(/"/g, ''))
+    .filter((word) => /[\p{L}\p{N}]/u.test(word))
+    .map((word) => `"${word}"*`)
+    .join(' ');
 }
 
 type BookRow = {

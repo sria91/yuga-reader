@@ -4,6 +4,8 @@ import { createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.t
 import {
   BookUnavailableError,
   createLibrary,
+  defaultLibraryView,
+  ftsQuery,
   sortTitle,
   titleFromFileName,
   type Library,
@@ -346,6 +348,156 @@ describe('reading position', () => {
       title: 'Emma',
     });
     expect(await library.getBook('missing')).toBeNull();
+  });
+});
+
+describe('listing books', () => {
+  const SHELF = {
+    hobbit: {
+      title: 'The Hobbit',
+      language: 'en',
+      authors: [{ name: 'J. R. R. Tolkien', sortName: 'Tolkien, J. R. R.', role: 'aut' }],
+      description: 'A journey there and back again.',
+    },
+    emile: {
+      title: 'Émile',
+      language: 'fr',
+      authors: [{ name: 'Jean-Jacques Rousseau', sortName: 'Rousseau, Jean-Jacques', role: 'aut' }],
+    },
+    dune: {
+      title: 'Dune',
+      authors: [{ name: 'Frank Herbert', sortName: 'Herbert, Frank', role: 'aut' }],
+      series: { name: 'Dune Chronicles', index: 1 },
+    },
+    anon: { title: 'Beowulf' },
+  };
+
+  /** Scanned in path order, so a.epub is the oldest book and d.epub the newest. */
+  async function shelf() {
+    const platform = await createFakeLibraryPlatform(SHELF, {
+      'a.epub': 'hobbit',
+      'b.epub': 'emile',
+      'c.epub': 'dune',
+      'd.epub': 'anon',
+    });
+    const library = createLibrary(platform);
+    await library.scan();
+    const books = await library.listBooks();
+    const id = (title: string) => books.find((b) => b.title === title)!.id;
+    return { platform, library, id };
+  }
+
+  const list = async (library: Library, query: Parameters<Library['listBooks']>[0]) =>
+    (await library.listBooks(query)).map((b) => b.title);
+
+  it('lists newest first by default', async () => {
+    const { library } = await shelf();
+    expect(await list(library, {})).toEqual(['Beowulf', 'Dune', 'Émile', 'The Hobbit']);
+  });
+
+  it('sorts by title, ignoring English articles and accents', async () => {
+    const { library } = await shelf();
+    expect(await list(library, { sort: 'title' })).toEqual([
+      'Beowulf',
+      'Dune',
+      'Émile',
+      'The Hobbit',
+    ]);
+  });
+
+  it('sorts by first author, books without one last', async () => {
+    const { library } = await shelf();
+    expect(await list(library, { sort: 'author' })).toEqual([
+      'Dune',
+      'Émile',
+      'The Hobbit',
+      'Beowulf',
+    ]);
+  });
+
+  it('sorts by most recently read, then unopened books newest first', async () => {
+    const { library, id } = await shelf();
+    await library.saveReadingPosition(id('The Hobbit'), { cfi: 'epubcfi(/6/2!)', fraction: 0.2 });
+    await new Promise((r) => setTimeout(r, 5));
+    await library.saveReadingPosition(id('Émile'), { cfi: 'epubcfi(/6/2!)', fraction: 0.2 });
+    expect(await list(library, { sort: 'recent' })).toEqual([
+      'Émile',
+      'The Hobbit',
+      'Beowulf',
+      'Dune',
+    ]);
+  });
+
+  it('filters by reading status', async () => {
+    const { library, id } = await shelf();
+    await library.saveReadingPosition(id('Dune'), { cfi: 'epubcfi(/6/2!)', fraction: 0.3 });
+    await library.saveReadingPosition(id('Beowulf'), { cfi: 'epubcfi(/6/9!)', fraction: 1 });
+    expect(await list(library, { status: 'reading' })).toEqual(['Dune']);
+    expect(await list(library, { status: 'finished' })).toEqual(['Beowulf']);
+    expect(await list(library, { status: 'unread', sort: 'title' })).toEqual([
+      'Émile',
+      'The Hobbit',
+    ]);
+  });
+
+  it('searches title, authors, series and description by word prefix', async () => {
+    const { library } = await shelf();
+    expect(await list(library, { search: 'hob' })).toEqual(['The Hobbit']);
+    expect(await list(library, { search: 'tolk' })).toEqual(['The Hobbit']);
+    expect(await list(library, { search: 'chronicles' })).toEqual(['Dune']);
+    expect(await list(library, { search: 'journey' })).toEqual(['The Hobbit']);
+    // Every word must match, in any field.
+    expect(await list(library, { search: 'frank dune' })).toEqual(['Dune']);
+    expect(await list(library, { search: 'frank hobbit' })).toEqual([]);
+  });
+
+  it('ignores case and accents in searches', async () => {
+    const { library } = await shelf();
+    expect(await list(library, { search: 'EMILE' })).toEqual(['Émile']);
+    expect(await list(library, { search: 'rousseau' })).toEqual(['Émile']);
+  });
+
+  it('combines a search with a filter and a sort', async () => {
+    const { library, id } = await shelf();
+    await library.saveReadingPosition(id('Dune'), { cfi: 'epubcfi(/6/2!)', fraction: 0.3 });
+    expect(await list(library, { search: 'e', sort: 'title', status: 'unread' })).toEqual([
+      'Émile',
+    ]);
+  });
+
+  it('treats search syntax as text and blank searches as no search', async () => {
+    const { library } = await shelf();
+    for (const search of ['"', 'AND', 'hob*"', 'NEAR(', '(', '-', '  ']) {
+      await expect(library.listBooks({ search })).resolves.toBeDefined();
+    }
+    expect(await list(library, { search: '  ' })).toHaveLength(4);
+    expect(await list(library, { search: '"hobbit"' })).toEqual(['The Hobbit']);
+  });
+
+  it('leaves books no longer in the folder out of searches', async () => {
+    const { platform, library } = await shelf();
+    platform.source.files.delete('a.epub');
+    await library.scan();
+    expect(await list(library, { search: 'hobbit' })).toEqual([]);
+  });
+
+  it('keeps the sort and filter between visits, ignoring stored nonsense', async () => {
+    const { platform, library } = await shelf();
+    expect(await library.getLibraryView()).toEqual(defaultLibraryView);
+    await library.saveLibraryView({ sort: 'author', status: 'reading' });
+    expect(await library.getLibraryView()).toEqual({ sort: 'author', status: 'reading' });
+    await platform.db.execute(
+      `UPDATE settings SET value_json = '{"sort":"price","status":"reading"}' WHERE key = 'library-view'`,
+    );
+    expect(await library.getLibraryView()).toEqual({ sort: 'added', status: 'reading' });
+  });
+});
+
+describe('ftsQuery', () => {
+  it('quotes each word as a prefix and drops punctuation-only words', () => {
+    expect(ftsQuery('  jane  aus ')).toBe('"jane"* "aus"*');
+    expect(ftsQuery('say "hello" - AND')).toBe('"say"* "hello"* "AND"*');
+    expect(ftsQuery('')).toBe('');
   });
 });
 
