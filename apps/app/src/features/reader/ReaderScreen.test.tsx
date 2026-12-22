@@ -4,7 +4,7 @@ import type { ReaderController, ReaderEvents, RelocateEvent } from '@yuga/reader
 import { defaultReaderSettings } from '@yuga/reader';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLibrary } from '../../library/library.ts';
-import { createFakePlatform, fakeFile } from '../../test/fakePlatform.ts';
+import { createFakeLibraryPlatform } from '../../test/fakePlatform.ts';
 import { renderWithProviders } from '../../test/render.tsx';
 import { ReaderScreen } from './ReaderScreen.tsx';
 
@@ -51,10 +51,14 @@ vi.mock('@yuga/reader', async (importOriginal) => ({
 }));
 
 async function setup() {
-  const platform = await createFakePlatform({ emma: { title: 'Emma' } });
+  const platform = await createFakeLibraryPlatform(
+    { emma: { title: 'Emma' } },
+    { 'emma.epub': 'emma' },
+  );
   const library = createLibrary(platform);
-  const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
-  const bookId = r!.status === 'imported' ? r!.bookId : '';
+  await library.scan();
+  const [book] = await library.listBooks();
+  const bookId = book!.id;
   return { platform, library, bookId };
 }
 

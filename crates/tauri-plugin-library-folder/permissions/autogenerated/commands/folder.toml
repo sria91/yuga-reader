@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-folder"
+description = "Enables the folder command without any pre-configured scope."
+commands.allow = ["folder"]
+
+[[permission]]
+identifier = "deny-folder"
+description = "Denies the folder command without any pre-configured scope."
+commands.deny = ["folder"]

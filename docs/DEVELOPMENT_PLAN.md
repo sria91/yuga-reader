@@ -10,7 +10,7 @@
 
 ### Goals (v1.0)
 
-- Import, organise and search a personal EPUB library (thousands of books).
+- Read, organise and search a personal EPUB library (thousands of books) from one folder, in place (ADR-0003).
 - High-quality reading: reflowable and fixed-layout EPUB 2/3, RTL and vertical text, themes, typography controls.
 - Annotations: highlights, notes, bookmarks; export to Markdown/JSON.
 - Offline-first on every platform; optional account-based sync of progress and annotations.
@@ -72,23 +72,24 @@ Both implementations must pass the same **contract test suite** (§6.3).
 
 ## 3. Data model (v1)
 
-| Table                             | Key columns                                                                                                                                                                             |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `books`                           | id (UUID), content_hash (SHA-256), title, sort_title, language, publisher, published_at, description, cover_path, file_path, file_size, layout (reflowable/fixed), added_at, updated_at |
-| `authors`, `book_authors`         | name, sort_name, role                                                                                                                                                                   |
-| `series`, `book_series`           | name, index                                                                                                                                                                             |
-| `tags`, `book_tags`               | name, colour                                                                                                                                                                            |
-| `collections`, `collection_books` | name, is_smart, rule_json                                                                                                                                                               |
-| `reading_state`                   | book_id, cfi, progress_pct, last_opened_at, status (unread/reading/finished), time_read_s                                                                                               |
-| `annotations`                     | id, book_id, type (highlight/note/bookmark), cfi_range, text, note, colour, created_at, updated_at, deleted_at                                                                          |
-| `settings`                        | key, value_json (global + per-book overrides)                                                                                                                                           |
-| `books_fts`                       | FTS5 over title, authors, series, tags, description                                                                                                                                     |
-| `sync_log`                        | entity, entity_id, op, hlc_timestamp (phase 2)                                                                                                                                          |
+| Table                             | Key columns                                                                                                                                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `books`                           | id (UUID), content_hash (SHA-256), title, sort_title, language, publisher, published_at, description, cover_path, file_path, file_ref, file_size, file_mtime, missing_at, layout (reflowable/fixed), added_at, updated_at |
+| `authors`, `book_authors`         | name, sort_name, role                                                                                                                                                                                                     |
+| `series`, `book_series`           | name, index                                                                                                                                                                                                               |
+| `tags`, `book_tags`               | name, colour                                                                                                                                                                                                              |
+| `collections`, `collection_books` | name, is_smart, rule_json                                                                                                                                                                                                 |
+| `reading_state`                   | book_id, cfi, progress_pct, last_opened_at, status (unread/reading/finished), time_read_s                                                                                                                                 |
+| `annotations`                     | id, book_id, type (highlight/note/bookmark), cfi_range, text, note, colour, created_at, updated_at, deleted_at                                                                                                            |
+| `settings`                        | key, value_json (global + per-book overrides)                                                                                                                                                                             |
+| `books_fts`                       | FTS5 over title, authors, series, tags, description                                                                                                                                                                       |
+| `sync_log`                        | entity, entity_id, op, hlc_timestamp (phase 2)                                                                                                                                                                            |
 
 Rules:
 
 - Books are de-duplicated by `content_hash`.
 - Soft deletes (`deleted_at`) on synced entities.
+- Books are read in place from the library folder. A book no longer found there gets `missing_at` and keeps its reading state and annotations until the same content turns up again.
 - Migrations are versioned SQL in `packages/db` and run identically on native and web.
 
 ---
@@ -112,7 +113,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 ### Phase 1 — Core reading MVP (weeks 3–6)
 
 - `crates/core`: EPUB container/OPF parsing, metadata, cover extraction and thumbnailing, content hashing.
-- Import: file picker, drag-and-drop (desktop/web), share-to-app intent (mobile).
+- Library folder: pick one folder; a recursive scan (on start, after picking, and on Rescan) adds new books and hides missing ones, which keep their reading position (ADR-0003).
 - Library grid/list with cover, title, author, progress.
 - `packages/reader`: foliate-js integration — open book, paginate/scroll, TOC navigation, progress, saving and restoring position by CFI.
 - Reader settings: font family/size, line height, margins, themes (light/sepia/dark), paginated vs scrolled.
@@ -124,10 +125,10 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 - Metadata editing (title, authors, series, tags, cover replacement).
 - Collections (manual and smart rules), sorting, filtering, multi-select bulk actions.
 - Full-text library search (FTS5) with instant results.
-- Folder watch / bulk import (desktop), Calibre library import (desktop).
+- Folder watch (rescan on change), Calibre library import (desktop).
 - Delete/archive, duplicate detection.
 
-**Exit:** 5,000-book library imports and stays responsive (see performance budgets, §6.8).
+**Exit:** a 5,000-book library folder scans and stays responsive (see performance budgets, §6.8).
 
 ### Phase 3 — Annotations and reading features (weeks 10–12)
 
@@ -200,7 +201,7 @@ Coverage targets: ≥ 85 % for `crates/core` and `packages/reader`; ≥ 70 % for
 
 ### 6.2 Key user journeys (E2E)
 
-1. First launch → import 3 books → see them in the library with covers.
+1. First launch → choose a folder of 3 books → see them in the library with covers.
 2. Open book → change theme and font → page forward 20 pages → quit → relaunch → same position and settings.
 3. Highlight passage → add note → find it in the annotation panel → export to Markdown.
 4. Search library by author; search inside a book; jump to result.

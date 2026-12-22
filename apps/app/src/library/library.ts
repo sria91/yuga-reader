@@ -4,19 +4,38 @@
  */
 import type { Statement } from '@yuga/db';
 import { normalizeSettings, type ReaderSettings } from '@yuga/reader';
-import type { BookMetadata, PlatformAdapter } from '../platform/types.ts';
+import type {
+  BookInspection,
+  BookMetadata,
+  PlatformAdapter,
+  SkippedFile,
+  SourceFile,
+} from '../platform/types.ts';
 import { uuidv7 } from './ids.ts';
 
-/** A file to import: a browser `File`, or anything with the same shape. */
-export interface ImportFile {
-  name: string;
-  arrayBuffer(): Promise<ArrayBuffer>;
+/** What a scan of the library folder changed. */
+export interface ScanSummary {
+  /** Books new to the library. */
+  added: number;
+  /** Books that had gone missing and were found again, reading position intact. */
+  restored: number;
+  /** Books no longer in the folder: hidden, with their reading position kept. */
+  removed: number;
+  /** Books still where they were, or moved within the folder. */
+  unchanged: number;
+  /** Extra copies of a book already in the library. */
+  duplicates: string[];
+  /** Files that could not be used, and why. */
+  failed: SkippedFile[];
 }
 
-export type ImportResult =
-  | { status: 'imported'; fileName: string; bookId: string; title: string }
-  | { status: 'duplicate'; fileName: string; bookId: string; title: string }
-  | { status: 'failed'; fileName: string; error: string };
+export type ScanProgress =
+  { phase: 'listing'; found: number } | { phase: 'reading'; done: number; total: number };
+
+/** Thrown by `readBookBytes` when the book's file cannot be read now. */
+export class BookUnavailableError extends Error {
+  override name = 'BookUnavailableError';
+}
 
 export interface BookSummary {
   id: string;
@@ -44,7 +63,12 @@ export interface ReadingState {
 }
 
 export interface Library {
-  importBooks(files: readonly ImportFile[]): Promise<ImportResult[]>;
+  /**
+   * Brings the library in line with the folder: adds new books, hides ones
+   * that are gone and restores ones that came back. Only new or changed files
+   * are read. A call while a scan runs joins it (and gets no progress).
+   */
+  scan(onProgress?: (progress: ScanProgress) => void): Promise<ScanSummary>;
   listBooks(): Promise<BookSummary[]>;
   getBook(bookId: string): Promise<{ id: string; title: string } | null>;
   getReadingState(bookId: string): Promise<ReadingState | null>;
@@ -59,36 +83,15 @@ export interface Library {
 }
 
 export function createLibrary(platform: PlatformAdapter): Library {
-  const { core, db, storage } = platform;
+  const { core, db, storage, source } = platform;
 
-  async function importOne(file: ImportFile): Promise<ImportResult> {
-    const fileName = file.name;
-    let bytes: Uint8Array;
-    let inspection;
-    try {
-      bytes = new Uint8Array(await file.arrayBuffer());
-      inspection = await core.inspect(bytes);
-    } catch (e) {
-      return { status: 'failed', fileName, error: message(e) };
-    }
+  /** Reads, inspects and inserts a book new to the library; returns its id. */
+  async function addBook(file: SourceFile, bytes: Uint8Array, inspection: BookInspection) {
     const { contentHash, metadata } = inspection;
-    const title = metadata.title ?? titleFromFileName(fileName);
-
-    const [existing] = await db.select<{ id: string; title: string }>(
-      'SELECT id, title FROM books WHERE content_hash = ?',
-      [contentHash],
-    );
-    if (existing)
-      return { status: 'duplicate', fileName, bookId: existing.id, title: existing.title };
-
     const bookId = uuidv7();
-    const filePath = `books/${bookId}.epub`;
     const written: string[] = [];
     try {
-      await storage.write(filePath, bytes);
-      written.push(filePath);
-
-      // A broken cover never blocks the import.
+      // A broken cover never keeps a book out of the library.
       let coverPath: string | null = null;
       const cover = metadata.cover && (await core.extractCover(bytes).catch(() => null));
       if (cover) {
@@ -102,39 +105,119 @@ export function createLibrary(platform: PlatformAdapter): Library {
           written.push(coverPath);
         }
       }
-
-      await db.batch(
-        insertBook({
+      await db.batch([
+        releaseRef(file.ref, bookId),
+        ...insertBook({
           bookId,
-          title,
-          filePath,
+          title: metadata.title ?? titleFromFileName(file.path),
+          file,
           coverPath,
           contentHash,
           metadata,
-          fileSize: bytes.byteLength,
         }),
-      );
-      return { status: 'imported', fileName, bookId, title };
+      ]);
+      return bookId;
     } catch (e) {
       await Promise.all(written.map((p) => storage.remove(p).catch(() => undefined)));
-      // Two imports of the same book racing: the loser finds the winner's row.
-      const [winner] = await db
-        .select<{ id: string; title: string }>(
-          'SELECT id, title FROM books WHERE content_hash = ?',
-          [contentHash],
-        )
-        .catch(() => []);
-      if (winner) return { status: 'duplicate', fileName, bookId: winner.id, title: winner.title };
-      return { status: 'failed', fileName, error: message(e) };
+      throw e;
     }
   }
 
+  async function runScan(onProgress?: (progress: ScanProgress) => void): Promise<ScanSummary> {
+    const listing = await source.list((found) => onProgress?.({ phase: 'listing', found }));
+    const files = [...listing.files].sort((x, y) => compareText(x.path, y.path));
+
+    const rows = await db.select<BookRow>(
+      `SELECT id, content_hash, file_ref, file_path, file_size, file_mtime, missing_at
+       FROM books WHERE deleted_at IS NULL`,
+    );
+    const present = new Map(
+      rows.filter((r) => !r.missing_at && r.file_ref).map((r) => [r.file_ref!, r]),
+    );
+    const byHash = new Map(rows.map((r) => [r.content_hash, r]));
+    const claimed = new Set<string>();
+    const summary: ScanSummary = {
+      added: 0,
+      restored: 0,
+      removed: 0,
+      unchanged: 0,
+      duplicates: [],
+      failed: [...listing.skipped],
+    };
+
+    // Unchanged files are not read: a rescan of a large folder stays quick.
+    const toRead: SourceFile[] = [];
+    for (const file of files) {
+      const row = present.get(file.ref);
+      if (row && row.file_size === file.size && row.file_mtime === file.modifiedMs) {
+        claimed.add(row.id);
+        if (row.file_path !== file.path)
+          await db.execute('UPDATE books SET file_path = ? WHERE id = ?', [file.path, row.id]);
+      } else toRead.push(file);
+    }
+
+    // One at a time: books can be large, and this bounds memory use.
+    for (const [i, file] of toRead.entries()) {
+      onProgress?.({ phase: 'reading', done: i, total: toRead.length });
+      try {
+        const bytes = await source.read(file.ref);
+        const inspection = await core.inspect(bytes);
+        const known = byHash.get(inspection.contentHash);
+        if (known && claimed.has(known.id)) {
+          summary.duplicates.push(file.path);
+        } else if (known) {
+          // Moved, renamed, touched, or back after going missing.
+          claimed.add(known.id);
+          await db.batch([
+            releaseRef(file.ref, known.id),
+            {
+              sql: `UPDATE books SET file_ref = ?, file_path = ?, file_size = ?, file_mtime = ?,
+                      missing_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE id = ?`,
+              params: [file.ref, file.path, file.size, file.modifiedMs, known.id],
+            },
+          ]);
+        } else {
+          const id = await addBook(file, bytes, inspection);
+          byHash.set(inspection.contentHash, {
+            ...newRow,
+            id,
+            content_hash: inspection.contentHash,
+          });
+          claimed.add(id);
+          summary.added++;
+        }
+      } catch (e) {
+        summary.failed.push({ path: file.path, reason: message(e) });
+      }
+    }
+    if (toRead.length)
+      onProgress?.({ phase: 'reading', done: toRead.length, total: toRead.length });
+
+    const gone = rows.filter((r) => !r.missing_at && !claimed.has(r.id));
+    if (gone.length) {
+      await db.batch(
+        gone.map((r) => ({
+          sql: `UPDATE books SET missing_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND missing_at IS NULL`,
+          params: [r.id],
+        })),
+      );
+    }
+    summary.removed = gone.length;
+    summary.restored = rows.filter((r) => r.missing_at && claimed.has(r.id)).length;
+    summary.unchanged = claimed.size - summary.added - summary.restored;
+    return summary;
+  }
+
   return {
-    async importBooks(files) {
-      // One at a time: books can be large, and this bounds memory use.
-      const results: ImportResult[] = [];
-      for (const file of files) results.push(await importOne(file));
-      return results;
+    scan(onProgress) {
+      // One scan per platform at a time, however many Library objects exist.
+      let running = runningScans.get(platform);
+      if (!running) {
+        running = runScan(onProgress).finally(() => runningScans.delete(platform));
+        runningScans.set(platform, running);
+      }
+      return running;
     },
 
     listBooks: () =>
@@ -152,7 +235,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
               SELECT a.name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
               WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position)) AS authors
          FROM books b LEFT JOIN reading_state rs ON rs.book_id = b.id
-         WHERE b.deleted_at IS NULL
+         WHERE b.deleted_at IS NULL AND b.missing_at IS NULL
          ORDER BY b.added_at DESC, b.rowid DESC`,
         )
         .then((rows) =>
@@ -168,7 +251,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
 
     async getBook(bookId) {
       const [row] = await db.select<{ id: string; title: string }>(
-        'SELECT id, title FROM books WHERE id = ? AND deleted_at IS NULL',
+        'SELECT id, title FROM books WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL',
         [bookId],
       );
       return row ?? null;
@@ -222,12 +305,26 @@ export function createLibrary(platform: PlatformAdapter): Library {
     },
 
     async readBookBytes(bookId) {
-      const [row] = await db.select<{ file_path: string }>(
-        'SELECT file_path FROM books WHERE id = ? AND deleted_at IS NULL',
+      const [row] = await db.select<{ file_ref: string | null }>(
+        'SELECT file_ref FROM books WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL',
         [bookId],
       );
-      if (!row) throw new Error(`No book with id ${bookId}`);
-      return storage.read(row.file_path);
+      if (!row?.file_ref) throw new BookUnavailableError('This book is no longer in your library.');
+      try {
+        return await source.read(row.file_ref);
+      } catch (e) {
+        if ((await source.access().catch(() => 'none')) !== 'granted') {
+          throw new BookUnavailableError('Allow access to your library folder to open this book.');
+        }
+        // Gone since the last scan: hide it now rather than wait for the next one.
+        await db.execute(
+          `UPDATE books SET missing_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
+          [bookId],
+        );
+        throw new BookUnavailableError(
+          `This book is no longer in your library folder (${message(e)}).`,
+        );
+      }
     },
 
     async readCover(coverPath) {
@@ -241,21 +338,43 @@ export function createLibrary(platform: PlatformAdapter): Library {
   };
 }
 
+type BookRow = {
+  id: string;
+  content_hash: string;
+  file_ref: string | null;
+  file_path: string;
+  file_size: number;
+  file_mtime: number | null;
+  missing_at: string | null;
+};
+
+const newRow = { file_ref: null, file_path: '', file_size: 0, file_mtime: null, missing_at: null };
+
+const runningScans = new WeakMap<PlatformAdapter, Promise<ScanSummary>>();
+
+/** Before a book takes `ref`, hides whichever other book held it (its file was replaced). */
+function releaseRef(ref: string, bookId: string): Statement {
+  return {
+    sql: `UPDATE books SET missing_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE file_ref = ? AND id <> ? AND missing_at IS NULL`,
+    params: [ref, bookId],
+  };
+}
+
 function insertBook(b: {
   bookId: string;
   title: string;
-  filePath: string;
+  file: SourceFile;
   coverPath: string | null;
   contentHash: string;
-  fileSize: number;
   metadata: BookMetadata;
 }): Statement[] {
   const m = b.metadata;
   const statements: Statement[] = [
     {
       sql: `INSERT INTO books (id, content_hash, title, sort_title, language, publisher, published_at,
-              description, cover_path, file_path, file_size, layout)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              description, cover_path, file_path, file_ref, file_size, file_mtime, layout)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         b.bookId,
         b.contentHash,
@@ -266,8 +385,10 @@ function insertBook(b: {
         m.publishedAt,
         m.description,
         b.coverPath,
-        b.filePath,
-        b.fileSize,
+        b.file.path,
+        b.file.ref,
+        b.file.size,
+        b.file.modifiedMs,
         m.layout,
       ],
     },
@@ -322,13 +443,19 @@ export function sortTitle(title: string, language: string | null): string {
   return t.replace(/^(the|a|an)\s+/, '');
 }
 
-export function titleFromFileName(name: string): string {
+/** A title for a book without one, from its file name (`path` may include folders). */
+export function titleFromFileName(path: string): string {
   return (
-    name
+    (path.split('/').pop() ?? '')
       .replace(/\.epub$/i, '')
       .replace(/[_]+/g, ' ')
       .trim() || 'Untitled'
   );
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+function compareText(a: string, b: string): number {
+  return collator.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 
 function message(e: unknown): string {

@@ -61,9 +61,10 @@ export interface CoreApi {
 }
 
 /**
- * Book files and covers. Paths are `<area>/<file>`, where area is `books` or
- * `covers` and the file name is `[A-Za-z0-9._-]`, not starting with a dot.
- * Implementations reject anything else.
+ * Cover thumbnails, cached by the app. Paths are `covers/<file>`, where the
+ * file name is `[A-Za-z0-9._-]`, not starting with a dot. Implementations
+ * reject anything else. Book files are never copied here: they stay in the
+ * library folder (see `LibrarySource`).
  */
 export interface BookStorage {
   write(path: string, bytes: Uint8Array): Promise<void>;
@@ -73,18 +74,76 @@ export interface BookStorage {
   remove(path: string): Promise<void>;
 }
 
-/**
- * Books the OS handed to the app (share sheet, "Open with", Finder or Files)
- * wait here until imported. Names sort oldest first. Empty on the web.
- */
-export interface Inbox {
-  list(): Promise<string[]>;
-  read(name: string): Promise<Uint8Array>;
-  /** Succeeds if the entry is already gone. */
-  remove(name: string): Promise<void>;
-  /** Calls `onArrival` when books may have arrived. Returns an unsubscribe function. */
-  subscribe(onArrival: () => void): () => void;
+/** The library folder, as the user sees it. */
+export interface LibraryFolder {
+  /** Display name only, e.g. "Books". Never a path the app can act on. */
+  name: string;
 }
+
+/** An EPUB file found in the library folder. */
+export interface SourceFile {
+  /**
+   * Identifies the file to `LibrarySource.read`. Opaque: a relative path on
+   * desktop, iOS and the web, a document id on Android.
+   */
+  ref: string;
+  /** Relative to the folder, `/`-separated, for display and sorting. */
+  path: string;
+  size: number;
+  modifiedMs: number;
+}
+
+/** A file the scan saw but could not use, with why. */
+export interface SkippedFile {
+  path: string;
+  reason: string;
+}
+
+export interface FolderListing {
+  files: SourceFile[];
+  skipped: SkippedFile[];
+}
+
+/**
+ * Whether the app may read the library folder now:
+ * - `granted`: yes.
+ * - `prompt`: a folder was chosen, but access must be asked for again with
+ *   `reconnect()` from a click (the web forgets it between visits).
+ * - `none`: no folder is chosen.
+ */
+export type FolderAccess = 'granted' | 'prompt' | 'none';
+
+/**
+ * The one folder the library is read from, in place. The adapter owns the
+ * choice: only `pick()` changes it, so nothing can point reads elsewhere.
+ *
+ * Every implementation lists recursively and:
+ * - matches names ending in `.epub` in any case;
+ * - skips hidden files and folders (leading `.`);
+ * - never follows symlinks;
+ * - reports, instead of listing, files over `MAX_BOOK_BYTES` and folders
+ *   named `*.epub` (Apple Books keeps books unzipped like that).
+ */
+export interface LibrarySource {
+  /**
+   * False where the platform cannot keep access between visits (Firefox and
+   * Safari on the web): the folder must be chosen again each time.
+   */
+  readonly remembersAccess: boolean;
+  folder(): Promise<LibraryFolder | null>;
+  /** Opens the OS folder picker. Null if the user cancels. */
+  pick(): Promise<LibraryFolder | null>;
+  access(): Promise<FolderAccess>;
+  /** Asks again for access to the chosen folder. Call from a user gesture. */
+  reconnect(): Promise<boolean>;
+  /** `onProgress` gets the number of books found so far. */
+  list(onProgress?: (found: number) => void): Promise<FolderListing>;
+  /** Rejects if the file is gone or outside the folder. */
+  read(ref: string): Promise<Uint8Array>;
+}
+
+/** Larger files are skipped by the scan rather than read into memory. */
+export const MAX_BOOK_BYTES = 512 * 1024 * 1024;
 
 export interface PlatformAdapter {
   info(): Promise<PlatformInfo>;
@@ -92,7 +151,7 @@ export interface PlatformAdapter {
   /** Migrated before the adapter is handed to the UI. */
   db: Database;
   storage: BookStorage;
-  inbox: Inbox;
+  source: LibrarySource;
   /**
    * Opens an http(s) or mailto URL outside the app: in the system browser or
    * mail client natively, in a new tab on the web.
@@ -100,7 +159,7 @@ export interface PlatformAdapter {
   openExternal(url: string): Promise<void>;
 }
 
-const STORAGE_PATH = /^(books|covers)\/(?!\.)[A-Za-z0-9._-]+$/;
+const STORAGE_PATH = /^covers\/(?!\.)[A-Za-z0-9._-]+$/;
 
 export function isValidStoragePath(path: string): boolean {
   return STORAGE_PATH.test(path);

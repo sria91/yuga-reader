@@ -1,4 +1,5 @@
-//! The native `BookStorage`: book files and covers under the app data dir.
+//! The native `BookStorage`: cover thumbnails under the app data dir. Book
+//! files are never copied here; they stay in the library folder.
 //! Paths come from the webview, so they are validated against a strict shape
 //! (`<area>/<file>`) before touching the filesystem.
 
@@ -11,7 +12,7 @@ use tauri::ipc::{Request, Response};
 use crate::error::{CommandError, CommandResult};
 use crate::ipc::{body_bytes, header};
 
-const AREAS: &[&str] = &["books", "covers"];
+const AREAS: &[&str] = &["covers"];
 
 pub struct Storage {
     root: PathBuf,
@@ -94,13 +95,13 @@ mod tests {
     #[test]
     fn round_trips_and_removes() {
         let (s, root) = storage();
-        s.write("books/abc-1.epub", b"bytes").unwrap();
-        assert_eq!(s.read("books/abc-1.epub").unwrap(), b"bytes");
-        assert!(!root.join("books/abc-1.partial").exists());
-        s.remove("books/abc-1.epub").unwrap();
-        assert!(s.read("books/abc-1.epub").is_err());
+        s.write("covers/abc-1.jpg", b"bytes").unwrap();
+        assert_eq!(s.read("covers/abc-1.jpg").unwrap(), b"bytes");
+        assert!(!root.join("covers/abc-1.partial").exists());
+        s.remove("covers/abc-1.jpg").unwrap();
+        assert!(s.read("covers/abc-1.jpg").is_err());
         // Removing again is not an error.
-        s.remove("books/abc-1.epub").unwrap();
+        s.remove("covers/abc-1.jpg").unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -109,13 +110,14 @@ mod tests {
         let (s, _) = storage();
         for bad in [
             "../etc/passwd",
-            "books/../../x",
-            "books/a/b.epub",
-            "books/",
-            "books/.hidden",
+            "covers/../../x",
+            "covers/a/b.jpg",
+            "covers/",
+            "covers/.hidden",
             "secrets/a.txt",
-            "/books/a.epub",
-            "books\\a.epub",
+            "books/a.epub", // books are read from the library folder, never stored
+            "/covers/a.jpg",
+            "covers\\a.jpg",
             "a.epub",
         ] {
             assert!(

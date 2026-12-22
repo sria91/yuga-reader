@@ -1,12 +1,14 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type { Database, Row, SqlValue, Statement } from '@yuga/db';
 import type {
   BookInspection,
   BookStorage,
   CoreApi,
-  Inbox,
+  FolderAccess,
+  FolderListing,
+  LibraryFolder,
+  LibrarySource,
   PlatformAdapter,
   PlatformInfo,
 } from './types.ts';
@@ -40,20 +42,23 @@ export function createTauriAdapter(): PlatformAdapter {
     remove: (path) => invoke<void>('storage_remove', { path }),
   };
 
-  const inbox: Inbox = {
-    list: () => invoke<string[]>('inbox_list'),
-    read: async (name) => new Uint8Array(await invoke<ArrayBuffer>('inbox_read', { name })),
-    remove: (name) => invoke<void>('inbox_remove', { name }),
-    subscribe(onArrival) {
-      // macOS/iOS: Rust emits after RunEvent::Opened. Android: MainActivity.kt
-      // dispatches a DOM event once a shared book is copied in.
-      const unlisten = listen('inbox-changed', () => onArrival());
-      window.addEventListener('yuga:inbox', onArrival);
-      return () => {
-        void unlisten.then((stop) => stop());
-        window.removeEventListener('yuga:inbox', onArrival);
-      };
+  // tauri-plugin-library-folder (crates/): the native side owns the folder choice.
+  const call = <T>(command: string, args?: Record<string, unknown>) =>
+    invoke<T>(`plugin:library-folder|${command}`, args);
+  const source: LibrarySource = {
+    remembersAccess: true,
+    folder: () => call<LibraryFolder | null>('folder'),
+    pick: () => call<LibraryFolder | null>('pick'),
+    access: () => call<FolderAccess>('access'),
+    // Natively, access is only lost by revoking it (Android settings) or a moved
+    // iOS bookmark: choosing the folder again restores it.
+    reconnect: async () => (await call<LibraryFolder | null>('pick')) !== null,
+    list(onProgress) {
+      const progress = new Channel<number>();
+      if (onProgress) progress.onmessage = onProgress;
+      return call<FolderListing>('list', { progress });
     },
+    read: async (ref) => new Uint8Array(await call<ArrayBuffer>('read', { fileRef: ref })),
   };
 
   return {
@@ -61,7 +66,7 @@ export function createTauriAdapter(): PlatformAdapter {
     core,
     db,
     storage,
-    inbox,
+    source,
     // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.
     openExternal: (url) => openUrl(url),
   };

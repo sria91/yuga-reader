@@ -1,7 +1,13 @@
 import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it } from 'vitest';
-import { createFakePlatform, fakeFile, fakeThumbnail } from '../test/fakePlatform.ts';
-import { createLibrary, sortTitle, titleFromFileName } from './library.ts';
+import { createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
+import {
+  BookUnavailableError,
+  createLibrary,
+  sortTitle,
+  titleFromFileName,
+  type Library,
+} from './library.ts';
 
 const COVER = new Uint8Array([0xff, 0xd8, 1, 2]);
 const SVG_COVER = new TextEncoder().encode('<svg/>');
@@ -35,18 +41,36 @@ const BOOKS = {
   },
 };
 
-async function setup() {
-  const platform = await createFakePlatform(BOOKS);
+async function setup(files: Record<string, string> = {}) {
+  const platform = await createFakeLibraryPlatform(BOOKS, files);
   return { platform, library: createLibrary(platform) };
 }
 
-describe('library', () => {
-  it('imports a book with metadata, authors, series, cover and search row', async () => {
-    const { platform, library } = await setup();
-    const [result] = await library.importBooks([fakeFile('pride.epub', 'pride')]);
-    expect(result).toMatchObject({ status: 'imported', title: 'Pride and Prejudice' });
-    const bookId = result!.status === 'imported' ? result!.bookId : '';
+/** A library scanned once, and the id of each book by path. */
+async function scanned(files: Record<string, string>) {
+  const { platform, library } = await setup(files);
+  const summary = await library.scan();
+  const rows = await platform.db.select<{ id: string; file_path: string }>(
+    'SELECT id, file_path FROM books',
+  );
+  const ids = Object.fromEntries(rows.map((r) => [r.file_path, r.id]));
+  return { platform, library, summary, ids };
+}
 
+const titles = async (library: Library) => (await library.listBooks()).map((b) => b.title).sort();
+
+describe('library scan', () => {
+  it('adds a book with metadata, authors, series, cover and search row, reading it in place', async () => {
+    const { platform, summary, ids } = await scanned({ 'Austen/pride.epub': 'pride' });
+    expect(summary).toEqual({
+      added: 1,
+      restored: 0,
+      removed: 0,
+      unchanged: 0,
+      duplicates: [],
+      failed: [],
+    });
+    const bookId = ids['Austen/pride.epub']!;
     const [book] = await platform.db.select('SELECT * FROM books');
     expect(book).toMatchObject({
       id: bookId,
@@ -54,14 +78,16 @@ describe('library', () => {
       title: 'Pride and Prejudice',
       sort_title: 'pride and prejudice',
       language: 'en',
-      file_path: `books/${bookId}.epub`,
-      cover_path: `covers/${bookId}.jpg`,
+      file_path: 'Austen/pride.epub',
+      file_ref: 'Austen/pride.epub',
       file_size: 5,
+      file_mtime: platform.source.files.get('Austen/pride.epub')!.modifiedMs,
+      missing_at: null,
+      cover_path: `covers/${bookId}.jpg`,
       layout: 'reflowable',
     });
-    expect(new TextDecoder().decode(platform.storage.files.get(`books/${bookId}.epub`))).toBe(
-      'pride',
-    );
+    // Only the cover thumbnail is stored by the app; the book stays in the folder.
+    expect([...platform.storage.files.keys()]).toEqual([`covers/${bookId}.jpg`]);
     expect(Array.from(platform.storage.files.get(`covers/${bookId}.jpg`)!)).toEqual(
       Array.from(fakeThumbnail(COVER)),
     );
@@ -77,9 +103,143 @@ describe('library', () => {
     ]);
   });
 
+  it('reads only new or changed files on a rescan', async () => {
+    const { platform, library } = await scanned({ 'pride.epub': 'pride', 'emma.epub': 'emma' });
+    platform.source.reads.length = 0;
+    expect(await library.scan()).toMatchObject({ added: 0, removed: 0, unchanged: 2 });
+    expect(platform.source.reads).toEqual([]);
+
+    platform.source.put('Later/untitled.epub', 'untitled');
+    platform.source.put('emma.epub', 'emma'); // touched: same content, new time
+    expect(await library.scan()).toMatchObject({ added: 1, unchanged: 2 });
+    expect(platform.source.reads.sort()).toEqual(['Later/untitled.epub', 'emma.epub']);
+  });
+
+  it('hides a removed book, keeping its reading position for when it comes back', async () => {
+    const { platform, library, ids } = await scanned({
+      'pride.epub': 'pride',
+      'emma.epub': 'emma',
+    });
+    const emma = ids['emma.epub']!;
+    await library.saveReadingPosition(emma, { cfi: 'epubcfi(/6/4!/4/2/1:0)', fraction: 0.4 });
+
+    platform.source.files.delete('emma.epub');
+    expect(await library.scan()).toMatchObject({ removed: 1, unchanged: 1 });
+    expect(await titles(library)).toEqual(['Pride and Prejudice']);
+    expect(await library.getBook(emma)).toBeNull();
+
+    // Back under another name, in another folder: same book, same place.
+    platform.source.put('Austen/Emma (1815).epub', 'emma');
+    expect(await library.scan()).toMatchObject({ restored: 1, added: 0 });
+    expect(await library.getBook(emma)).toMatchObject({ title: 'Emma' });
+    expect(await library.getReadingState(emma)).toMatchObject({
+      cfi: 'epubcfi(/6/4!/4/2/1:0)',
+      progressPct: 40,
+    });
+    expect(new TextDecoder().decode(await library.readBookBytes(emma))).toBe('emma');
+  });
+
+  it('follows a book moved within the folder', async () => {
+    const { platform, library, ids } = await scanned({ 'pride.epub': 'pride' });
+    platform.source.move('pride.epub', 'Classics/pride.epub');
+    expect(await library.scan()).toMatchObject({ added: 0, removed: 0, restored: 0, unchanged: 1 });
+    const [row] = await platform.db.select('SELECT id, file_path, file_ref FROM books');
+    expect(row).toEqual({
+      id: ids['pride.epub'],
+      file_path: 'Classics/pride.epub',
+      file_ref: 'Classics/pride.epub',
+    });
+  });
+
+  it('treats different content at the same path as a new book', async () => {
+    const { platform, library, ids } = await scanned({ 'book.epub': 'pride' });
+    platform.source.put('book.epub', 'emma');
+    expect(await library.scan()).toMatchObject({ added: 1, removed: 1 });
+    expect(await titles(library)).toEqual(['Emma']);
+    const [old] = await platform.db.select<{ missing_at: string | null }>(
+      'SELECT missing_at FROM books WHERE id = ?',
+      [ids['book.epub']!],
+    );
+    expect(old!.missing_at).not.toBeNull();
+  });
+
+  it('swaps two books that traded places', async () => {
+    const { platform, library, ids } = await scanned({ 'a.epub': 'pride', 'b.epub': 'emma' });
+    platform.source.put('a.epub', 'emma');
+    platform.source.put('b.epub', 'pride');
+    expect(await library.scan()).toMatchObject({ added: 0, removed: 0 });
+    expect(await library.getBook(ids['a.epub']!)).toMatchObject({ title: 'Pride and Prejudice' });
+    expect(new TextDecoder().decode(await library.readBookBytes(ids['a.epub']!))).toBe('pride');
+    expect(new TextDecoder().decode(await library.readBookBytes(ids['b.epub']!))).toBe('emma');
+  });
+
+  it('keeps one book for several copies of the same file', async () => {
+    const { library, summary } = await scanned({
+      'pride.epub': 'pride',
+      'Copies/pride copy.epub': 'pride',
+    });
+    expect(summary).toMatchObject({ added: 1, duplicates: ['pride.epub'] });
+    expect(await titles(library)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('reports unreadable and skipped files without stopping the scan', async () => {
+    const { platform, library } = await setup({ 'notes.epub': '%PDF', 'emma.epub': 'emma' });
+    platform.source.skipped.push({ path: 'Huge.epub', reason: 'larger than 512 MiB' });
+    const summary = await library.scan();
+    expect(summary.added).toBe(1);
+    expect(summary.failed).toEqual([
+      { path: 'Huge.epub', reason: 'larger than 512 MiB' },
+      { path: 'notes.epub', reason: 'not a ZIP archive' },
+    ]);
+  });
+
+  it('falls back to the file name for a book without a title', async () => {
+    const { library } = await scanned({ 'Notes/My_Notes.epub': 'untitled' });
+    expect(await titles(library)).toEqual(['My Notes']);
+  });
+
+  it('removes a stored cover when the database write fails', async () => {
+    const { platform, library } = await setup({ 'pride.epub': 'pride' });
+    const batch = platform.db.batch;
+    platform.db.batch = () => Promise.reject(new Error('disk full'));
+    const summary = await library.scan();
+    platform.db.batch = batch;
+    expect(summary.failed).toEqual([{ path: 'pride.epub', reason: 'disk full' }]);
+    expect(platform.storage.files.size).toBe(0);
+    expect(await library.listBooks()).toEqual([]);
+  });
+
+  it('runs one scan at a time; a second request joins the first', async () => {
+    const { platform, library } = await setup({ 'pride.epub': 'pride' });
+    const other = createLibrary(platform);
+    const [a, b] = await Promise.all([library.scan(), other.scan()]);
+    expect(a).toBe(b);
+    expect(platform.source.reads).toEqual(['pride.epub']);
+  });
+
+  it('hides every book from a folder that is no longer chosen', async () => {
+    const { platform, library } = await scanned({ 'pride.epub': 'pride' });
+    platform.source.files.clear();
+    platform.source.put('emma.epub', 'emma');
+    expect(await library.scan()).toMatchObject({ added: 1, removed: 1 });
+    expect(await titles(library)).toEqual(['Emma']);
+  });
+
+  it('brings back books imported before the folder library, by content', async () => {
+    // Migration 0002 hides old imports; a scan that finds the same file restores them.
+    const { platform, library } = await setup({ 'Books/pride.epub': 'pride' });
+    await platform.db.execute(
+      `INSERT INTO books (id, content_hash, title, sort_title, file_path, file_size, missing_at)
+       VALUES ('old', 'hash:pride', 'Pride and Prejudice', 'pride', 'books/old.epub', 5, '2026-01-01')`,
+    );
+    expect(await library.scan()).toMatchObject({ restored: 1, added: 0 });
+    expect(await library.getBook('old')).toMatchObject({ title: 'Pride and Prejudice' });
+  });
+});
+
+describe('library', () => {
   it('lists books newest first with primary authors and covers', async () => {
-    const { library } = await setup();
-    await library.importBooks([fakeFile('pride.epub', 'pride'), fakeFile('emma.epub', 'emma')]);
+    const { library } = await scanned({ 'a.epub': 'pride', 'b.epub': 'emma' });
     const books = await library.listBooks();
     expect(books.map((b) => [b.title, b.authors, b.progressPct])).toEqual([
       ['Emma', 'Jane Austen', 0],
@@ -94,26 +254,22 @@ describe('library', () => {
   });
 
   it('keeps a cover the core cannot thumbnail if browsers can show it', async () => {
-    const { platform, library } = await setup();
-    const [result] = await library.importBooks([fakeFile('v.epub', 'svgCover')]);
-    const bookId = result!.status === 'imported' ? result!.bookId : '';
+    const { platform, library, ids } = await scanned({ 'v.epub': 'svgCover' });
+    const bookId = ids['v.epub']!;
     const [book] = await library.listBooks();
     expect(book!.coverPath).toBe(`covers/${bookId}.svg`);
     expect(platform.storage.files.get(`covers/${bookId}.svg`)).toEqual(SVG_COVER);
     expect((await library.readCover(book!.coverPath!))?.type).toBe('image/svg+xml');
   });
 
-  it('imports without a cover it can neither thumbnail nor show', async () => {
-    const { platform, library } = await setup();
-    const [result] = await library.importBooks([fakeFile('o.epub', 'oddCover')]);
-    expect(result).toMatchObject({ status: 'imported' });
+  it('adds a book without a cover it can neither thumbnail nor show', async () => {
+    const { platform, library } = await scanned({ 'o.epub': 'oddCover' });
     expect((await library.listBooks())[0]!.coverPath).toBeNull();
-    expect([...platform.storage.files.keys()].filter((p) => p.startsWith('covers/'))).toEqual([]);
+    expect(platform.storage.files.size).toBe(0);
   });
 
   it('shares an author row between books', async () => {
-    const { platform, library } = await setup();
-    await library.importBooks([fakeFile('pride.epub', 'pride'), fakeFile('emma.epub', 'emma')]);
+    const { platform } = await scanned({ 'a.epub': 'pride', 'b.epub': 'emma' });
     expect(await platform.db.select('SELECT count(*) AS n FROM authors')).toEqual([{ n: 2 }]);
     expect(await platform.db.select('SELECT role FROM book_authors ORDER BY role')).toEqual([
       { role: 'aut' },
@@ -122,58 +278,34 @@ describe('library', () => {
     ]);
   });
 
-  it('detects duplicates by content hash', async () => {
-    const { platform, library } = await setup();
-    const [first] = await library.importBooks([fakeFile('pride.epub', 'pride')]);
-    const [again] = await library.importBooks([fakeFile('copy of pride.epub', 'pride')]);
-    expect(again).toMatchObject({
-      status: 'duplicate',
-      bookId: first!.status === 'imported' ? first!.bookId : '',
-    });
-    expect(platform.storage.files.size).toBe(2);
+  it('reads book bytes from the folder by id', async () => {
+    const { library, ids } = await scanned({ 'emma.epub': 'emma' });
+    const bytes = await library.readBookBytes(ids['emma.epub']!);
+    expect(new TextDecoder().decode(bytes)).toBe('emma');
+    await expect(library.readBookBytes('missing')).rejects.toThrow(BookUnavailableError);
   });
 
-  it('reports unreadable files without stopping the batch', async () => {
-    const { library } = await setup();
-    const results = await library.importBooks([
-      fakeFile('notes.pdf', '%PDF'),
-      fakeFile('emma.epub', 'emma'),
-    ]);
-    expect(results.map((r) => r.status)).toEqual(['failed', 'imported']);
-    expect(results[0]).toMatchObject({ fileName: 'notes.pdf', error: 'not a ZIP archive' });
-  });
-
-  it('falls back to the file name for a book without a title', async () => {
-    const { library } = await setup();
-    const [r] = await library.importBooks([fakeFile('My_Notes.epub', 'untitled')]);
-    expect(r).toMatchObject({ status: 'imported', title: 'My Notes' });
-  });
-
-  it('removes stored files when the database write fails', async () => {
-    const { platform, library } = await setup();
-    const batch = platform.db.batch;
-    platform.db.batch = () => Promise.reject(new Error('disk full'));
-    const [r] = await library.importBooks([fakeFile('pride.epub', 'pride')]);
-    platform.db.batch = batch;
-    expect(r).toMatchObject({ status: 'failed', error: 'disk full' });
-    expect(platform.storage.files.size).toBe(0);
+  it('hides a book whose file vanished since the last scan when it is opened', async () => {
+    const { platform, library, ids } = await scanned({ 'emma.epub': 'emma' });
+    platform.source.files.delete('emma.epub');
+    await expect(library.readBookBytes(ids['emma.epub']!)).rejects.toThrow(
+      'no longer in your library folder',
+    );
     expect(await library.listBooks()).toEqual([]);
   });
 
-  it('reads book bytes back by id', async () => {
-    const { library } = await setup();
-    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
-    const bytes = await library.readBookBytes(r!.status === 'imported' ? r!.bookId : '');
-    expect(new TextDecoder().decode(bytes)).toBe('emma');
-    await expect(library.readBookBytes('missing')).rejects.toThrow('No book');
+  it('keeps a book listed when the folder is only waiting for permission', async () => {
+    const { platform, library, ids } = await scanned({ 'emma.epub': 'emma' });
+    platform.source.permission = 'prompt';
+    await expect(library.readBookBytes(ids['emma.epub']!)).rejects.toThrow('Allow access');
+    expect(await titles(library)).toEqual(['Emma']);
   });
 });
 
 describe('reading position', () => {
   it('starts unread, then saves and restores the CFI and progress', async () => {
-    const { library } = await setup();
-    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
-    const bookId = r!.status === 'imported' ? r!.bookId : '';
+    const { library, ids } = await scanned({ 'emma.epub': 'emma' });
+    const bookId = ids['emma.epub']!;
     expect(await library.getReadingState(bookId)).toEqual({
       cfi: null,
       progressPct: 0,
@@ -190,9 +322,8 @@ describe('reading position', () => {
   });
 
   it('marks a book finished at the end and keeps it finished on re-reads', async () => {
-    const { library } = await setup();
-    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
-    const bookId = r!.status === 'imported' ? r!.bookId : '';
+    const { library, ids } = await scanned({ 'emma.epub': 'emma' });
+    const bookId = ids['emma.epub']!;
     await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/20!/4/2/1:0)', fraction: 0.999 });
     expect((await library.getReadingState(bookId))!.status).toBe('finished');
     await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/2!/4/2/1:0)', fraction: 0.01 });
@@ -203,17 +334,15 @@ describe('reading position', () => {
   });
 
   it('clamps out-of-range fractions', async () => {
-    const { library } = await setup();
-    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
-    const bookId = r!.status === 'imported' ? r!.bookId : '';
+    const { library, ids } = await scanned({ 'emma.epub': 'emma' });
+    const bookId = ids['emma.epub']!;
     await library.saveReadingPosition(bookId, { cfi: 'epubcfi(/6/2!)', fraction: 1.7 });
     expect((await library.getReadingState(bookId))!.progressPct).toBe(100);
   });
 
   it('finds books by id', async () => {
-    const { library } = await setup();
-    const [r] = await library.importBooks([fakeFile('emma.epub', 'emma')]);
-    expect(await library.getBook(r!.status === 'imported' ? r!.bookId : '')).toMatchObject({
+    const { library, ids } = await scanned({ 'emma.epub': 'emma' });
+    expect(await library.getBook(ids['emma.epub']!)).toMatchObject({
       title: 'Emma',
     });
     expect(await library.getBook('missing')).toBeNull();
@@ -253,11 +382,11 @@ describe('titleFromFileName', () => {
   it('drops the extension and underscores', () => {
     expect(titleFromFileName('War_and_Peace.EPUB')).toBe('War and Peace');
     expect(titleFromFileName('.epub')).toBe('Untitled');
+    expect(titleFromFileName('Tolstoy/War_and_Peace.epub')).toBe('War and Peace');
   });
 
   it('treats a missing or empty cover file as no cover', async () => {
-    const { platform, library } = await setup();
-    await library.importBooks([fakeFile('pride.epub', 'pride')]);
+    const { platform, library } = await scanned({ 'pride.epub': 'pride' });
     const [book] = await library.listBooks();
     platform.storage.files.set(book!.coverPath!, new Uint8Array());
     expect(await library.readCover(book!.coverPath!)).toBeNull();
