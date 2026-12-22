@@ -3,7 +3,7 @@ import { migrate } from '@yuga/db';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
-import { refuseStrayFileDrops } from './features/library/useFileDrop.ts';
+import { refuseStrayFileDrops } from './features/library/refuseStrayFileDrops.ts';
 import { PlatformProvider } from './platform/PlatformContext.tsx';
 import { createPlatformAdapter } from './platform/index.ts';
 import './index.css';

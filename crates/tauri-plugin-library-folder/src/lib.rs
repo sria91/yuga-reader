@@ -1,0 +1,161 @@
+//! The one folder Yuga Reader reads its library from, in place.
+//!
+//! The plugin owns the folder choice: only `pick` (the OS folder picker)
+//! changes it, so the webview can never point reads at other files. Each
+//! platform keeps access its own way:
+//!
+//! - desktop: the path, in `<app config>/library-folder.json`;
+//! - iOS: a security-scoped bookmark (`ios/`);
+//! - Android: a persisted Storage Access Framework tree URI (`android/`).
+//!
+//! Listing rules, the same everywhere: recursive; names ending in `.epub` in
+//! any case; hidden files and folders skipped; symlinks never followed; files
+//! over [`MAX_BOOK_BYTES`] and folders named `*.epub` reported as skipped.
+//! Mirrors `LibrarySource` in apps/app/src/platform/types.ts.
+
+use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, Response};
+use tauri::plugin::{Builder, TauriPlugin};
+use tauri::{AppHandle, Manager, Runtime, State};
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod desktop;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg_attr(target_os = "ios", allow(unsafe_code))] // ios_plugin_binding! (mobile.rs)
+mod mobile;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod walk;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use desktop::LibraryFolder;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use mobile::LibraryFolder;
+
+/// Larger files are skipped by the scan rather than read into memory.
+pub const MAX_BOOK_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// Display name only.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceFile {
+    /// What `read` needs: a relative path, or an Android document id.
+    #[serde(rename = "ref")]
+    pub file_ref: String,
+    /// Relative to the folder, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub files: Vec<SourceFile>,
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Granted,
+    /// Chosen, but access was lost (e.g. revoked in Android settings).
+    Prompt,
+    None,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("No library folder is chosen")]
+    NotChosen,
+    #[error("Not a file in the library folder: `{0}`")]
+    OutsideFolder(String),
+    #[error("The file is larger than 512 MiB")]
+    TooLarge,
+    #[error("{0}")]
+    Platform(String),
+}
+
+impl Serialize for Error {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[tauri::command]
+async fn folder<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+) -> Result<Option<Folder>> {
+    state.folder()
+}
+
+#[tauri::command]
+async fn pick<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+) -> Result<Option<Folder>> {
+    state.pick()
+}
+
+#[tauri::command]
+async fn access<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+) -> Result<Access> {
+    state.access()
+}
+
+/// `progress` gets the number of books found so far (desktop only).
+#[tauri::command]
+async fn list<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    progress: Channel<u32>,
+) -> Result<Listing> {
+    state.list(move |found| {
+        let _ = progress.send(found);
+    })
+}
+
+#[tauri::command]
+async fn read<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    file_ref: String,
+) -> Result<Response> {
+    Ok(Response::new(state.read(&file_ref)?))
+}
+
+/// On desktop, also register `tauri_plugin_dialog::init()` (before or after
+/// this one): `pick` uses its Rust API. It can't be registered from here, as
+/// plugin setup runs with the plugin store locked.
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    Builder::<R>::new("library-folder")
+        .invoke_handler(tauri::generate_handler![folder, pick, access, list, read])
+        .setup(|app, api| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let _ = api;
+                let config = app.path().app_config_dir()?.join("library-folder.json");
+                app.manage(LibraryFolder::load(app.clone(), config));
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            app.manage(mobile::init(app, api)?);
+            Ok(())
+        })
+        .build()
+}

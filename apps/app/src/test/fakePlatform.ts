@@ -74,38 +74,77 @@ export function memoryStorage() {
   };
 }
 
-/** An inbox the test fills with `deliver`, as the OS would. */
-export function memoryInbox() {
-  const entries = new Map<string, Uint8Array>();
-  const listeners = new Set<() => void>();
-  return {
-    entries,
-    deliver(name: string, text: string) {
-      entries.set(name, new TextEncoder().encode(text));
-      for (const l of listeners) l();
+/**
+ * A library folder in memory. Files are "books" in the fake core's sense
+ * (their text); `ref` is the path. Starts with no folder chosen: `pick()`
+ * chooses `pickName` (null: the user cancels).
+ */
+export function memorySource() {
+  const files = new Map<string, { bytes: Uint8Array; modifiedMs: number }>();
+  let clock = 1_000;
+  const state = {
+    files,
+    chosen: null as string | null,
+    /** Whether access is granted now (the web can lose it between visits). */
+    permission: 'granted' as 'granted' | 'prompt',
+    pickName: 'Books' as string | null,
+    remembersAccess: true,
+    /** Paths read, in order: shows what a scan had to open. */
+    reads: [] as string[],
+    skipped: [] as { path: string; reason: string }[],
+    put(path: string, text: string) {
+      files.set(path, { bytes: new TextEncoder().encode(text), modifiedMs: (clock += 1) });
     },
-    async list() {
-      return [...entries.keys()].sort();
+    move(from: string, to: string) {
+      const f = files.get(from);
+      if (!f) throw new Error(`No file ${from}`);
+      files.delete(from);
+      files.set(to, f);
     },
-    async read(name: string) {
-      const bytes = entries.get(name);
-      if (!bytes) throw new Error(`No inbox entry ${name}`);
-      return bytes.slice();
+    async folder() {
+      return state.chosen ? { name: state.chosen } : null;
     },
-    async remove(name: string) {
-      entries.delete(name);
+    async pick() {
+      if (state.pickName === null) return null;
+      state.chosen = state.pickName;
+      state.permission = 'granted';
+      return { name: state.chosen };
     },
-    subscribe(onArrival: () => void) {
-      listeners.add(onArrival);
-      return () => void listeners.delete(onArrival);
+    async access() {
+      return state.chosen ? state.permission : 'none';
+    },
+    async reconnect() {
+      if (!state.chosen) return false;
+      state.permission = 'granted';
+      return true;
+    },
+    async list(onProgress?: (found: number) => void) {
+      if (!state.chosen || state.permission !== 'granted')
+        throw new Error('No access to the folder');
+      const listed = [...files].map(([path, f]) => ({
+        ref: path,
+        path,
+        size: f.bytes.byteLength,
+        modifiedMs: f.modifiedMs,
+      }));
+      onProgress?.(listed.length);
+      return { files: listed, skipped: [...state.skipped] };
+    },
+    async read(ref: string) {
+      if (state.permission !== 'granted') throw new Error('No access to the folder');
+      const f = files.get(ref);
+      if (!f) throw new Error(`No file ${ref}`);
+      state.reads.push(ref);
+      return f.bytes.slice();
     },
   };
+  return state;
 }
 
 export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] = {}): Promise<
   PlatformAdapter & {
     storage: ReturnType<typeof memoryStorage>;
-    inbox: ReturnType<typeof memoryInbox>;
+    source: ReturnType<typeof memorySource>;
     opened: string[];
   }
 > {
@@ -117,7 +156,7 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     core: fakeCore(books),
     db,
     storage: memoryStorage(),
-    inbox: memoryInbox(),
+    source: memorySource(),
     opened,
     async openExternal(url) {
       opened.push(url);
@@ -125,6 +164,13 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
   };
 }
 
-export function fakeFile(name: string, text: string) {
-  return new File([text], name, { type: 'application/epub+zip' });
+/** A fake platform whose folder "Books" is chosen and holds `files` (path → book text). */
+export async function createFakeLibraryPlatform(
+  books: Parameters<typeof fakeCore>[0],
+  files: Record<string, string>,
+) {
+  const platform = await createFakePlatform(books);
+  await platform.source.pick();
+  for (const [path, text] of Object.entries(files)) platform.source.put(path, text);
+  return platform;
 }

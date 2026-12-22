@@ -1,10 +1,12 @@
 import type { Database, Row, SqlValue } from '@yuga/db';
 import type { BookStorage, CoreApi, PlatformAdapter } from '../types.ts';
+import { createWebLibrarySource } from './folder.ts';
 import type { WorkerReply, WorkerRequest } from './protocol.ts';
 
 /**
  * Browser/PWA implementation. yuga-core runs as WASM on this thread; the
- * database (wa-sqlite) and book storage (OPFS) live in a dedicated worker.
+ * database (wa-sqlite) and cover storage (OPFS) live in a dedicated worker;
+ * books are read from the library folder (folder.ts).
  */
 export function createWebAdapter(): PlatformAdapter {
   const call = connectWorker();
@@ -49,15 +51,7 @@ export function createWebAdapter(): PlatformAdapter {
     core,
     db,
     storage,
-    // The OS never hands books to a web page.
-    inbox: {
-      list: async () => [],
-      read: async (name) => {
-        throw new Error(`No inbox entry ${name}`);
-      },
-      remove: async () => {},
-      subscribe: () => () => {},
-    },
+    source: createWebLibrarySource(),
     async openExternal(url) {
       // noopener: the page gets no handle back to the app.
       window.open(url, '_blank', 'noopener,noreferrer');

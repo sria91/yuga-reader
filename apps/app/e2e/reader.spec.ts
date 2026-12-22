@@ -1,18 +1,16 @@
 import AxeBuilder from '@axe-core/playwright';
-import { fileURLToPath } from 'node:url';
-import type { Frame, Page } from '@playwright/test';
+import type { Frame, Page, TestInfo } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
+import { libraryFolder } from './libraryFolder.ts';
 
-const corpus = (name: string) =>
-  fileURLToPath(new URL(`../../../packages/test-corpus/${name}`, import.meta.url));
-
-async function importAndOpen(page: Page, file: string, title: string) {
-  await page.goto('/');
-  // First load starts the SQLite worker and WASM core; allow for a cold start under parallel load.
-  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId('import-input').setInputFiles(corpus(file));
+async function importAndOpen(page: Page, testInfo: TestInfo, file: string, title: string) {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put(file.split('/').pop()!, file);
+  await folder.choose();
   await page.getByRole('button', { name: new RegExp(title) }).click();
   await expect(page.getByRole('heading', { name: title })).toBeVisible();
+  return folder;
 }
 
 /** Book chapters render in blob: iframes inside closed shadow roots; find them via page.frames(). */
@@ -42,8 +40,13 @@ async function bookFrameWith(page: Page, text: string): Promise<Frame> {
 
 const footer = (page: Page) => page.locator('footer');
 
-test('opens a book, pages forward, and reopens at the same place', async ({ page }) => {
-  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+test('opens a book, pages forward, and reopens at the same place', async ({ page }, testInfo) => {
+  const folder = await importAndOpen(
+    page,
+    testInfo,
+    'core/synthetic-epub3.epub',
+    'The Synthetic Voyage',
+  );
   await bookFrameWith(page, 'Paragraph 1 of chapter one');
   await expect(page.getByTestId('reader-progress')).toBeVisible();
   await expect(footer(page)).toContainText('Chapter One');
@@ -61,6 +64,7 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
 
   // Survives a full reload: the position comes from the database.
   await page.reload();
+  await folder.regainAccess();
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
   await bookFrameWith(page, 'chapter two');
   await expect(footer(page)).toContainText('Chapter Two');
@@ -73,8 +77,8 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
   await page.waitForTimeout(500);
 });
 
-test('arrow keys turn pages while the book itself has focus', async ({ page }) => {
-  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+test('arrow keys turn pages while the book itself has focus', async ({ page }, testInfo) => {
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
   const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
   const progress = page.getByTestId('reader-progress');
   await expect(progress).toBeVisible();
@@ -110,8 +114,8 @@ test('arrow keys turn pages while the book itself has focus', async ({ page }) =
   }).toPass({ timeout: 20_000 });
 });
 
-test('navigates with the table of contents', async ({ page }) => {
-  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+test('navigates with the table of contents', async ({ page }, testInfo) => {
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
   await bookFrameWith(page, 'chapter one');
   await page.getByRole('button', { name: 'Contents' }).click();
   const toc = page.getByRole('navigation', { name: 'Table of contents' });
@@ -121,11 +125,11 @@ test('navigates with the table of contents', async ({ page }) => {
   await bookFrameWith(page, 'Paragraph 1 of chapter two');
 });
 
-test('contents follow the reading theme, not the system theme', async ({ page }) => {
+test('contents follow the reading theme, not the system theme', async ({ page }, testInfo) => {
   // System dark mode + the default light reading theme: dark-mode panel colours would
   // put the theme's dark text on a dark background.
   await page.emulateMedia({ colorScheme: 'dark' });
-  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
   await bookFrameWith(page, 'chapter one');
   await page.getByRole('button', { name: 'Contents' }).click();
   const toc = page.getByRole('navigation', { name: 'Table of contents' });
@@ -139,11 +143,11 @@ test('contents follow the reading theme, not the system theme', async ({ page })
 test('external links ask first and only web and mail links leave the book', async ({
   page,
   context,
-}) => {
+}, testInfo) => {
   await context.route('https://example.com/**', (route) =>
     route.fulfill({ contentType: 'text/html', body: '<title>Errata</title>' }),
   );
-  await importAndOpen(page, 'hostile/external-links.epub', 'Outbound Links');
+  await importAndOpen(page, testInfo, 'hostile/external-links.epub', 'Outbound Links');
   const book = await bookFrameWith(page, 'Links out of the book');
   const dialog = page.getByRole('alertdialog');
 
@@ -172,7 +176,7 @@ test('external links ask first and only web and mail links leave the book', asyn
   await expect(page.getByRole('heading', { name: 'Outbound Links' })).toBeVisible();
 });
 
-test('book scripts and network requests are blocked', async ({ page, context }) => {
+test('book scripts and network requests are blocked', async ({ page, context }, testInfo) => {
   // Count only requests that get past the CSP and reach the network layer.
   // (Chromium still reports CSP-refused requests as `request` events.)
   const external: string[] = [];
@@ -183,7 +187,7 @@ test('book scripts and network requests are blocked', async ({ page, context }) 
   const popups: string[] = [];
   context.on('page', (p) => popups.push(p.url()));
 
-  await importAndOpen(page, 'hostile/scripted-content.epub', 'Hostile Scripts');
+  await importAndOpen(page, testInfo, 'hostile/scripted-content.epub', 'Hostile Scripts');
   const frame = await bookFrameWith(page, 'Hostile Chapter');
   const appTitle = await page.title();
   expect(appTitle).not.toContain('PWNED');
@@ -207,8 +211,13 @@ test('book scripts and network requests are blocked', async ({ page, context }) 
   expect(popups).toEqual([]);
 });
 
-test('reading settings apply to the book and persist', async ({ page }) => {
-  await importAndOpen(page, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+test('reading settings apply to the book and persist', async ({ page }, testInfo) => {
+  const folder = await importAndOpen(
+    page,
+    testInfo,
+    'core/synthetic-epub3.epub',
+    'The Synthetic Voyage',
+  );
   let frame = await bookFrameWith(page, 'chapter one');
   const fontSize = () =>
     frame.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
@@ -234,6 +243,7 @@ test('reading settings apply to the book and persist', async ({ page }) => {
   // Wait for the debounced save, then check a fresh load.
   await page.waitForTimeout(800);
   await page.reload();
+  await folder.regainAccess();
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
   frame = await bookFrameWith(page, 'chapter one');
   await expect.poll(background).toBe('rgb(28, 25, 23)');

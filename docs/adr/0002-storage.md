@@ -1,6 +1,6 @@
 # ADR-0002: Storage and the PlatformAdapter boundary
 
-- **Status:** Accepted
+- **Status:** Accepted; book files in app storage (`books/`) superseded by ADR-0003
 - **Date:** 2026-12-21
 
 ## Context

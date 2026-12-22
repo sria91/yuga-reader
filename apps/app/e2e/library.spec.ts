@@ -1,76 +1,107 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test } from './fixtures.ts';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures.ts';
+import { libraryFolder } from './libraryFolder.ts';
 
-const corpus = (name: string) =>
-  fileURLToPath(new URL(`../../../packages/test-corpus/${name}`, import.meta.url));
+const VOYAGE = 'core/synthetic-epub3.epub';
 
-test('library loads with empty state on web', async ({ page }) => {
+/** Opens the book and pages on to Chapter Two; returns the progress shown there. */
+async function readIntoChapterTwo(page: Page) {
+  await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
+  const footer = page.locator('footer');
+  await expect(footer).toContainText('Chapter One');
+  for (let i = 0; i < 15 && !(await footer.textContent())?.includes('Chapter Two'); i++) {
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    await page.waitForTimeout(250);
+  }
+  await expect(footer).toContainText('Chapter Two');
+  return page.getByTestId('reader-progress').textContent();
+}
+
+test('asks for a library folder on first run', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
   // First load starts the SQLite worker and WASM core; allow for a cold start under parallel load.
-  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Choose your library folder')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText(/^web · web · core \d+\.\d+\.\d+$/)).toBeVisible();
 });
 
-test('imports an EPUB and keeps it after reload', async ({ page }) => {
-  await page.goto('/');
-  // First load starts the SQLite worker and WASM core; allow for a cold start under parallel load.
-  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
+test('scans the chosen folder recursively and keeps it after reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('Fiction/Adventure/voyage.epub', VOYAGE);
+  await folder.put('Fiction/notes.txt', Buffer.from('not a book'));
+  await folder.put('.hidden/secret.epub', 'hostile/scripted-content.epub');
+  await folder.choose();
 
-  await page.getByTestId('import-input').setInputFiles(corpus('core/synthetic-epub3.epub'));
-  await expect(page.getByRole('status')).toHaveText('Imported 1 book.');
+  await expect(page.getByRole('status')).toHaveText('1 book added.');
+  await expect(page.getByTestId('library-folder-name')).toHaveText('Books');
   const book = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
   await expect(book.getByText('Ada Example')).toBeVisible();
-  // The book's 60x90 PNG cover is stored as a JPEG thumbnail (never upscaled).
+  // The book's 60x90 PNG cover is cached as a JPEG thumbnail (never upscaled).
   await expect(book.locator('img')).toHaveJSProperty('naturalWidth', 60);
   const coverType = await book
     .locator('img')
     .evaluate(async (img: HTMLImageElement) => (await (await fetch(img.src)).blob()).type);
   expect(coverType).toBe('image/jpeg');
 
-  await page.getByTestId('import-input').setInputFiles(corpus('core/synthetic-epub3.epub'));
-  await expect(page.getByRole('status')).toHaveText('1 already in your library.');
-
   await page.reload();
-  await expect(page.getByRole('button', { name: /The Synthetic Voyage/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /The Synthetic Voyage/ })).toBeVisible({
+    timeout: 15_000,
+  });
   await expect(page.getByRole('article')).toHaveCount(1);
+  if (!folder.remembersAccess) {
+    await expect(page.getByText(/can’t keep access to a folder between visits/)).toBeVisible();
+    await folder.regainAccess();
+  }
+  // The scan on start (or after regaining access) finds nothing new.
+  await expect(page.getByRole('status')).toHaveText('Library is up to date.');
 });
 
-/** Drags `file` from outside the window and drops it on `selector`, as the OS would. */
-async function dropFile(page: Page, selector: string, file: string, name: string) {
-  const bytes = [...readFileSync(file)];
-  const data = await page.evaluateHandle(
-    ({ bytes, name }) => {
-      const dt = new DataTransfer();
-      dt.items.add(new File([new Uint8Array(bytes)], name, { type: 'application/epub+zip' }));
-      return dt;
-    },
-    { bytes, name },
-  );
-  for (const type of ['dragenter', 'dragover']) {
-    await page.dispatchEvent(selector, type, { dataTransfer: data });
-  }
-  return async () => page.dispatchEvent(selector, 'drop', { dataTransfer: data });
-}
+test('a rescan adds new books and hides removed ones, which come back at their place', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('voyage.epub', VOYAGE);
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(1);
 
-test('imports a book dropped onto the library', async ({ page }) => {
-  await page.goto('/');
-  await expect(page.getByText('Your library is empty')).toBeVisible({ timeout: 15_000 });
+  const progress = await readIntoChapterTwo(page);
+  await page.getByRole('button', { name: '← Library' }).click();
 
-  const drop = await dropFile(page, 'main', corpus('core/synthetic-epub3.epub'), 'voyage.epub');
-  await expect(page.getByTestId('drop-overlay')).toHaveText('Drop books to import');
-  await drop();
-  await expect(page.getByTestId('drop-overlay')).toBeHidden();
-  await expect(page.getByRole('status')).toHaveText('Imported 1 book.');
-  await expect(page.getByRole('button', { name: /The Synthetic Voyage/ })).toBeVisible();
+  await folder.put('Hostile/scripts.epub', 'hostile/scripted-content.epub');
+  await folder.remove('voyage.epub');
+  await folder.rescan();
+  await expect(page.getByRole('status')).toHaveText('1 book added · 1 no longer in the folder.');
+  await expect(page.getByRole('button', { name: /Hostile Scripts/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /The Synthetic Voyage/ })).toBeHidden();
 
-  // A file dropped on the reader is refused (default action cancelled) instead of
-  // navigating the webview to it. Synthetic events never navigate, so check the flag.
+  // Back under another name in another folder: the same book, at the same place.
+  await folder.put('Returned/The Voyage (copy).epub', VOYAGE);
+  await folder.rescan();
+  await expect(page.getByRole('status')).toHaveText('1 back.');
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
-  await expect(page.getByRole('heading', { name: 'The Synthetic Voyage' })).toBeVisible();
+  await expect(page.locator('footer')).toContainText('Chapter Two');
+  await expect(page.getByTestId('reader-progress')).toHaveText(progress!);
+});
+
+test('reports files that are not EPUBs', async ({ page }, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('notes.epub', Buffer.from('%PDF-1.7 not a book'));
+  await folder.choose();
+  await expect(page.getByRole('status')).toContainText('1 couldn’t be read');
+  await page.getByText('Files that couldn’t be read').click();
+  await expect(page.getByText('notes.epub: not a ZIP archive')).toBeVisible();
+});
+
+test('refuses a file dropped on the window instead of navigating to it', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByText('Choose your library folder')).toBeVisible({ timeout: 15_000 });
+  // Synthetic events never navigate, so check that the default action was cancelled.
   const refused = await page.evaluate(() => {
     const dataTransfer = new DataTransfer();
     dataTransfer.items.add(new File(['x'], 'stray.epub'));
@@ -81,20 +112,13 @@ test('imports a book dropped onto the library', async ({ page }) => {
   expect(refused).toBe(true);
 });
 
-test('reports a file that is not an EPUB', async ({ page }) => {
-  await page.goto('/');
-  await page.getByTestId('import-input').setInputFiles({
-    name: 'notes.epub',
-    mimeType: 'application/epub+zip',
-    buffer: Buffer.from('%PDF-1.7 not a book'),
-  });
-  await expect(page.getByRole('status')).toContainText('1 could not be read');
-  await expect(page.getByText('notes.epub: not a ZIP archive')).toBeVisible();
-});
+test('library has no accessibility violations', async ({ page }, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 
-test('library has no accessibility violations', async ({ page }) => {
-  await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
-  const results = await new AxeBuilder({ page }).analyze();
-  expect(results.violations).toEqual([]);
+  await folder.put('voyage.epub', VOYAGE);
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 });
