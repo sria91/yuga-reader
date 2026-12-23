@@ -1,10 +1,12 @@
 import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it, vi } from 'vitest';
-import { createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
+import { calibreBook, createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
+import type { CalibreBook } from '../platform/types.ts';
 import {
   authorSortName,
   BookEditError,
   BookUnavailableError,
+  CalibreImportError,
   createLibrary,
   defaultLibraryView,
   duplicateKey,
@@ -957,5 +959,309 @@ describe('possible duplicates', () => {
     );
     expect(duplicateKey('Emma', 'Jane Austen')).not.toBe(duplicateKey('Emma', null));
     expect(duplicateKey('Emma', 'Jane Austen')).not.toBe(duplicateKey('Emma 2', 'Jane Austen'));
+  });
+});
+
+describe('importing from Calibre', () => {
+  const PRIDE = 'Jane Austen/Pride and Prejudice (1)/Pride and Prejudice - Jane Austen.epub';
+  const EMMA = 'Jane Austen/Emma (2)/Emma - Jane Austen.epub';
+
+  async function calibreLibrary(books: CalibreBook[]) {
+    const setup = await scanned({ [PRIDE]: 'pride', [EMMA]: 'emma' });
+    setup.platform.source.calibreLibrary = { libraries: [''], books };
+    return setup;
+  }
+
+  it('takes Calibre’s details for the books it matches, by path', async () => {
+    const { library, ids } = await calibreLibrary([
+      calibreBook(PRIDE, {
+        title: 'Pride & Prejudice',
+        authors: ['Jane Austen', 'Tony Tanner'],
+        series: { name: 'Penguin English Library', index: 12 },
+        tags: ['Romance', 'classic', 'Classic'],
+        description: 'It is a truth universally acknowledged…',
+        publisher: 'Penguin',
+      }),
+      calibreBook('Someone/Not Scanned (3)/Not Scanned - Someone.epub', { title: 'Not here' }),
+    ]);
+    const progress: unknown[] = [];
+    const summary = await library.importCalibre((p) => progress.push(p));
+    expect(summary).toEqual({ updated: 1, covers: 0, notInLibrary: 1, failedCovers: [] });
+    expect(progress).toEqual([{ phase: 'details', done: 1, total: 1 }]);
+
+    expect(await library.getBookDetails(ids[PRIDE]!)).toMatchObject({
+      title: 'Pride & Prejudice',
+      authors: ['Jane Austen', 'Tony Tanner'],
+      series: { name: 'Penguin English Library', index: 12 },
+      tags: ['classic', 'Romance'],
+    });
+    expect((await library.listBooks({ search: 'universally' })).map((b) => b.title)).toEqual([
+      'Pride & Prejudice',
+    ]);
+    expect((await library.listBooks({ search: 'tanner penguin' })).length).toBe(1);
+    // The old series name is no longer in use.
+    expect(await library.listBooks({ search: 'classics' })).toEqual([]);
+    expect((await library.getBookDetails(ids[EMMA]!))!.title).toBe('Emma');
+  });
+
+  it('keeps what Calibre leaves empty', async () => {
+    const { platform, library, ids } = await calibreLibrary([
+      calibreBook(PRIDE, { tags: ['New'] }),
+    ]);
+    await library.updateBook(ids[PRIDE]!, {
+      title: 'My Pride',
+      authors: ['J. Austen'],
+      series: { name: 'Mine', index: 1 },
+      tags: ['Old'],
+    });
+    await library.importCalibre();
+    expect(await library.getBookDetails(ids[PRIDE]!)).toMatchObject({
+      title: 'My Pride',
+      authors: ['J. Austen'],
+      series: { name: 'Mine', index: 1 },
+      tags: ['New'],
+    });
+    const [row] = await platform.db.select('SELECT publisher FROM books WHERE id = ?', [
+      ids[PRIDE]!,
+    ]);
+    expect(row).toEqual({ publisher: null });
+  });
+
+  it('matches paths written in another Unicode form or case', async () => {
+    const { platform, library, ids } = await scanned({ 'Émile/Émile.epub': 'emma' });
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [calibreBook('E\u0301mile/E\u0301MILE.epub', { title: 'Émile, or On Education' })],
+    };
+    expect((await library.importCalibre()).updated).toBe(1);
+    expect((await library.getBookDetails(ids['Émile/Émile.epub']!))!.title).toBe(
+      'Émile, or On Education',
+    );
+  });
+
+  it('uses Calibre’s covers, and reports ones it can’t read', async () => {
+    const { platform, library, ids } = await calibreLibrary([
+      calibreBook(PRIDE, { cover: 'Jane Austen/Pride and Prejudice (1)/cover.jpg' }),
+      calibreBook(EMMA, { cover: 'Jane Austen/Emma (2)/cover.jpg' }),
+    ]);
+    const before = (await library.getBookDetails(ids[PRIDE]!))!.coverPath!;
+    const jpeg = new Uint8Array([0xff, 0xd8, 9, 9]);
+    platform.source.others.set('Jane Austen/Pride and Prejudice (1)/cover.jpg', jpeg);
+
+    const progress: unknown[] = [];
+    expect(await library.importCalibre((p) => progress.push(p))).toEqual({
+      updated: 2,
+      covers: 1,
+      notInLibrary: 0,
+      failedCovers: ['Jane Austen/Emma (2)/cover.jpg'],
+    });
+    expect(progress.at(-1)).toEqual({ phase: 'covers', done: 2, total: 2 });
+    const after = (await library.getBookDetails(ids[PRIDE]!))!.coverPath!;
+    expect(after).not.toBe(before);
+    expect(await platform.storage.read(after)).toEqual(fakeThumbnail(jpeg));
+    await expect(platform.storage.read(before)).rejects.toThrow();
+    expect((await library.getBookDetails(ids[EMMA]!))!.coverPath).toBeNull();
+  });
+
+  it('refuses when the folder has no Calibre books', async () => {
+    const { library } = await calibreLibrary([]);
+    await expect(library.importCalibre()).rejects.toThrow(CalibreImportError);
+  });
+
+  it('imports thousands of books', async () => {
+    const files = Object.fromEntries(
+      Array.from({ length: 1200 }, (_, i) => [
+        `Author/Book ${i} (${i})/Book ${i}.epub`,
+        `book ${i}`,
+      ]),
+    );
+    const platform = await createFakeLibraryPlatform(
+      Object.fromEntries(Object.values(files).map((text) => [text, { title: text }])),
+      files,
+    );
+    const library = createLibrary(platform);
+    await library.scan();
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: Object.keys(files).map((file, i) =>
+        calibreBook(file, { title: `Calibre ${i}`, authors: [`Writer ${i % 7}`], tags: ['Shelf'] }),
+      ),
+    };
+    const progress: { done: number }[] = [];
+    expect((await library.importCalibre((p) => progress.push(p))).updated).toBe(1200);
+    expect(progress.map((p) => p.done)).toEqual([200, 400, 600, 800, 1000, 1200]);
+    expect(await library.listBooks({ search: 'calibre' })).toHaveLength(1200);
+    expect(await library.listTags()).toEqual(['Shelf']);
+  });
+});
+
+describe('stopping', () => {
+  it('stops a scan between books, keeping what it added and hiding nothing', async () => {
+    const { platform, library } = await scanned({ 'emma.epub': 'emma' });
+    platform.source.files.delete('emma.epub');
+    platform.source.put('a.epub', 'pride');
+    platform.source.put('b.epub', 'untitled');
+    const controller = new AbortController();
+    const summary = await library.scan((p) => {
+      if (p.phase === 'reading' && p.done === 1) controller.abort();
+    }, controller.signal);
+    expect(summary).toMatchObject({ added: 1, removed: 0, stopped: true });
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
+
+    expect(await library.scan()).toMatchObject({ added: 1, removed: 1 });
+    expect((await library.scan()).stopped).toBeUndefined();
+  });
+
+  it('stops an import between covers, keeping the details and covers done', async () => {
+    const { platform, library, ids } = await scanned({
+      'pride.epub': 'pride',
+      'emma.epub': 'emma',
+    });
+    const cover = (file: string) =>
+      calibreBook(file, { cover: `${file}.jpg`, title: `${file} (Calibre)` });
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [cover('emma.epub'), cover('pride.epub')],
+    };
+    platform.source.others.set('emma.epub.jpg', new Uint8Array([0xff, 0xd8, 1]));
+    platform.source.others.set('pride.epub.jpg', new Uint8Array([0xff, 0xd8, 2]));
+    const controller = new AbortController();
+    const summary = await library.importCalibre((p) => {
+      if (p.phase === 'covers') controller.abort();
+    }, controller.signal);
+    expect(summary).toEqual({
+      updated: 2,
+      covers: 1,
+      notInLibrary: 0,
+      failedCovers: [],
+      stopped: true,
+    });
+    expect((await library.getBookDetails(ids['pride.epub']!))!.title).toBe('pride.epub (Calibre)');
+  });
+
+  it('stops an import before it starts', async () => {
+    const { platform, library, ids } = await scanned({ 'pride.epub': 'pride' });
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [calibreBook('pride.epub', { title: 'Changed' })],
+    };
+    const controller = new AbortController();
+    controller.abort();
+    expect(await library.importCalibre(undefined, controller.signal)).toMatchObject({
+      updated: 0,
+      stopped: true,
+    });
+    expect((await library.getBookDetails(ids['pride.epub']!))!.title).toBe('Pride and Prejudice');
+  });
+});
+
+describe('scanning a Calibre library', () => {
+  const EMMA_FILE = 'Jane Austen/Emma (1)/Emma - Jane Austen.epub';
+  const EMMA_COVER = 'Jane Austen/Emma (1)/cover.jpg';
+  const emma = calibreBook(EMMA_FILE, {
+    key: 'uuid-emma',
+    title: 'The Emma',
+    authors: ['Jane Austen'],
+    series: { name: 'Novels', index: 4 },
+    tags: ['Classic'],
+    description: 'Handsome, clever, and rich.',
+    publisher: 'Penguin',
+    language: 'eng',
+    cover: EMMA_COVER,
+  });
+
+  async function calibreFolder() {
+    const { platform, library } = await setup({ [EMMA_FILE]: 'emma', 'loose.epub': 'pride' });
+    platform.source.calibreLibrary = { libraries: [''], books: [emma] };
+    platform.source.others.set(EMMA_COVER, new Uint8Array([0xff, 0xd8, 7]));
+    return { platform, library };
+  }
+  const idOf = async (platform: Awaited<ReturnType<typeof calibreFolder>>['platform']) =>
+    (
+      await platform.db.select<{ id: string }>('SELECT id FROM books WHERE content_hash = ?', [
+        'calibre:uuid-emma',
+      ])
+    )[0]!.id;
+
+  it('adds the books Calibre lists from metadata.db, without reading them', async () => {
+    const { platform, library } = await calibreFolder();
+    expect(await library.scan()).toMatchObject({ added: 2, failed: [] });
+    // The loose book is read; Calibre's only has its cover read.
+    expect(platform.source.reads.sort()).toEqual([EMMA_COVER, 'loose.epub']);
+
+    const id = await idOf(platform);
+    const details = await library.getBookDetails(id);
+    expect(details).toMatchObject({
+      title: 'The Emma',
+      authors: ['Jane Austen'],
+      series: { name: 'Novels', index: 4 },
+      tags: ['Classic'],
+      filePath: EMMA_FILE,
+    });
+    expect(await platform.storage.read(details!.coverPath!)).toEqual(
+      fakeThumbnail(new Uint8Array([0xff, 0xd8, 7])),
+    );
+    const [row] = await platform.db.select(
+      'SELECT language, publisher, description, sort_title FROM books WHERE id = ?',
+      [id],
+    );
+    expect(row).toEqual({
+      language: 'en',
+      publisher: 'Penguin',
+      description: 'Handsome, clever, and rich.',
+      sort_title: 'emma',
+    });
+    expect((await library.listBooks({ search: 'clever classic' })).map((b) => b.id)).toEqual([id]);
+
+    // Opening it reads the file, as for any book.
+    expect(new TextDecoder().decode(await library.readBookBytes(id))).toBe('emma');
+  });
+
+  it('keeps the book when Calibre changes or moves its file, reading nothing', async () => {
+    const { platform, library } = await calibreFolder();
+    await library.scan();
+    const id = await idOf(platform);
+    await library.saveReadingPosition(id, { cfi: 'epubcfi(/6/4)', fraction: 0.5 });
+
+    // Calibre embeds its details in the file: new content, same book.
+    platform.source.put(EMMA_FILE, 'emma, with metadata embedded');
+    platform.source.reads.length = 0;
+    expect(await library.scan()).toMatchObject({ added: 0, removed: 0, unchanged: 2 });
+    expect(platform.source.reads).toEqual([]);
+
+    // Calibre renames the book's folder after a title change.
+    const moved = 'Jane Austen/Emma, Revised (1)/Emma, Revised - Jane Austen.epub';
+    platform.source.move(EMMA_FILE, moved);
+    platform.source.calibreLibrary.books = [{ ...emma, file: moved, cover: null }];
+    expect(await library.scan()).toMatchObject({ added: 0, removed: 0 });
+    expect(platform.source.reads).toEqual([]);
+    expect(await library.getBookDetails(id)).toMatchObject({ filePath: moved });
+    expect(await library.getReadingState(id)).toMatchObject({ progressPct: 50 });
+  });
+
+  it('reads the books instead when metadata.db can’t be read', async () => {
+    const { platform, library } = await calibreFolder();
+    platform.source.calibre.books = async () => {
+      throw new Error('database is locked');
+    };
+    const summary = await library.scan();
+    expect(summary.added).toBe(2);
+    expect(summary.failed).toEqual([{ path: 'metadata.db', reason: 'database is locked' }]);
+    expect(platform.source.reads.sort()).toEqual([EMMA_FILE, 'loose.epub']);
+  });
+
+  it('stops while adding Calibre’s books, keeping those added', async () => {
+    const { platform, library } = await setup({ 'a.epub': 'emma', 'b.epub': 'pride' });
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [calibreBook('a.epub', { title: 'A' }), calibreBook('b.epub', { title: 'B' })],
+    };
+    const controller = new AbortController();
+    const summary = await library.scan((p) => {
+      if (p.phase === 'reading' && p.done === 1) controller.abort();
+    }, controller.signal);
+    expect(summary).toMatchObject({ added: 1, stopped: true });
+    expect(await titles(library)).toEqual(['A']);
+    expect(platform.source.reads).toEqual([]);
   });
 });

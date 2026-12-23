@@ -2,6 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  calibreBook,
   createFakeLibraryPlatform,
   createFakePlatform,
   fakeThumbnail,
@@ -490,7 +491,7 @@ describe('watching the folder', () => {
       return list(onProgress);
     };
     await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
-    expect(screen.getByRole('button', { name: 'Scanning…' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Stop scan' })).toBeEnabled();
     platform.source.put('pride.epub', 'pride');
     platform.source.change();
     await new Promise((r) => setTimeout(r, 1600));
@@ -612,5 +613,161 @@ describe('archive, remove and duplicates', () => {
     await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
     expect(await screen.findByText('No possible duplicates')).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Possible duplicates' })).toBeInTheDocument();
+  });
+});
+
+describe('importing from Calibre', () => {
+  const calibreEmma = calibreBook('Jane Austen/Emma (1)/Emma - Jane Austen.epub', {
+    title: 'Emma: A Novel',
+    authors: ['Jane Austen'],
+    tags: ['Classic'],
+  });
+
+  async function calibreShelf(books = [calibreEmma]) {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'Jane Austen/Emma (1)/Emma - Jane Austen.epub': 'emma',
+      'pride.epub': 'pride',
+    });
+    // Scanned before Calibre's library is there: the import has something to change.
+    await createLibrary(platform).scan();
+    platform.source.calibreLibrary = { libraries: [''], books };
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    return platform;
+  }
+
+  it('offers no import where the folder has no Calibre library', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    expect(screen.queryByRole('button', { name: 'Import from Calibre' })).not.toBeInTheDocument();
+  });
+
+  it('asks first, then takes Calibre’s details and says what it did', async () => {
+    await calibreShelf();
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    const dialog = screen.getByRole('dialog', { name: 'Import from Calibre' });
+    expect(dialog).toHaveTextContent('The books of the Calibre library in “Books”');
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByRole('button', { name: /^Emma: A Novel/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Imported Calibre’s details for 1 book.');
+  });
+
+  it('changes nothing when cancelled', async () => {
+    await calibreShelf();
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    await userEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }),
+    );
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Emma/ })).toHaveAccessibleName(/^Emma(?!:)/);
+  });
+
+  it('says why it couldn’t import', async () => {
+    await calibreShelf([]);
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'There are no Calibre books in your library folder.',
+    );
+  });
+
+  it('points out Calibre books not in the library yet', async () => {
+    await calibreShelf([calibreEmma, calibreBook('Elsewhere/Other.epub', { title: 'Other' })]);
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(
+      await screen.findByText(
+        /1 Calibre book isn’t in the library yet: rescan, then import again\./,
+      ),
+    ).toBeInTheDocument();
+  });
+});
+
+describe('stopping', () => {
+  beforeEach(() => {
+    // Vitest cannot make object URLs from jsdom Blobs; imported covers only need a URL.
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:cover');
+    vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Makes reading `path` wait until the returned function is called. */
+  function holdRead(platform: Awaited<ReturnType<typeof createFakeLibraryPlatform>>, path: string) {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const read = platform.source.read.bind(platform.source);
+    platform.source.read = (async (ref: string) => {
+      if (ref === path) await held;
+      return read(ref);
+    }) as typeof platform.source.read;
+    return release;
+  }
+
+  it('stops a scan, keeping the books it found', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'a-emma.epub': 'emma',
+      'b-pride.epub': 'pride',
+    });
+    const release = holdRead(platform, 'b-pride.epub');
+    await renderWithProviders(<LibraryScreen />, platform);
+    expect(await screen.findByText('Scanning… reading 1 of 2')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Stop scan' }));
+    expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        'Scan stopped: 1 book added. Yuga won’t rescan on its own until you click Rescan.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
+    release();
+
+    // Changes to the folder wait for a rescan by hand.
+    platform.source.put('c.epub', 'emma-copy');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1700));
+    expect(screen.getByRole('button', { name: 'Rescan' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Scan stopped');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+    expect(await screen.findByRole('button', { name: /^Pride/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('1 book added · 1 couldn’t be read.');
+  });
+
+  it('stops an import from Calibre, keeping what it did', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'Austen/Emma/emma.epub': 'emma',
+      'Austen/Pride/pride.epub': 'pride',
+    });
+    const book = (file: string, title: string, cover: string) =>
+      calibreBook(file, { title, cover });
+    await createLibrary(platform).scan();
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [
+        book('Austen/Emma/emma.epub', 'Emma (Calibre)', 'Austen/Emma/cover.jpg'),
+        book('Austen/Pride/pride.epub', 'Pride (Calibre)', 'Austen/Pride/cover.jpg'),
+      ],
+    };
+    platform.source.others.set('Austen/Emma/cover.jpg', new Uint8Array([0xff, 0xd8, 1]));
+    platform.source.others.set('Austen/Pride/cover.jpg', new Uint8Array([0xff, 0xd8, 2]));
+    holdRead(platform, 'Austen/Pride/cover.jpg');
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    const dialog = screen.getByRole('dialog');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+    expect(await within(dialog).findByText('Importing covers… 1 of 2')).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Stop' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Calibre import stopped. Imported Calibre’s details for 2 books, with 1 cover. Import again to finish.',
+    );
+    expect(await screen.findByRole('button', { name: /^Pride \(Calibre\)/ })).toBeInTheDocument();
   });
 });

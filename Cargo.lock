@@ -3528,6 +3528,7 @@ name = "tauri-plugin-library-folder"
 version = "0.1.0"
 dependencies = [
  "notify",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",

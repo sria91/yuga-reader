@@ -1,5 +1,5 @@
 "$schema" = "schemas/schema.json"
 
 [default]
-description = "Choose the library folder, list the books in it, read them and watch for changes."
-permissions = ["allow-folder", "allow-pick", "allow-access", "allow-list", "allow-read", "allow-watch"]
+description = "Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them."
+permissions = ["allow-folder", "allow-pick", "allow-access", "allow-list", "allow-read", "allow-watch", "allow-calibre-libraries", "allow-calibre-books"]

@@ -22,6 +22,13 @@ class Scanner {
   /** A change came in while scanning: scan again once this one is done. */
   private again = false;
   private watching = false;
+  private controller: AbortController | null = null;
+  /**
+   * Stopped by hand: no rescans on folder changes until the next scan asked for
+   * by hand. A folder syncing from the cloud changes all the time, and the
+   * stopped scan's own reads can change it.
+   */
+  private paused = false;
   private quiet: ReturnType<typeof setTimeout> | undefined;
   private listeners = new Set<() => void>();
 
@@ -38,7 +45,9 @@ class Scanner {
   async run(library: Library, onBooksChanged: () => void): Promise<void> {
     if (this.state.status === 'scanning') return;
     this.started = true;
+    this.paused = false;
     this.again = false;
+    const controller = (this.controller = new AbortController());
     this.set({ status: 'scanning', progress: null });
     let refreshedAt = Date.now();
     try {
@@ -50,14 +59,26 @@ class Scanner {
           refreshedAt = Date.now();
           onBooksChanged();
         }
-      });
+      }, controller.signal);
       this.set({ status: 'done', summary });
     } catch (e) {
       this.set({ status: 'failed', error: e instanceof Error ? e.message : String(e) });
     } finally {
+      this.controller = null;
       onBooksChanged();
     }
-    if (this.again) await this.run(library, onBooksChanged);
+    if (this.again && !controller.signal.aborted) await this.run(library, onBooksChanged);
+  }
+
+  /**
+   * Stops the running scan, keeping what it found. Changes to the folder are
+   * then left until the next scan by hand (Rescan, or choosing a folder).
+   */
+  stop() {
+    this.again = false;
+    this.paused = true;
+    clearTimeout(this.quiet);
+    this.controller?.abort();
   }
 
   /**
@@ -71,6 +92,7 @@ class Scanner {
     const { source } = platform;
     // Only a folder the app can read right now: never prompt or fail on its own.
     const scanIfReadable = async () => {
+      if (this.paused) return;
       if ((await source.access().catch(() => 'none')) !== 'granted') return;
       if (this.state.status === 'scanning') this.again = true;
       else await rescan();
@@ -165,6 +187,7 @@ export function useLibraryFolder() {
     remembersAccess: platform.source.remembersAccess,
     scan,
     rescan,
+    stopScan: useCallback(() => scanner.stop(), [scanner]),
     chooseFolder,
     reconnect,
     scanOnStart,

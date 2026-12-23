@@ -1,6 +1,6 @@
 ## Default Permission
 
-Choose the library folder, list the books in it, read them and watch for changes.
+Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them.
 
 #### This default permission set includes the following:
 
@@ -10,6 +10,8 @@ Choose the library folder, list the books in it, read them and watch for changes
 - `allow-list`
 - `allow-read`
 - `allow-watch`
+- `allow-calibre-libraries`
+- `allow-calibre-books`
 
 ## Permission Table
 
@@ -42,6 +44,58 @@ Enables the access command without any pre-configured scope.
 <td>
 
 Denies the access command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-calibre-books`
+
+</td>
+<td>
+
+Enables the calibre_books command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-calibre-books`
+
+</td>
+<td>
+
+Denies the calibre_books command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-calibre-libraries`
+
+</td>
+<td>
+
+Enables the calibre_libraries command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-calibre-libraries`
+
+</td>
+<td>
+
+Denies the calibre_libraries command without any pre-configured scope.
 
 </td>
 </tr>

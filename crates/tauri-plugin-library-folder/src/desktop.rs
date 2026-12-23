@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{Access, Error, Folder, Listing, Result, walk, watch};
+use crate::{Access, CalibreBook, Error, Folder, Listing, Result, calibre, walk, watch};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -99,6 +99,14 @@ impl<R: Runtime> LibraryFolder<R> {
 
     pub fn read(&self, file_ref: &str) -> Result<Vec<u8>> {
         walk::read_book(&self.root()?, file_ref)
+    }
+
+    pub fn calibre_libraries(&self) -> Result<Vec<String>> {
+        Ok(calibre::find_libraries(&self.root()?))
+    }
+
+    pub fn calibre_books(&self) -> Result<Vec<CalibreBook>> {
+        calibre::read_books(&self.root()?)
     }
 
     /// Reports changes to `on_change`, replacing any earlier listener (a

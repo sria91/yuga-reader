@@ -3,6 +3,7 @@ import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type {
   BookSort,
   BookStatusFilter,
+  CalibreImportSummary,
   LibraryView,
   ScanProgress,
   ScanSummary,
@@ -16,6 +17,7 @@ import { useCollections } from '../../library/useCollections.ts';
 import { CollectionBar, CollectionDialog } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
 import { SelectionBar } from './Selection.tsx';
+import { CalibreImportDialog, CalibreImportSummaryView } from './CalibreImport.tsx';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
@@ -25,7 +27,7 @@ const primaryButtonClass =
 export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) => void }) {
   const platform = usePlatform();
   const library = useLibrary();
-  const { folder, remembersAccess, scan, rescan, chooseFolder, reconnect, scanOnStart } =
+  const { folder, remembersAccess, scan, rescan, stopScan, chooseFolder, reconnect, scanOnStart } =
     useLibraryFolder();
 
   const { data: info } = useQuery({ queryKey: ['platform-info'], queryFn: () => platform.info() });
@@ -113,6 +115,15 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
   useEffect(scanOnStart, [scanOnStart]);
   const scanning = scan.status === 'scanning';
 
+  // Calibre libraries in the folder (desktop only): looked for again when the folder changes.
+  const { data: calibreLibraries = [] } = useQuery({
+    queryKey: ['calibre-libraries', folder?.folder?.name],
+    queryFn: () => platform.source.calibre!.libraries(),
+    enabled: !!platform.source.calibre && folder?.access === 'granted',
+  });
+  const [calibreDialog, setCalibreDialog] = useState(false);
+  const [calibreSummary, setCalibreSummary] = useState<CalibreImportSummary | null>(null);
+
   return (
     <div className="flex min-h-dvh flex-col bg-stone-50 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-stone-900 dark:bg-stone-900 dark:text-stone-100">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-6 py-4 dark:border-stone-700">
@@ -128,17 +139,31 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
           <div className="flex gap-2">
             <button
               type="button"
-              disabled={scanning}
               // Without lasting access the picked files are a snapshot: rescanning means picking again.
-              onClick={() => void (remembersAccess ? rescan() : reconnect())}
+              onClick={() =>
+                scanning ? stopScan() : void (remembersAccess ? rescan() : reconnect())
+              }
               className={buttonClass}
             >
-              {scanning ? 'Scanning…' : 'Rescan'}
+              {scanning ? 'Stop scan' : 'Rescan'}
             </button>
+            {calibreLibraries.length > 0 && (
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={() => setCalibreDialog(true)}
+                className={buttonClass}
+              >
+                Import from Calibre
+              </button>
+            )}
             <button
               type="button"
               disabled={scanning}
-              onClick={() => void chooseFolder()}
+              onClick={() => {
+                setCalibreSummary(null);
+                void chooseFolder();
+              }}
               className={buttonClass}
             >
               Change folder
@@ -164,6 +189,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
 
       <div role="status" aria-live="polite" className="px-6 empty:hidden">
         <ScanStatus scan={scan} />
+        {calibreSummary && <CalibreImportSummaryView summary={calibreSummary} />}
       </div>
 
       <main className={`flex flex-1 flex-col ${selecting ? 'pb-36' : ''}`}>
@@ -277,6 +303,16 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
           onSelectAll={selectAll}
           onSelectNone={() => setSelected(new Set())}
           onDone={stopSelecting}
+        />
+      )}
+      {calibreDialog && folder?.folder && (
+        <CalibreImportDialog
+          libraries={calibreLibraries}
+          folderName={folder.folder.name}
+          onClose={(summary) => {
+            setCalibreDialog(false);
+            if (summary) setCalibreSummary(summary);
+          }}
         />
       )}
       {editing && <EditBookDialog bookId={editing} onClose={() => setEditing(null)} />}
@@ -430,7 +466,7 @@ function count(n: number, noun: string): string {
 }
 
 function ScanSummaryView({ summary }: { summary: ScanSummary }) {
-  const { added, restored, removed, duplicates, failed } = summary;
+  const { added, restored, removed, duplicates, failed, stopped } = summary;
   const parts = [
     added && `${count(added, 'book')} added`,
     restored && `${restored.toLocaleString()} back`,
@@ -440,7 +476,13 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
   ].filter(Boolean);
   return (
     <div className="py-2 text-sm">
-      <p>{parts.length ? `${parts.join(' · ')}.` : 'Library is up to date.'}</p>
+      <p>
+        {stopped
+          ? `Scan stopped${parts.length ? `: ${parts.join(' · ')}` : ''}. Yuga won’t rescan on its own until you click Rescan.`
+          : parts.length
+            ? `${parts.join(' · ')}.`
+            : 'Library is up to date.'}
+      </p>
       {failed.length > 0 && (
         <details className="mt-1 text-xs">
           <summary className="cursor-pointer">Files that couldn’t be read</summary>

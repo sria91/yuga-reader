@@ -148,6 +148,34 @@ export interface LibrarySource {
    * foreground instead.
    */
   watch(onChange: () => void): Promise<boolean>;
+  /** Calibre libraries in the folder, where the platform can read them (desktop). */
+  readonly calibre?: CalibreSource;
+}
+
+/** One EPUB in a Calibre library, with Calibre's details; null or empty where Calibre has none. */
+export interface CalibreBook {
+  /** Calibre's id for the book (its uuid), which survives Calibre moving the book's folder. */
+  key: string;
+  /** Relative to the library folder, as a scan records the book's path. */
+  file: string;
+  /** Calibre's `cover.jpg` for it, relative to the library folder. */
+  cover: string | null;
+  title: string | null;
+  authors: string[];
+  series: { name: string; index: number | null } | null;
+  tags: string[];
+  /** Plain text. */
+  description: string | null;
+  publisher: string | null;
+  /** Calibre's first language code (ISO 639-2, e.g. "eng"). */
+  language: string | null;
+}
+
+export interface CalibreSource {
+  /** Folders holding a Calibre library (a `metadata.db`), relative; "" is the library folder itself. */
+  libraries(): Promise<string[]>;
+  /** Every EPUB in those libraries. Calibre's database is only read. */
+  books(): Promise<CalibreBook[]>;
 }
 
 /** Larger files are skipped by the scan rather than read into memory. */

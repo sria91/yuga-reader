@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Runtime};
 
-use crate::{Access, Error, Folder, Listing, MAX_BOOK_BYTES, Result};
+use crate::{Access, CalibreBook, Error, Folder, Listing, MAX_BOOK_BYTES, Result};
 
 // The Swift entry point, declared as an `extern` fn: the reason this module
 // allows unsafe code on iOS (see `mod mobile` in lib.rs).
@@ -79,6 +79,15 @@ impl<R: Runtime> LibraryFolder<R> {
     /// Neither platform can watch a folder tree for others' changes reliably.
     pub fn watch(&self, _on_change: impl Fn() + Send + Sync + 'static) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Calibre libraries are a desktop affair: Calibre itself runs only there.
+    pub fn calibre_libraries(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub fn calibre_books(&self) -> Result<Vec<CalibreBook>> {
+        Ok(Vec::new())
     }
 
     pub fn read(&self, file_ref: &str) -> Result<Vec<u8>> {

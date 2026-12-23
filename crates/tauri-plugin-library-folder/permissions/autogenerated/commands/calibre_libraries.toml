@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-calibre-libraries"
+description = "Enables the calibre_libraries command without any pre-configured scope."
+commands.allow = ["calibre_libraries"]
+
+[[permission]]
+identifier = "deny-calibre-libraries"
+description = "Denies the calibre_libraries command without any pre-configured scope."
+commands.deny = ["calibre_libraries"]

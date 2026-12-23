@@ -191,7 +191,7 @@ export function SelectionBar({
   );
 }
 
-function Dialog({
+export function Dialog({
   title,
   onClose,
   onSubmit,

@@ -7,6 +7,7 @@ import { normalizeSettings, type ReaderSettings } from '@yuga/reader';
 import type {
   BookInspection,
   BookMetadata,
+  CalibreBook,
   PlatformAdapter,
   SkippedFile,
   SourceFile,
@@ -30,6 +31,11 @@ export interface ScanSummary {
   duplicates: string[];
   /** Files that could not be used, and why. */
   failed: SkippedFile[];
+  /**
+   * Set when the scan was stopped before reading every new or changed file.
+   * What it found is kept, and no book is hidden as gone: rescan to finish.
+   */
+  stopped?: true;
 }
 
 export type ScanProgress =
@@ -106,6 +112,30 @@ const COVER_EXTENSIONS: Record<string, string> = {
   'image/avif': 'avif',
 };
 
+/** What importing from Calibre did. */
+export interface CalibreImportSummary {
+  /** Books in Yuga's library that took Calibre's details. */
+  updated: number;
+  /** Of those, the ones that took Calibre's cover. */
+  covers: number;
+  /** EPUBs Calibre has that aren't in Yuga's library (not scanned yet, or unreadable). */
+  notInLibrary: number;
+  /** Calibre covers that couldn't be read or used, relative to the library folder. */
+  failedCovers: string[];
+  /** Set when the import was stopped partway; what it did is kept. */
+  stopped?: true;
+}
+
+export type CalibreImportProgress = { phase: 'details' | 'covers'; done: number; total: number };
+
+/** Thrown by `importCalibre` when there is nothing to import. */
+export class CalibreImportError extends Error {
+  override name = 'CalibreImportError';
+}
+
+/** Books whose details are written in one transaction while importing. */
+const IMPORT_CHUNK = 200;
+
 export interface ReadingState {
   cfi: string | null;
   progressPct: number;
@@ -116,9 +146,10 @@ export interface Library {
   /**
    * Brings the library in line with the folder: adds new books, hides ones
    * that are gone and restores ones that came back. Only new or changed files
-   * are read. A call while a scan runs joins it (and gets no progress).
+   * are read. A call while a scan runs joins it (and gets no progress, and
+   * can't stop it). `signal` stops the scan, keeping what it has found.
    */
-  scan(onProgress?: (progress: ScanProgress) => void): Promise<ScanSummary>;
+  scan(onProgress?: (progress: ScanProgress) => void, signal?: AbortSignal): Promise<ScanSummary>;
   /** Books in the folder, sorted and filtered; all of them, newest first, by default. */
   listBooks(query?: BookQuery): Promise<BookSummary[]>;
   getLibraryView(): Promise<LibraryView>;
@@ -161,6 +192,17 @@ export interface Library {
    * files stay in the folder, untouched; a rescan doesn't add them back.
    */
   removeBooks(bookIds: string[], removed: boolean): Promise<void>;
+  /**
+   * Gives the books of the Calibre libraries in the folder Calibre's title,
+   * authors, series, tags, description, publisher and cover, replacing Yuga's
+   * (ADR-0006). Details Calibre leaves empty are kept. Books are matched by
+   * their path in the folder; Calibre's library is only read. `signal` stops
+   * the import, keeping what it has done.
+   */
+  importCalibre(
+    onProgress?: (progress: CalibreImportProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<CalibreImportSummary>;
   /** Manual and smart collections, and putting books in manual ones. */
   collections: Collections;
 }
@@ -188,6 +230,163 @@ export function createLibrary(platform: PlatformAdapter): Library {
        ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
       [key, JSON.stringify(value)],
     );
+  }
+
+  /**
+   * Thumbnails `image` as the book's cover and removes the old one. Rejects
+   * with `ImageError` if the image can't be decoded.
+   */
+  async function storeCover(bookId: string, oldPath: string | null, image: Uint8Array) {
+    const thumb = await core.thumbnail(image).catch(() => {
+      throw new ImageError();
+    });
+    // A new name each time: the old one may be cached by the grid.
+    const coverPath = `covers/${bookId}.${Date.now().toString(36)}.jpg`;
+    await storage.write(coverPath, thumb);
+    try {
+      await db.execute(`UPDATE books SET cover_path = ?, updated_at = ${NOW} WHERE id = ?`, [
+        coverPath,
+        bookId,
+      ]);
+    } catch (e) {
+      await storage.remove(coverPath).catch(() => undefined);
+      throw e;
+    }
+    if (oldPath) await storage.remove(oldPath).catch(() => undefined);
+    return coverPath;
+  }
+
+  async function importCalibre(
+    onProgress?: (progress: CalibreImportProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<CalibreImportSummary> {
+    const stopped = abortion(signal);
+    const found = source.calibre ? await source.calibre.books() : [];
+    if (!found.length)
+      throw new CalibreImportError('There are no Calibre books in your library folder.');
+    const rows = await db.select<{
+      id: string;
+      file_path: string;
+      language: string | null;
+      cover_path: string | null;
+    }>('SELECT id, file_path, language, cover_path FROM books WHERE missing_at IS NULL');
+    const byPath = new Map(rows.map((r) => [pathKey(r.file_path), r]));
+    const matched = found.flatMap((book) => {
+      const row = byPath.get(pathKey(book.file));
+      return row ? [{ book, row }] : [];
+    });
+
+    let updated = 0;
+    for (let i = 0; i < matched.length && !signal?.aborted; i += IMPORT_CHUNK) {
+      const chunk = matched.slice(i, i + IMPORT_CHUNK);
+      const ids = JSON.stringify(chunk.map((m) => m.row.id));
+      await db.batch([
+        ...chunk.flatMap(({ book, row }) =>
+          detailStatements(row.id, calibreChange(book), row.language),
+        ),
+        ...refreshSearchRows('SELECT value FROM json_each(?)', [ids]),
+      ]);
+      updated += chunk.length;
+      onProgress?.({ phase: 'details', done: updated, total: matched.length });
+    }
+    await db.batch(FORGET_UNUSED_NAMES);
+
+    const withCovers = signal?.aborted ? [] : matched.filter((m) => m.book.cover);
+    const failedCovers: string[] = [];
+    let covers = 0;
+    for (const [i, { book, row }] of withCovers.entries()) {
+      try {
+        // A slow read (a cover still downloading) mustn't hold up stopping.
+        const image = await Promise.race([source.read(book.cover!), stopped]);
+        if (image === STOPPED || signal?.aborted) break;
+        if (image.byteLength > MAX_COVER_IMAGE_BYTES) throw new ImageError();
+        await storeCover(row.id, row.cover_path, image);
+        covers++;
+      } catch {
+        failedCovers.push(book.cover!);
+      }
+      onProgress?.({ phase: 'covers', done: i + 1, total: withCovers.length });
+    }
+    return {
+      updated,
+      covers,
+      notInLibrary: found.length - matched.length,
+      failedCovers,
+      ...(signal?.aborted ? { stopped: true as const } : {}),
+    };
+  }
+
+  /** The Calibre books in the folder, by `pathKey`; none if they can't be read. */
+  async function calibreBooksByPath(failed: SkippedFile[]): Promise<Map<string, CalibreBook>> {
+    if (!source.calibre) return new Map();
+    try {
+      return new Map((await source.calibre.books()).map((b) => [pathKey(b.file), b]));
+    } catch (e) {
+      // The books are read instead.
+      failed.push({ path: 'metadata.db', reason: message(e) });
+      return new Map();
+    }
+  }
+
+  /**
+   * Prepares a book new to the library from Calibre's details, without
+   * reading it: only its `cover.jpg`. Null if stopped meanwhile.
+   */
+  async function prepareCalibreBook(
+    file: SourceFile,
+    book: CalibreBook,
+    stopped: Promise<typeof STOPPED>,
+  ): Promise<(PendingWrite & { bookId: string }) | null> {
+    const bookId = uuidv7();
+    const covers: string[] = [];
+    let coverPath: string | null = null;
+    if (book.cover) {
+      // A slow read (a cover still downloading) mustn't hold up stopping.
+      const image = await Promise.race([source.read(book.cover).catch(() => null), stopped]);
+      if (image === STOPPED) return null;
+      const thumb =
+        image && image.byteLength <= MAX_COVER_IMAGE_BYTES
+          ? await core.thumbnail(image).catch(() => null)
+          : null;
+      if (thumb) {
+        coverPath = `covers/${bookId}.jpg`;
+        await storage.write(coverPath, thumb);
+        covers.push(coverPath);
+      }
+    }
+    const change = calibreChange(book);
+    const language = languageTag(book.language);
+    return {
+      bookId,
+      path: file.path,
+      covers,
+      statements: [
+        releaseRef(file.ref, bookId),
+        ...insertBook({
+          bookId,
+          title: change.title ?? titleFromFileName(file.path),
+          file,
+          coverPath,
+          contentHash: calibreHash(book),
+          metadata: {
+            authors: (change.authors ?? []).map((name) => ({ name, sortName: null, role: 'aut' })),
+            series: change.series ?? null,
+            language,
+            publisher: change.publisher ?? null,
+            publishedAt: null,
+            description: change.description ?? null,
+            // Unknown until read; nothing depends on it yet.
+            layout: 'reflowable',
+          },
+        }),
+        ...(change.tags
+          ? [
+              ...detailStatements(bookId, { tags: change.tags }, language),
+              ...refreshSearchRow(bookId),
+            ]
+          : []),
+      ],
+    };
   }
 
   /**
@@ -234,7 +433,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
     };
   }
 
-  async function runScan(onProgress?: (progress: ScanProgress) => void): Promise<ScanSummary> {
+  async function runScan(
+    onProgress?: (progress: ScanProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<ScanSummary> {
+    const stopped = abortion(signal);
     const listing = await source.list((found) => onProgress?.({ phase: 'listing', found }));
     const files = [...listing.files].sort((x, y) => compareText(x.path, y.path));
 
@@ -259,7 +462,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
     };
 
     // Unchanged files are not read: a rescan of a large folder stays quick.
-    const toRead: SourceFile[] = [];
+    const newOrChanged: SourceFile[] = [];
     const moved: Statement[] = [];
     for (const file of files) {
       const row = present.get(file.ref);
@@ -270,9 +473,16 @@ export function createLibrary(platform: PlatformAdapter): Library {
             sql: 'UPDATE books SET file_path = ? WHERE id = ?',
             params: [file.path, row.id],
           });
-      } else toRead.push(file);
+      } else newOrChanged.push(file);
     }
     if (moved.length) await db.batch(moved);
+
+    // Books a Calibre library in the folder lists are added from its
+    // metadata.db, without being read (ADR-0006); the rest are read.
+    const calibre = newOrChanged.length ? await calibreBooksByPath(summary.failed) : new Map();
+    const fromCalibre = newOrChanged.filter((f) => calibre.has(pathKey(f.path)));
+    const toRead = newOrChanged.filter((f) => !calibre.has(pathKey(f.path)));
+    const total = newOrChanged.length;
 
     // Database writes are grouped: one transaction per book would cost more
     // than reading the book. A group that fails is retried book by book.
@@ -303,6 +513,46 @@ export function createLibrary(platform: PlatformAdapter): Library {
       }
     }
 
+    for (const [i, file] of fromCalibre.entries()) {
+      onProgress?.({ phase: 'reading', done: i, total });
+      if (signal?.aborted) {
+        summary.stopped = true;
+        break;
+      }
+      const book: CalibreBook = calibre.get(pathKey(file.path))!;
+      const hash = calibreHash(book);
+      // A changed file stays the book it was (Calibre rewrites files it
+      // embeds details in); a moved one is found by Calibre's id.
+      const atRef = present.get(file.ref);
+      const known = atRef && !claimed.has(atRef.id) ? atRef : byHash.get(hash);
+      try {
+        if (known && claimed.has(known.id)) {
+          summary.duplicates.push(file.path);
+        } else if (known) {
+          claimed.add(known.id);
+          pending.push({
+            path: file.path,
+            covers: [],
+            claims: known.id,
+            hash,
+            statements: reattach(file, known.id),
+          });
+        } else {
+          const write = await prepareCalibreBook(file, book, stopped);
+          if (!write) {
+            summary.stopped = true;
+            break;
+          }
+          byHash.set(hash, { ...newRow, id: write.bookId, content_hash: hash });
+          claimed.add(write.bookId);
+          pending.push({ ...write, added: write.bookId, claims: write.bookId, hash });
+        }
+      } catch (e) {
+        summary.failed.push({ path: file.path, reason: message(e) });
+      }
+      if (pending.length >= FLUSH_BOOKS || Date.now() - flushedAt >= FLUSH_MS) await flush();
+    }
+
     // One book in memory at a time, plus the next one being read.
     const readAt = (i: number) =>
       i < toRead.length
@@ -311,10 +561,15 @@ export function createLibrary(platform: PlatformAdapter): Library {
             (error: unknown) => ({ error }),
           )
         : null;
-    let next = readAt(0);
-    for (const [i, file] of toRead.entries()) {
-      onProgress?.({ phase: 'reading', done: i, total: toRead.length });
-      const read = (await next)!;
+    let next = summary.stopped ? null : readAt(0);
+    for (const [i, file] of (summary.stopped ? [] : toRead).entries()) {
+      onProgress?.({ phase: 'reading', done: fromCalibre.length + i, total });
+      // A slow read (a file still downloading) mustn't hold up stopping.
+      const read = await Promise.race([next!, stopped]);
+      if (read === STOPPED || signal?.aborted) {
+        summary.stopped = true;
+        break;
+      }
       next = readAt(i + 1);
       try {
         if ('error' in read) throw read.error;
@@ -330,15 +585,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
             covers: [],
             claims: known.id,
             hash: inspection.contentHash,
-            statements: [
-              releaseRef(file.ref, known.id),
-              {
-                sql: `UPDATE books SET file_ref = ?, file_path = ?, file_size = ?, file_mtime = ?,
-                        missing_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                      WHERE id = ?`,
-                params: [file.ref, file.path, file.size, file.modifiedMs, known.id],
-              },
-            ],
+            statements: reattach(file, known.id),
           });
         } else {
           const write = await prepareBook(file, read.bytes, inspection);
@@ -361,10 +608,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
       if (pending.length >= FLUSH_BOOKS || Date.now() - flushedAt >= FLUSH_MS) await flush();
     }
     await flush();
-    if (toRead.length)
-      onProgress?.({ phase: 'reading', done: toRead.length, total: toRead.length });
+    if (total && !summary.stopped) onProgress?.({ phase: 'reading', done: total, total });
 
-    const gone = rows.filter((r) => !r.missing_at && !claimed.has(r.id));
+    // A stopped scan hasn't looked for moved books among the files it didn't
+    // read, so it can't tell which books are gone.
+    const gone = summary.stopped ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
     if (gone.length) {
       await db.batch(
         gone.map((r) => ({
@@ -382,11 +630,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
   }
 
   return {
-    scan(onProgress) {
+    scan(onProgress, signal) {
       // One scan per platform at a time, however many Library objects exist.
       let running = runningScans.get(platform);
       if (!running) {
-        running = runScan(onProgress).finally(() => runningScans.delete(platform));
+        running = runScan(onProgress, signal).finally(() => runningScans.delete(platform));
         runningScans.set(platform, running);
       }
       return running;
@@ -556,58 +804,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
       );
       if (!book) throw new BookEditError('This book is no longer in your library.');
 
-      const statements: Statement[] = [
-        {
-          sql: `UPDATE books SET title = ?, sort_title = ?,
-                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
-          params: [clean.title, sortTitle(clean.title, book.language), bookId],
-        },
-        { sql: "DELETE FROM book_authors WHERE book_id = ? AND role = 'aut'", params: [bookId] },
-        ...clean.authors.flatMap((name, position) => [
-          {
-            sql: 'INSERT OR IGNORE INTO authors (id, name, sort_name) VALUES (?, ?, ?)',
-            params: [uuidv7(), name, authorSortName(name)],
-          },
-          {
-            sql: `INSERT OR IGNORE INTO book_authors (book_id, author_id, role, position)
-                  SELECT ?, id, 'aut', ? FROM authors WHERE name = ?`,
-            params: [bookId, position, name],
-          },
-        ]),
-        { sql: 'DELETE FROM book_series WHERE book_id = ?', params: [bookId] },
-        ...(clean.series
-          ? [
-              {
-                sql: 'INSERT OR IGNORE INTO series (id, name) VALUES (?, ?)',
-                params: [uuidv7(), clean.series.name],
-              },
-              {
-                sql: 'INSERT INTO book_series (book_id, series_id, idx) SELECT ?, id, ? FROM series WHERE name = ?',
-                params: [bookId, clean.series.index, clean.series.name],
-              },
-            ]
-          : []),
-        { sql: 'DELETE FROM book_tags WHERE book_id = ?', params: [bookId] },
-        // Tags match whatever case they were first written in: "sci-fi" is "Sci-Fi".
-        ...clean.tags.flatMap((name) => [
-          {
-            sql: `INSERT INTO tags (id, name) SELECT ?, ?
-                  WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name = ? COLLATE NOCASE)`,
-            params: [uuidv7(), name, name],
-          },
-          {
-            sql: `INSERT OR IGNORE INTO book_tags (book_id, tag_id)
-                  SELECT ?, id FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1`,
-            params: [bookId, name],
-          },
-        ]),
+      await db.batch([
+        ...detailStatements(bookId, clean, book.language),
         ...refreshSearchRow(bookId),
-        // Names no book uses any more would only clutter suggestions.
-        { sql: 'DELETE FROM authors WHERE id NOT IN (SELECT author_id FROM book_authors)' },
-        { sql: 'DELETE FROM series WHERE id NOT IN (SELECT series_id FROM book_series)' },
-        { sql: 'DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM book_tags)' },
-      ];
-      await db.batch(statements);
+        ...FORGET_UNUSED_NAMES,
+      ]);
       return (await getBookDetails(bookId))!;
     },
 
@@ -619,27 +820,16 @@ export function createLibrary(platform: PlatformAdapter): Library {
         [bookId],
       );
       if (!book) throw new BookEditError('This book is no longer in your library.');
-      const thumb = await core.thumbnail(image).catch(() => {
-        throw new BookEditError(
-          'Yuga can’t read that image. Choose a JPEG, PNG, GIF or WebP file.',
-        );
-      });
-      // A new name each time: the old one may be cached by the grid.
-      const coverPath = `covers/${bookId}.${Date.now().toString(36)}.jpg`;
-      await storage.write(coverPath, thumb);
-      try {
-        await db.execute(
-          `UPDATE books SET cover_path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-           WHERE id = ?`,
-          [coverPath, bookId],
-        );
-      } catch (e) {
-        await storage.remove(coverPath).catch(() => undefined);
+      return await storeCover(bookId, book.cover_path, image).catch((e: unknown) => {
+        if (e instanceof ImageError)
+          throw new BookEditError(
+            'Yuga can’t read that image. Choose a JPEG, PNG, GIF or WebP file.',
+          );
         throw e;
-      }
-      if (book.cover_path) await storage.remove(book.cover_path).catch(() => undefined);
-      return coverPath;
+      });
     },
+
+    importCalibre,
 
     collections,
 
@@ -762,6 +952,213 @@ export function createLibrary(platform: PlatformAdapter): Library {
   }
 }
 
+const STOPPED = Symbol('stopped');
+
+/**
+ * What stands for the content hash of a book added from Calibre without being
+ * read: Calibre's id for it, which follows the book when Calibre moves it.
+ */
+function calibreHash(book: CalibreBook): string {
+  return `calibre:${book.key}`;
+}
+
+/** The statements that point a known book at `file`: moved, renamed, or back after going missing. */
+function reattach(file: SourceFile, bookId: string): Statement[] {
+  return [
+    releaseRef(file.ref, bookId),
+    {
+      sql: `UPDATE books SET file_ref = ?, file_path = ?, file_size = ?, file_mtime = ?,
+              missing_at = NULL, updated_at = ${NOW} WHERE id = ?`,
+      params: [file.ref, file.path, file.size, file.modifiedMs, bookId],
+    },
+  ];
+}
+
+/** Calibre's ISO 639-2 codes for the common languages, as the two-letter tags EPUBs use. */
+const LANGUAGE_TAGS: Record<string, string> = {
+  ara: 'ar',
+  ben: 'bn',
+  chi: 'zh',
+  zho: 'zh',
+  cze: 'cs',
+  ces: 'cs',
+  dan: 'da',
+  dut: 'nl',
+  nld: 'nl',
+  eng: 'en',
+  fin: 'fi',
+  fre: 'fr',
+  fra: 'fr',
+  ger: 'de',
+  deu: 'de',
+  gre: 'el',
+  ell: 'el',
+  heb: 'he',
+  hin: 'hi',
+  hun: 'hu',
+  ind: 'id',
+  ita: 'it',
+  jpn: 'ja',
+  kan: 'kn',
+  kor: 'ko',
+  mal: 'ml',
+  mar: 'mr',
+  nor: 'no',
+  per: 'fa',
+  fas: 'fa',
+  pol: 'pl',
+  por: 'pt',
+  rum: 'ro',
+  ron: 'ro',
+  rus: 'ru',
+  san: 'sa',
+  spa: 'es',
+  swe: 'sv',
+  tam: 'ta',
+  tel: 'te',
+  tha: 'th',
+  tur: 'tr',
+  ukr: 'uk',
+  urd: 'ur',
+  vie: 'vi',
+};
+
+function languageTag(code: string | null): string | null {
+  if (!code) return null;
+  return LANGUAGE_TAGS[code.toLowerCase()] ?? code;
+}
+
+/** Settles with `STOPPED` once `signal` aborts; never, without one. */
+function abortion(signal: AbortSignal | undefined): Promise<typeof STOPPED> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) resolve(STOPPED);
+    else signal?.addEventListener('abort', () => resolve(STOPPED), { once: true });
+  });
+}
+
+/** An image that can't be decoded. */
+class ImageError extends Error {}
+
+/** Paths as Calibre and the file system may spell them: in either Unicode form, in any case. */
+function pathKey(path: string): string {
+  return path.normalize('NFC').toLowerCase();
+}
+
+/** Changes to a book's details; what is left out (or undefined) stays as it is. */
+interface DetailChange {
+  title?: string | undefined;
+  authors?: string[] | undefined;
+  /** null takes the book out of its series. */
+  series?: { name: string; index: number | null } | null | undefined;
+  tags?: string[] | undefined;
+  description?: string | undefined;
+  publisher?: string | undefined;
+}
+
+/** Calibre's details as a change: only what Calibre has, tidied like an edit. */
+function calibreChange(book: CalibreBook): DetailChange {
+  const tidy = (text: string | null) => text?.trim().replace(/\s+/g, ' ') || undefined;
+  const authors = uniqueNames(book.authors);
+  const tags = uniqueNames(book.tags);
+  const series = tidy(book.series?.name ?? null);
+  const index = book.series?.index;
+  return {
+    title: tidy(book.title),
+    authors: authors.length ? authors : undefined,
+    series: series
+      ? {
+          name: series,
+          index: index != null && Number.isFinite(index) && index >= 0 ? index : null,
+        }
+      : undefined,
+    tags: tags.length ? tags : undefined,
+    description: book.description?.trim() || undefined,
+    publisher: tidy(book.publisher),
+  };
+}
+
+/** The statements that make the change. Run `FORGET_UNUSED_NAMES` and refresh the search row after. */
+function detailStatements(
+  bookId: string,
+  change: DetailChange,
+  language: string | null,
+): Statement[] {
+  const statements: Statement[] = [];
+  const set: string[] = [];
+  const params: SqlValue[] = [];
+  if (change.title !== undefined) {
+    set.push('title = ?', 'sort_title = ?');
+    params.push(change.title, sortTitle(change.title, language));
+  }
+  if (change.description !== undefined) {
+    set.push('description = ?');
+    params.push(change.description);
+  }
+  if (change.publisher !== undefined) {
+    set.push('publisher = ?');
+    params.push(change.publisher);
+  }
+  if (set.length)
+    statements.push({
+      sql: `UPDATE books SET ${set.join(', ')}, updated_at = ${NOW} WHERE id = ?`,
+      params: [...params, bookId],
+    });
+  if (change.authors)
+    statements.push(
+      { sql: "DELETE FROM book_authors WHERE book_id = ? AND role = 'aut'", params: [bookId] },
+      ...change.authors.flatMap((name, position) => [
+        {
+          sql: 'INSERT OR IGNORE INTO authors (id, name, sort_name) VALUES (?, ?, ?)',
+          params: [uuidv7(), name, authorSortName(name)],
+        },
+        {
+          sql: `INSERT OR IGNORE INTO book_authors (book_id, author_id, role, position)
+                SELECT ?, id, 'aut', ? FROM authors WHERE name = ?`,
+          params: [bookId, position, name],
+        },
+      ]),
+    );
+  if (change.series !== undefined) {
+    statements.push({ sql: 'DELETE FROM book_series WHERE book_id = ?', params: [bookId] });
+    if (change.series)
+      statements.push(
+        {
+          sql: 'INSERT OR IGNORE INTO series (id, name) VALUES (?, ?)',
+          params: [uuidv7(), change.series.name],
+        },
+        {
+          sql: 'INSERT INTO book_series (book_id, series_id, idx) SELECT ?, id, ? FROM series WHERE name = ?',
+          params: [bookId, change.series.index, change.series.name],
+        },
+      );
+  }
+  if (change.tags)
+    statements.push(
+      { sql: 'DELETE FROM book_tags WHERE book_id = ?', params: [bookId] },
+      // Tags match whatever case they were first written in: "sci-fi" is "Sci-Fi".
+      ...change.tags.flatMap((name) => [
+        {
+          sql: `INSERT INTO tags (id, name) SELECT ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name = ? COLLATE NOCASE)`,
+          params: [uuidv7(), name, name],
+        },
+        {
+          sql: `INSERT OR IGNORE INTO book_tags (book_id, tag_id)
+                SELECT ?, id FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1`,
+          params: [bookId, name],
+        },
+      ]),
+    );
+  return statements;
+}
+
+/** Names no book uses any more would only clutter suggestions. */
+const FORGET_UNUSED_NAMES: Statement[] = [
+  { sql: 'DELETE FROM authors WHERE id NOT IN (SELECT author_id FROM book_authors)' },
+  { sql: 'DELETE FROM series WHERE id NOT IN (SELECT series_id FROM book_series)' },
+  { sql: 'DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM book_tags)' },
+];
+
 /** Rebuilds a book's search row from what the library now says about it. */
 function refreshSearchRow(bookId: string): Statement[] {
   return refreshSearchRows('?', [bookId]);
@@ -791,22 +1188,24 @@ function refreshSearchRows(ids: string, params: SqlValue[]): Statement[] {
 export function normalizeEdit(edit: BookEdit): BookEdit {
   const title = edit.title.trim().replace(/\s+/g, ' ');
   if (!title) throw new BookEditError('A book needs a title.');
-  const unique = (names: string[]) => {
-    const seen = new Set<string>();
-    return names
-      .map((n) => n.trim().replace(/\s+/g, ' '))
-      .filter((n) => n && !seen.has(n.toLocaleLowerCase()) && seen.add(n.toLocaleLowerCase()));
-  };
   const seriesName = edit.series?.name.trim().replace(/\s+/g, ' ');
   const index = edit.series?.index;
   if (index != null && !(Number.isFinite(index) && index >= 0))
     throw new BookEditError('A series number can’t be negative.');
   return {
     title,
-    authors: unique(edit.authors),
+    authors: uniqueNames(edit.authors),
     series: seriesName ? { name: seriesName, index: index ?? null } : null,
-    tags: unique(edit.tags),
+    tags: uniqueNames(edit.tags),
   };
+}
+
+/** Names trimmed, without blanks or repeats (ignoring case), in their first order. */
+function uniqueNames(names: string[]): string[] {
+  const seen = new Set<string>();
+  return names
+    .map((n) => n.trim().replace(/\s+/g, ' '))
+    .filter((n) => n && !seen.has(n.toLocaleLowerCase()) && seen.add(n.toLocaleLowerCase()));
 }
 
 /**
@@ -944,7 +1343,10 @@ function insertBook(b: {
   file: SourceFile;
   coverPath: string | null;
   contentHash: string;
-  metadata: BookMetadata;
+  metadata: Pick<
+    BookMetadata,
+    'authors' | 'series' | 'language' | 'publisher' | 'publishedAt' | 'description' | 'layout'
+  >;
 }): Statement[] {
   const m = b.metadata;
   const statements: Statement[] = [
