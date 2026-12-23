@@ -11,6 +11,7 @@ import type {
   SkippedFile,
   SourceFile,
 } from '../platform/types.ts';
+import { collectionFilter, createCollections, type Collections } from './collections.ts';
 import { uuidv7 } from './ids.ts';
 
 /** What a scan of the library folder changed. */
@@ -44,9 +45,11 @@ export type BookStatusFilter = 'all' | 'unread' | 'reading' | 'finished';
 export interface LibraryView {
   sort: BookSort;
   status: BookStatusFilter;
+  /** The collection shown, or null for all books. */
+  collection: string | null;
 }
 
-export const defaultLibraryView: LibraryView = { sort: 'added', status: 'all' };
+export const defaultLibraryView: LibraryView = { sort: 'added', status: 'all', collection: null };
 
 export interface BookQuery extends Partial<LibraryView> {
   /** Words to find in title, authors, series, tags or description; each may be a prefix. */
@@ -131,10 +134,13 @@ export interface Library {
   replaceCover(bookId: string, image: Uint8Array): Promise<string>;
   /** Every tag in use, for suggestions. */
   listTags(): Promise<string[]>;
+  /** Manual and smart collections, and putting books in manual ones. */
+  collections: Collections;
 }
 
 export function createLibrary(platform: PlatformAdapter): Library {
   const { core, db, storage, source } = platform;
+  const collections = createCollections(db);
 
   /** A global setting's parsed value; undefined if unset or unreadable. */
   async function getSetting(key: string): Promise<unknown> {
@@ -356,9 +362,15 @@ export function createLibrary(platform: PlatformAdapter): Library {
     },
 
     async listBooks(query = {}) {
-      const { sort, status } = normalizeView(query);
+      const { sort, status, collection } = normalizeView(query);
       const where = ['b.deleted_at IS NULL', 'b.missing_at IS NULL'];
       const params: SqlValue[] = [];
+      if (collection) {
+        const filter = await collectionFilter(db, collection);
+        if (!filter) return [];
+        where.push(filter.sql);
+        params.push(...filter.params);
+      }
       const match = ftsQuery(query.search ?? '');
       if (match) {
         where.push('b.id IN (SELECT book_id FROM books_fts WHERE books_fts MATCH ?)');
@@ -410,7 +422,10 @@ export function createLibrary(platform: PlatformAdapter): Library {
     },
 
     async getLibraryView() {
-      return normalizeView(await getSetting('library-view'));
+      const view = normalizeView(await getSetting('library-view'));
+      // The collection may have been deleted since.
+      if (view.collection && !(await collections.get(view.collection))) view.collection = null;
+      return view;
     },
 
     async saveLibraryView(view) {
@@ -589,6 +604,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
       return coverPath;
     },
 
+    collections,
+
     async listTags() {
       const rows = await db.select<{ name: string }>('SELECT name FROM tags');
       return rows.map((r) => r.name).sort(compareText);
@@ -708,6 +725,7 @@ function normalizeView(value: unknown): LibraryView {
     status: STATUSES.includes(v.status as BookStatusFilter)
       ? (v.status as BookStatusFilter)
       : defaultLibraryView.status,
+    collection: typeof v.collection === 'string' && v.collection ? v.collection : null,
   };
 }
 

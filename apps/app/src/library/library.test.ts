@@ -526,12 +526,20 @@ describe('listing books', () => {
   it('keeps the sort and filter between visits, ignoring stored nonsense', async () => {
     const { platform, library } = await shelf();
     expect(await library.getLibraryView()).toEqual(defaultLibraryView);
-    await library.saveLibraryView({ sort: 'author', status: 'reading' });
-    expect(await library.getLibraryView()).toEqual({ sort: 'author', status: 'reading' });
+    await library.saveLibraryView({ sort: 'author', status: 'reading', collection: null });
+    expect(await library.getLibraryView()).toEqual({
+      sort: 'author',
+      status: 'reading',
+      collection: null,
+    });
     await platform.db.execute(
       `UPDATE settings SET value_json = '{"sort":"price","status":"reading"}' WHERE key = 'library-view'`,
     );
-    expect(await library.getLibraryView()).toEqual({ sort: 'added', status: 'reading' });
+    expect(await library.getLibraryView()).toEqual({
+      sort: 'added',
+      status: 'reading',
+      collection: null,
+    });
   });
 });
 

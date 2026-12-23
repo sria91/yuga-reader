@@ -7,10 +7,13 @@ import type {
   ScanProgress,
   ScanSummary,
 } from '../../library/library.ts';
+import type { Collection } from '../../library/collections.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { BookGrid } from './BookGrid.tsx';
+import { useCollections } from '../../library/useCollections.ts';
+import { CollectionBar, CollectionDialog } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
 
 const buttonClass =
@@ -41,7 +44,13 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
     // Keeps the grid in place while the next results load, instead of flashing "Loading…".
     placeholderData: keepPreviousData,
   });
-  const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all';
+  const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all' || !!view?.collection;
+  const { data: collections } = useCollections();
+  const shownCollection = collections?.find((c) => c.id === view?.collection);
+  /** The collection dialog: `{}` to create one, `{ collection }` to edit it. */
+  const [collectionDialog, setCollectionDialog] = useState<{ collection?: Collection } | null>(
+    null,
+  );
 
   const changeView = (change: Partial<LibraryView>) => {
     if (!view) return;
@@ -108,6 +117,14 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
 
       <main className="flex flex-1 flex-col">
         {view && books && (books.length > 0 || filtered) && (
+          <CollectionBar
+            active={view.collection}
+            onSelect={(collection) => changeView({ collection })}
+            onEdit={(collection) => setCollectionDialog({ collection })}
+            onCreate={() => setCollectionDialog({})}
+          />
+        )}
+        {view && books && (books.length > 0 || filtered) && (
           <LibraryToolbar
             view={view}
             search={search}
@@ -138,6 +155,19 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
                   Choose folder
                 </button>
               </>
+            ) : shownCollection && !search.trim() && view?.status === 'all' ? (
+              <>
+                <p className="text-lg font-medium">
+                  {shownCollection.rule
+                    ? `No books match the rules of “${shownCollection.name}” yet`
+                    : `No books in “${shownCollection.name}” yet`}
+                </p>
+                <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
+                  {shownCollection.rule
+                    ? 'Books appear here as soon as they match.'
+                    : 'Use Edit on a book to add it to this collection.'}
+                </p>
+              </>
             ) : filtered ? (
               <>
                 <p className="text-lg font-medium">No matching books</p>
@@ -145,7 +175,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
                   type="button"
                   onClick={() => {
                     setSearch('');
-                    changeView({ status: 'all' });
+                    changeView({ status: 'all', collection: null });
                   }}
                   className={buttonClass}
                 >
@@ -169,6 +199,15 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
       </main>
 
       {editing && <EditBookDialog bookId={editing} onClose={() => setEditing(null)} />}
+      {collectionDialog && (
+        <CollectionDialog
+          {...collectionDialog}
+          onClose={(show) => {
+            setCollectionDialog(null);
+            if (show !== undefined) changeView({ collection: show });
+          }}
+        />
+      )}
 
       <footer className="px-6 py-3 text-xs text-stone-500 dark:text-stone-400">
         {info ? `${info.kind} · ${info.os} · core ${info.coreVersion}` : 'Loading…'}

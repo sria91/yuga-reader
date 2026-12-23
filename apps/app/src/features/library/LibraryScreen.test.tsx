@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -146,6 +146,7 @@ describe('LibraryScreen', () => {
         expect(await createLibrary(platform).getLibraryView()).toEqual({
           sort: 'title',
           status: 'reading',
+          collection: null,
         }),
       );
     });
@@ -239,6 +240,102 @@ describe('LibraryScreen', () => {
         'The details were saved, but not the cover: Yuga can’t read that image.',
       );
       expect(screen.getByRole('dialog')).toBeInTheDocument();
+    });
+  });
+
+  describe('collections', () => {
+    const SHELF = {
+      ...EMMA,
+      dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+    };
+    const shown = () =>
+      screen.getAllByRole('article').map((a) => a.querySelector('.line-clamp-2')!.textContent);
+
+    async function shelf() {
+      const platform = await createFakeLibraryPlatform(SHELF, {
+        'a.epub': 'emma',
+        'b.epub': 'pride',
+        'c.epub': 'dune',
+      });
+      await renderWithProviders(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Dune/ });
+      return platform;
+    }
+
+    async function create(name: string) {
+      await userEvent.click(screen.getByRole('button', { name: 'New collection' }));
+      await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), name);
+    }
+
+    it('makes a manual collection, adds a book to it from Edit, and shows only it', async () => {
+      await shelf();
+      await create('Favourites');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      // The new collection is shown at once, empty.
+      expect(await screen.findByText('No books in “Favourites” yet')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Favourites' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      await userEvent.click(screen.getByRole('button', { name: 'All books' }));
+      await screen.findByRole('button', { name: /^Dune/ });
+      const dune = screen.getAllByRole('article').find((a) => a.textContent?.includes('Dune'))!;
+      await userEvent.click(within(dune).getByRole('button', { name: 'Edit details' }));
+      await userEvent.click(await screen.findByRole('checkbox', { name: 'Favourites' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+      await userEvent.click(screen.getByRole('button', { name: 'Favourites' }));
+      await waitFor(() => expect(shown()).toEqual(['Dune']));
+    });
+
+    it('makes a smart collection that fills itself from its rules', async () => {
+      await shelf();
+      await create('By Austen');
+      await userEvent.click(screen.getByRole('radio', { name: /match rules/ }));
+      await userEvent.selectOptions(
+        screen.getByRole('combobox', { name: 'Rule 1' }),
+        'Author contains',
+      );
+      await userEvent.type(screen.getByRole('textbox', { name: 'Rule 1 value' }), 'austen');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+      await waitFor(() => expect(shown()).toEqual(['Emma']));
+      expect(screen.getByRole('button', { name: /By Austen/, pressed: true })).toHaveAccessibleName(
+        'By Austen (smart)',
+      );
+    });
+
+    it('refuses a smart collection with an empty rule, and says why', async () => {
+      await shelf();
+      await create('Nothing');
+      await userEvent.click(screen.getByRole('radio', { name: /match rules/ }));
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Rule 1' }), 'Tag is');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('needs at least one rule');
+    });
+
+    it('renames and deletes a collection, going back to all books', async () => {
+      const platform = await shelf();
+      const library = createLibrary(platform);
+      await create('Shelf');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      await userEvent.click(await screen.findByRole('button', { name: 'Edit “Shelf”' }));
+      const name = screen.getByRole('textbox', { name: 'Name' });
+      await userEvent.clear(name);
+      await userEvent.type(name, 'Top shelf');
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await screen.findByRole('button', { name: 'Top shelf' })).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('button', { name: 'Edit “Top shelf”' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Delete…' }));
+      expect(screen.getByText(/Its books stay in your library/)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Delete collection' }));
+
+      await waitFor(() => expect(shown()).toHaveLength(3));
+      expect(screen.queryByRole('button', { name: 'Top shelf' })).not.toBeInTheDocument();
+      expect(await library.collections.list()).toEqual([]);
     });
   });
 });

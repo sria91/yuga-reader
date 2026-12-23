@@ -4,6 +4,7 @@ import type { BookDetails } from '../../library/library.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePanel } from '../reader/usePanel.ts';
 import { BookCover } from './BookCover.tsx';
+import { useCollections } from '../../library/useCollections.ts';
 
 const fieldClass =
   'w-full rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm dark:border-stone-600 dark:bg-stone-800';
@@ -102,6 +103,14 @@ function EditForm({
   const [cover, setCover] = useState<{ file: File; url: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const manual = (useCollections().data ?? []).filter((c) => !c.rule);
+  const { data: inCollections } = useQuery({
+    queryKey: ['book-collections', details.id],
+    queryFn: () => library.collections.ofBook(details.id),
+  });
+  /** Collections ticked or unticked in this dialog, by id. */
+  const [membership, setMembership] = useState<Record<string, boolean>>({});
+  const isMember = (id: string) => membership[id] ?? inCollections?.includes(id) ?? false;
 
   // Frees the previous preview when another image is chosen, and the last one on close.
   useEffect(
@@ -125,6 +134,9 @@ function EditForm({
           : null,
         tags: tags.split(','),
       });
+      for (const [collectionId, member] of Object.entries(membership))
+        if (member !== inCollections?.includes(collectionId))
+          await library.collections.setMembership(collectionId, [details.id], member);
       saved = true;
       if (cover)
         await library.replaceCover(details.id, new Uint8Array(await cover.file.arrayBuffer()));
@@ -134,7 +146,12 @@ function EditForm({
       setError(saved ? `The details were saved, but not the cover: ${reason}` : reason);
     } finally {
       setSaving(false);
-      for (const queryKey of [['books'], ['book-details', details.id], ['tags']])
+      for (const queryKey of [
+        ['books'],
+        ['book-details', details.id],
+        ['book-collections', details.id],
+        ['tags'],
+      ])
         void queryClient.invalidateQueries({ queryKey });
     }
   }
@@ -261,6 +278,25 @@ function EditForm({
           </div>
         </div>
       </div>
+
+      {manual.length > 0 && (
+        <fieldset className="flex flex-col gap-1 text-sm">
+          <legend className="font-medium">Collections</legend>
+          <div className="flex flex-wrap gap-x-4 gap-y-1">
+            {manual.map((c) => (
+              <label key={c.id} className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={isMember(c.id)}
+                  disabled={!inCollections}
+                  onChange={(e) => setMembership((m) => ({ ...m, [c.id]: e.target.checked }))}
+                />
+                {c.name}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      )}
 
       <p className="text-xs break-all text-stone-500 dark:text-stone-400">
         File: {details.filePath}. Changes are kept by Yuga; the file isn’t changed.

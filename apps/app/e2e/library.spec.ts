@@ -191,6 +191,48 @@ test('edits a book’s details and cover, keeping them after reload', async ({ p
   await expect(again.getByText('Grace Example')).toBeVisible();
 });
 
+test('a smart collection fills as books are tagged, and stays after reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  // "Unread, tag = sci-fi" (§6.2, journey 5).
+  await page.getByRole('button', { name: 'New collection' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New collection' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('Unread sci-fi');
+  await dialog.getByRole('radio', { name: /match rules/ }).check();
+  await dialog.getByRole('button', { name: 'Add rule' }).click();
+  await dialog.getByRole('combobox', { name: 'Rule 2 value' }).fill('sci-fi');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await dialog.getByRole('button', { name: 'Create' }).click();
+  await expect(page.getByText('No books match the rules of “Unread sci-fi” yet')).toBeVisible();
+
+  await page.getByRole('button', { name: 'All books' }).click();
+  const voyage = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
+  await voyage.hover();
+  await voyage.getByRole('button', { name: 'Edit details' }).click();
+  await page.getByRole('combobox', { name: 'Tags' }).fill('Sci-Fi');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+
+  await page.getByRole('button', { name: 'Unread sci-fi (smart)', exact: true }).click();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await expect(page.getByRole('article')).toContainText('The Synthetic Voyage');
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  // The collection being shown is remembered too.
+  await expect(
+    page.getByRole('button', { name: 'Unread sci-fi (smart)', exact: true }),
+  ).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
+  await expect(page.getByRole('article')).toHaveCount(1);
+});
+
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();
