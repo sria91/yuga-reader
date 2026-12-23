@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { crc32, deflateSync } from 'node:zlib';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
 import { libraryFolder } from './libraryFolder.ts';
@@ -86,6 +87,240 @@ test('a rescan adds new books and hides removed ones, which come back at their p
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
   await expect(page.locator('footer')).toContainText('Chapter Two');
   await expect(page.getByTestId('reader-progress')).toHaveText(progress!);
+});
+
+test('searches, sorts and filters the library, keeping the sort after reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.put('c.epub', 'hostile/scripted-content.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(3);
+  const titles = page.getByRole('article').locator('.font-medium');
+
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('voy');
+  await expect(titles).toHaveText(['The Synthetic Voyage']);
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('ada host');
+  await expect(titles).toHaveText(['Hostile Scripts']);
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('');
+
+  // "The" is ignored when sorting by title.
+  await page.getByRole('combobox', { name: 'Sort' }).selectOption('Title');
+  await expect(titles).toHaveText(['Hostile Scripts', 'Outbound Links', 'The Synthetic Voyage']);
+
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Reading');
+  await expect(page.getByText('No matching books')).toBeVisible();
+  await page.getByRole('button', { name: 'Show all books' }).click();
+  await expect(titles).toHaveCount(3);
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  await expect(page.getByRole('combobox', { name: 'Sort' })).toHaveValue('title', {
+    timeout: 15_000,
+  });
+  await expect(titles).toHaveText(['Hostile Scripts', 'Outbound Links', 'The Synthetic Voyage']);
+});
+
+/** A solid-colour PNG, built here so the test needs no image fixtures. */
+function png(width: number, height: number): Buffer {
+  const chunk = (kind: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(kind), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  const row = Buffer.concat([Buffer.from([0]), Buffer.alloc(width * 3, 0x80)]);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+test('edits a book’s details and cover, keeping them after reload', async ({ page }, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('voyage.epub', VOYAGE);
+  await folder.choose();
+
+  const card = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
+  await card.hover();
+  await card.getByRole('button', { name: 'Edit details' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Edit book details' });
+  await expect(dialog.getByRole('textbox', { name: 'Title' })).toHaveValue('The Synthetic Voyage');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+
+  await dialog.getByRole('textbox', { name: 'Title' }).fill('The Edited Voyage');
+  await dialog.getByRole('textbox', { name: 'Author 1' }).fill('Grace Example');
+  await dialog.getByRole('textbox', { name: 'Series' }).fill('Voyages');
+  await dialog.getByRole('spinbutton', { name: 'Number' }).fill('2');
+  await dialog.getByRole('combobox', { name: 'Tags' }).fill('Sailing, Adventure');
+  await dialog.getByLabel('Change cover…').setInputFiles({
+    name: 'cover.png',
+    mimeType: 'image/png',
+    buffer: png(30, 45),
+  });
+  await expect(dialog.getByRole('img', { name: 'New cover' })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Save' }).click();
+  await expect(dialog).toBeHidden();
+
+  const edited = page.getByRole('article').filter({ hasText: 'The Edited Voyage' });
+  await expect(edited.getByText('Grace Example')).toBeVisible();
+  // The new cover, thumbnailed by the core (never upscaled).
+  await expect(edited.locator('img')).toHaveJSProperty('naturalWidth', 30);
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('sailing');
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  const again = page.getByRole('article').filter({ hasText: 'The Edited Voyage' });
+  await expect(again.getByText('Grace Example')).toBeVisible({ timeout: 15_000 });
+  await expect(again.locator('img')).toHaveJSProperty('naturalWidth', 30);
+  // A rescan reads the file again, but keeps the edits.
+  await folder.rescan();
+  await expect(again.getByText('Grace Example')).toBeVisible();
+});
+
+test('a smart collection fills as books are tagged, and stays after reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  // "Unread, tag = sci-fi" (§6.2, journey 5).
+  await page.getByRole('button', { name: 'New collection' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New collection' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('Unread sci-fi');
+  await dialog.getByRole('radio', { name: /match rules/ }).check();
+  await dialog.getByRole('button', { name: 'Add rule' }).click();
+  await dialog.getByRole('combobox', { name: 'Rule 2 value' }).fill('sci-fi');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await dialog.getByRole('button', { name: 'Create' }).click();
+  await expect(page.getByText('No books match the rules of “Unread sci-fi” yet')).toBeVisible();
+
+  await page.getByRole('button', { name: 'All books' }).click();
+  const voyage = page.getByRole('article').filter({ hasText: 'The Synthetic Voyage' });
+  await voyage.hover();
+  await voyage.getByRole('button', { name: 'Edit details' }).click();
+  await page.getByRole('combobox', { name: 'Tags' }).fill('Sci-Fi');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+
+  await page.getByRole('button', { name: 'Unread sci-fi (smart)', exact: true }).click();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await expect(page.getByRole('article')).toContainText('The Synthetic Voyage');
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  // The collection being shown is remembered too.
+  await expect(
+    page.getByRole('button', { name: 'Unread sci-fi (smart)', exact: true }),
+  ).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
+  await expect(page.getByRole('article')).toHaveCount(1);
+});
+
+test('selects several books and tags, collects and marks them at once', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  await page.getByRole('button', { name: 'Select' }).click();
+  const bar = page.getByRole('region', { name: 'Selected books' });
+  await bar.getByRole('button', { name: 'Select all 2' }).click();
+  await expect(bar.getByTestId('selected-count')).toHaveText('2 books selected');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+
+  await bar.getByRole('button', { name: 'Tags…' }).click();
+  const tags = page.getByRole('dialog', { name: 'Tags for 2 books' });
+  await tags.getByRole('combobox', { name: 'Tag' }).fill('shelf');
+  await tags.getByRole('button', { name: 'Add tag' }).click();
+  await expect(bar.getByText('Tagged 2 books “shelf”.')).toBeVisible();
+
+  await bar.getByRole('button', { name: 'Add to collection…' }).click();
+  const collect = page.getByRole('dialog', { name: 'Add 2 books to a collection' });
+  await collect.getByRole('textbox', { name: 'Name of the new collection' }).fill('Trip');
+  await collect.getByRole('button', { name: 'Add' }).click();
+  await expect(bar.getByText('Added 2 books to “Trip”.')).toBeVisible();
+
+  await bar.getByRole('button', { name: 'Mark finished' }).click();
+  await expect(bar.getByText('Marked 2 books finished.')).toBeVisible();
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar).toBeHidden();
+
+  await page.getByRole('button', { name: 'Trip', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Finished');
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('shelf');
+  await expect(page.getByRole('article')).toHaveCount(2);
+});
+
+test('picks up a book added to the folder without a rescan, where it can watch', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  const watchable = await page.evaluate(() => 'FileSystemObserver' in window);
+  test.skip(!watchable, 'This browser can’t watch a folder: it rescans on returning instead.');
+  await folder.put('a.epub', VOYAGE);
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await folder.put('More/b.epub', 'hostile/external-links.epub');
+  await expect(page.getByRole('article')).toHaveCount(2, { timeout: 10_000 });
+  await expect(page.getByRole('status')).toContainText('1 book added');
+});
+
+test('a removed book stays out of the library through reloads and rescans until restored', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  await page.getByRole('button', { name: 'Select' }).click();
+  await page.getByRole('button', { name: /^The Synthetic Voyage/ }).click();
+  const bar = page.getByRole('region', { name: 'Selected books' });
+  await bar.getByRole('button', { name: 'Remove from library' }).click();
+  await expect(bar.getByText(/the files stay in the folder/)).toBeVisible();
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  await expect(page.getByRole('status')).toContainText('up to date', { timeout: 15_000 });
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Removed');
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await expect(page.getByRole('article')).toContainText('The Synthetic Voyage');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page.getByRole('button', { name: 'Select' }).click();
+  await bar.getByRole('button', { name: 'Select all 1' }).click();
+  await bar.getByRole('button', { name: 'Restore' }).click();
+  await expect(page.getByText('No removed books')).toBeVisible();
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('All books');
+  await expect(page.getByRole('article')).toHaveCount(2);
 });
 
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {

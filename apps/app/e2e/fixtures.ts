@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 
 /**
@@ -9,6 +10,8 @@ import { test as base, expect } from '@playwright/test';
  *   origin is enough.
  * - Playwright's default WebKit contexts are ephemeral, like a private window,
  *   and WebKit refuses OPFS there. WebKit tests run in a persistent profile.
+ *   Its folder is named by test id, not title: WebKit on Linux won't start
+ *   with a profile path that isn't ASCII, such as a title with "’".
  */
 export const test = base.extend({
   baseURL: async ({ baseURL }, use, testInfo) => {
@@ -25,7 +28,11 @@ export const test = base.extend({
     if (browserName !== 'webkit') return use(context);
     const { viewport } = testInfo.project.use;
     const persistent = await playwright.webkit.launchPersistentContext(
-      testInfo.outputPath('profile'),
+      path.join(
+        testInfo.project.outputDir,
+        'webkit-profiles',
+        `${testInfo.testId}-${testInfo.repeatEachIndex}-${testInfo.retry}`,
+      ),
       {
         ...(baseURL && { baseURL }),
         ...(viewport !== undefined && { viewport }),

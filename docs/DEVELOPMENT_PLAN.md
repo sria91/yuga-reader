@@ -72,18 +72,18 @@ Both implementations must pass the same **contract test suite** (§6.3).
 
 ## 3. Data model (v1)
 
-| Table                             | Key columns                                                                                                                                                                                                               |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `books`                           | id (UUID), content_hash (SHA-256), title, sort_title, language, publisher, published_at, description, cover_path, file_path, file_ref, file_size, file_mtime, missing_at, layout (reflowable/fixed), added_at, updated_at |
-| `authors`, `book_authors`         | name, sort_name, role                                                                                                                                                                                                     |
-| `series`, `book_series`           | name, index                                                                                                                                                                                                               |
-| `tags`, `book_tags`               | name, colour                                                                                                                                                                                                              |
-| `collections`, `collection_books` | name, is_smart, rule_json                                                                                                                                                                                                 |
-| `reading_state`                   | book_id, cfi, progress_pct, last_opened_at, status (unread/reading/finished), time_read_s                                                                                                                                 |
-| `annotations`                     | id, book_id, type (highlight/note/bookmark), cfi_range, text, note, colour, created_at, updated_at, deleted_at                                                                                                            |
-| `settings`                        | key, value_json (global + per-book overrides)                                                                                                                                                                             |
-| `books_fts`                       | FTS5 over title, authors, series, tags, description                                                                                                                                                                       |
-| `sync_log`                        | entity, entity_id, op, hlc_timestamp (phase 2)                                                                                                                                                                            |
+| Table                             | Key columns                                                                                                                                                                                                                                                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `books`                           | id (UUID), content_hash (SHA-256, or `calibre:<uuid>`, ADR-0006), title, sort_title, language, publisher, published_at, description, cover_path, file_path, file_ref, file_size, file_mtime, missing_at, archived_at, deleted_at, layout (reflowable/fixed), added_at, updated_at |
+| `authors`, `book_authors`         | name, sort_name, role                                                                                                                                                                                                                                                             |
+| `series`, `book_series`           | name, index                                                                                                                                                                                                                                                                       |
+| `tags`, `book_tags`               | name, colour                                                                                                                                                                                                                                                                      |
+| `collections`, `collection_books` | name, is_smart, rule_json                                                                                                                                                                                                                                                         |
+| `reading_state`                   | book_id, cfi, progress_pct, last_opened_at, status (unread/reading/finished), time_read_s                                                                                                                                                                                         |
+| `annotations`                     | id, book_id, type (highlight/note/bookmark), cfi_range, text, note, colour, created_at, updated_at, deleted_at                                                                                                                                                                    |
+| `settings`                        | key, value_json (global + per-book overrides)                                                                                                                                                                                                                                     |
+| `books_fts`                       | FTS5 over title, authors, series, tags, description                                                                                                                                                                                                                               |
+| `sync_log`                        | entity, entity_id, op, hlc_timestamp (phase 2)                                                                                                                                                                                                                                    |
 
 Rules:
 
@@ -122,11 +122,11 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 
 ### Phase 2 — Library management (weeks 7–9)
 
-- Metadata editing (title, authors, series, tags, cover replacement).
+- Metadata editing (title, authors, series, tags, cover replacement), kept in the library, not written into the files (ADR-0004).
 - Collections (manual and smart rules), sorting, filtering, multi-select bulk actions.
 - Full-text library search (FTS5) with instant results.
-- Folder watch (rescan on change), Calibre library import (desktop).
-- Delete/archive, duplicate detection.
+- Folder watch (rescan on change), Calibre library import (desktop): books added from `metadata.db` without reading them, and Calibre's details and covers copied by hand (ADR-0006).
+- Remove from library and archive, without touching the files; duplicate detection by title and authors (ADR-0005).
 
 **Exit:** a 5,000-book library folder scans and stays responsive (see performance budgets, §6.8).
 
@@ -206,7 +206,7 @@ Coverage targets: ≥ 85 % for `crates/core` and `packages/reader`; ≥ 70 % for
 3. Highlight passage → add note → find it in the annotation panel → export to Markdown.
 4. Search library by author; search inside a book; jump to result.
 5. Create a smart collection (“unread, tag = sci-fi”) → it updates when a book is tagged.
-6. Delete book → undo; delete permanently → files removed.
+6. Remove a book from the library → it stays out through a rescan → restore it from Show: Removed; its file is never touched (ADR-0005).
 7. Sign in on two clients → progress and annotations propagate (phase 4).
 8. Offline reading on mobile (airplane mode) → reconnect → sync completes.
 

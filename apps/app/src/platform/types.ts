@@ -140,6 +140,42 @@ export interface LibrarySource {
   list(onProgress?: (found: number) => void): Promise<FolderListing>;
   /** Rejects if the file is gone or outside the folder. */
   read(ref: string): Promise<Uint8Array>;
+  /**
+   * Calls `onChange` whenever something in the folder may have changed, for as
+   * long as the app runs, following the folder when another is picked. A later
+   * call replaces the listener. Resolves to false where the platform can't
+   * watch (iOS, Android, most browsers): the app rescans on returning to the
+   * foreground instead.
+   */
+  watch(onChange: () => void): Promise<boolean>;
+  /** Calibre libraries in the folder, where the platform can read them (desktop). */
+  readonly calibre?: CalibreSource;
+}
+
+/** One EPUB in a Calibre library, with Calibre's details; null or empty where Calibre has none. */
+export interface CalibreBook {
+  /** Calibre's id for the book (its uuid), which survives Calibre moving the book's folder. */
+  key: string;
+  /** Relative to the library folder, as a scan records the book's path. */
+  file: string;
+  /** Calibre's `cover.jpg` for it, relative to the library folder. */
+  cover: string | null;
+  title: string | null;
+  authors: string[];
+  series: { name: string; index: number | null } | null;
+  tags: string[];
+  /** Plain text. */
+  description: string | null;
+  publisher: string | null;
+  /** Calibre's first language code (ISO 639-2, e.g. "eng"). */
+  language: string | null;
+}
+
+export interface CalibreSource {
+  /** Folders holding a Calibre library (a `metadata.db`), relative; "" is the library folder itself. */
+  libraries(): Promise<string[]>;
+  /** Every EPUB in those libraries. Calibre's database is only read. */
+  books(): Promise<CalibreBook[]>;
 }
 
 /** Larger files are skipped by the scan rather than read into memory. */

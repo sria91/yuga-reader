@@ -8,8 +8,11 @@ use std::time::UNIX_EPOCH;
 
 use crate::{Error, Listing, MAX_BOOK_BYTES, Result, Skipped, SourceFile};
 
+/// Compares bytes, not a string slice: the last five bytes of a name can start
+/// inside a multi-byte character ("Ó Briain, Émile"), which a slice would panic on.
 fn is_epub_name(name: &str) -> bool {
-    name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(".epub")
+    let name = name.as_bytes();
+    name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(b".epub")
 }
 
 /// Every EPUB under `root`, by the rules in the crate docs. Fails only if
@@ -159,6 +162,20 @@ mod tests {
         assert_eq!(emma.size, 4);
         assert!(emma.modified_ms > 1_600_000_000_000);
         assert!(listing.skipped.is_empty());
+    }
+
+    #[test]
+    fn lists_names_in_any_script() {
+        let dir = tempfile::tempdir().unwrap();
+        // The last five bytes of each of these begin inside a multi-byte character.
+        put(dir.path(), "Ó Briain, Émile/Émile.epub", b"x");
+        put(dir.path(), "Ó Briain, Émile/notes É", b"x");
+        put(dir.path(), "日本語/こころ.EPUB", b"x");
+        put(dir.path(), "日本語/こころ", b"x");
+        assert_eq!(
+            paths(&list_books(dir.path(), |_| {}).unwrap()),
+            ["Ó Briain, Émile/Émile.epub", "日本語/こころ.EPUB"]
+        );
     }
 
     #[test]

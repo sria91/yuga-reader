@@ -4,6 +4,7 @@ import type { Database, Row, SqlValue, Statement } from '@yuga/db';
 import type {
   BookInspection,
   BookStorage,
+  CalibreBook,
   CoreApi,
   FolderAccess,
   FolderListing,
@@ -59,6 +60,16 @@ export function createTauriAdapter(): PlatformAdapter {
       return call<FolderListing>('list', { progress });
     },
     read: async (ref) => new Uint8Array(await call<ArrayBuffer>('read', { fileRef: ref })),
+    watch(onChange) {
+      const changed = new Channel<null>();
+      changed.onmessage = () => onChange();
+      return call<boolean>('watch', { changed });
+    },
+    // Empty lists on iOS and Android, where the plugin doesn't look for Calibre.
+    calibre: {
+      libraries: () => call<string[]>('calibre_libraries'),
+      books: () => call<CalibreBook[]>('calibre_books'),
+    },
   };
 
   return {

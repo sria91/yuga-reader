@@ -307,6 +307,30 @@
           "markdownDescription": "Denies the access command without any pre-configured scope."
         },
         {
+          "description": "Enables the calibre_books command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-calibre-books",
+          "markdownDescription": "Enables the calibre_books command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the calibre_books command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-calibre-books",
+          "markdownDescription": "Denies the calibre_books command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the calibre_libraries command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-calibre-libraries",
+          "markdownDescription": "Enables the calibre_libraries command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the calibre_libraries command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-calibre-libraries",
+          "markdownDescription": "Denies the calibre_libraries command without any pre-configured scope."
+        },
+        {
           "description": "Enables the folder command without any pre-configured scope.",
           "type": "string",
           "const": "allow-folder",
@@ -355,10 +379,22 @@
           "markdownDescription": "Denies the read command without any pre-configured scope."
         },
         {
-          "description": "Choose the library folder, list the books in it and read them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`",
+          "description": "Enables the watch command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-watch",
+          "markdownDescription": "Enables the watch command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the watch command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-watch",
+          "markdownDescription": "Denies the watch command without any pre-configured scope."
+        },
+        {
+          "description": "Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`\n- `allow-calibre-libraries`\n- `allow-calibre-books`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Choose the library folder, list the books in it and read them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`"
+          "markdownDescription": "Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`\n- `allow-calibre-libraries`\n- `allow-calibre-books`"
         }
       ]
     }

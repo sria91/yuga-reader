@@ -37,6 +37,12 @@ interface FileHandle {
   name: string;
   getFile(): Promise<File>;
 }
+/** Chromium's FileSystemObserver, not yet in TypeScript's DOM types. */
+interface FileSystemObserverLike {
+  observe(handle: DirectoryHandle, options: { recursive: boolean }): Promise<void>;
+  disconnect(): void;
+}
+type FileSystemObserverClass = new (callback: () => void) => FileSystemObserverLike;
 type DirectoryPicker = (options: { id?: string; mode?: 'read' }) => Promise<DirectoryHandle>;
 
 const isEpubName = (name: string) => name.length > 5 && name.toLowerCase().endsWith('.epub');
@@ -54,6 +60,30 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
   const store = handleStore();
   let cached: Promise<DirectoryHandle | null> | undefined;
   const root = () => (cached ??= store.get().catch(() => null));
+  /** File handles from the last listing, by ref. */
+  let handles = new Map<string, FileHandle>();
+
+  // Chromium can watch a picked folder (FileSystemObserver); other browsers can't.
+  let onChange: (() => void) | null = null;
+  let observer: FileSystemObserverLike | null = null;
+  /** (Re)starts watching the chosen folder; resolves to whether it is watched. */
+  async function observe(): Promise<boolean> {
+    observer?.disconnect();
+    observer = null;
+    const Observer = (globalThis as { FileSystemObserver?: FileSystemObserverClass })
+      .FileSystemObserver;
+    const handle = await root();
+    if (!Observer || !onChange || !handle || !(await permitted(handle))) return false;
+    const notify = onChange;
+    const next = new Observer(() => notify());
+    try {
+      await next.observe(handle, { recursive: true });
+    } catch {
+      return false;
+    }
+    observer = next;
+    return true;
+  }
 
   // Browsers without the permission methods grant a picked handle for good.
   async function permitted(handle: DirectoryHandle): Promise<boolean> {
@@ -83,6 +113,8 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
       }
       await store.set(handle);
       cached = Promise.resolve(handle);
+      handles = new Map();
+      if (onChange) await observe();
       return { name: handle.name };
     },
     async access(): Promise<FolderAccess> {
@@ -93,13 +125,21 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     async reconnect() {
       const handle = await root();
       if (!handle) return false;
-      return ((await handle.requestPermission?.({ mode: 'read' })) ?? 'granted') === 'granted';
+      const ok = ((await handle.requestPermission?.({ mode: 'read' })) ?? 'granted') === 'granted';
+      if (ok && onChange && !observer) await observe();
+      return ok;
+    },
+    watch(listener) {
+      onChange = listener;
+      return observe().catch(() => false);
     },
     async list(onProgress) {
       const listing: FolderListing = { files: [], skipped: [] };
+      const found = new Map<string, FileHandle>();
       const pending: [DirectoryHandle, string][] = [[await granted(), '']];
       while (pending.length) {
         const [dir, rel] = pending.shift()!;
+        const books: [string, FileHandle][] = [];
         try {
           for await (const entry of dir.values()) {
             if (entry.name.startsWith('.')) continue;
@@ -107,25 +147,34 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
             if (entry.kind === 'directory') {
               if (isEpubName(entry.name)) listing.skipped.push({ path, reason: unpacked });
               else pending.push([entry, path]);
-            } else if (isEpubName(entry.name)) {
-              const file = await entry.getFile();
-              addFile(listing, path, file);
-              if (listing.files.length % 50 === 0) onProgress?.(listing.files.length);
-            }
+            } else if (isEpubName(entry.name)) books.push([path, entry]);
           }
+          // Sizes and dates, a folder at a time: one by one, a large library lists slowly.
+          const files = await Promise.all(books.map(([, handle]) => handle.getFile()));
+          books.forEach(([path, handle], i) => {
+            addFile(listing, path, files[i]!);
+            found.set(path, handle);
+          });
+          onProgress?.(listing.files.length);
         } catch (e) {
           if (!rel) throw e;
           listing.skipped.push({ path: rel, reason: `Could not open the folder: ${message(e)}` });
         }
       }
+      handles = found;
       onProgress?.(listing.files.length);
       return listing;
     },
     async read(ref) {
       const parts = checkedRef(ref);
-      let dir = await granted();
-      for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
-      return readFile(await (await dir.getFileHandle(parts.at(-1)!)).getFile());
+      // A scan reads what it just listed: skip walking the path again.
+      let handle = handles.get(ref);
+      if (!handle) {
+        let dir = await granted();
+        for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+        handle = await dir.getFileHandle(parts.at(-1)!);
+      } else await granted();
+      return readFile(await handle.getFile());
     },
   };
 }
@@ -211,6 +260,8 @@ function inputSource(): LibrarySource {
 
   return {
     remembersAccess: false,
+    // The picked files are a snapshot: there is nothing to watch.
+    watch: async () => false,
     async folder() {
       const name = savedName();
       return name ? { name } : null;

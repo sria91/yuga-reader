@@ -39,3 +39,19 @@ opt-level = 3
 [profile.wasm-release]
 inherits = "release"
 strip = false
+
+# Release builds favour size ("s"), except cover decoding: at opt-level 3 a
+# library scan thumbnails covers about twice as fast, for a little more binary.
+# `wasm-release` inherits these.
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.gif]
+opt-level = 3

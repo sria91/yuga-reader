@@ -1,6 +1,11 @@
 import { migrate } from '@yuga/db';
 import { createMemoryDatabase } from '@yuga/db/testing';
-import type { BookInspection, BookMetadata, PlatformAdapter } from '../platform/types.ts';
+import type {
+  BookInspection,
+  BookMetadata,
+  CalibreBook,
+  PlatformAdapter,
+} from '../platform/types.ts';
 import { isValidStoragePath } from '../platform/types.ts';
 
 export const emptyMetadata: BookMetadata = {
@@ -77,10 +82,12 @@ export function memoryStorage() {
 /**
  * A library folder in memory. Files are "books" in the fake core's sense
  * (their text); `ref` is the path. Starts with no folder chosen: `pick()`
- * chooses `pickName` (null: the user cancels).
+ * chooses `pickName` (null: the user cancels). `others` are files that aren't
+ * books (Calibre's covers): read, never listed.
  */
 export function memorySource() {
   const files = new Map<string, { bytes: Uint8Array; modifiedMs: number }>();
+  const others = new Map<string, Uint8Array>();
   let clock = 1_000;
   const state = {
     files,
@@ -92,6 +99,13 @@ export function memorySource() {
     /** Paths read, in order: shows what a scan had to open. */
     reads: [] as string[],
     skipped: [] as { path: string; reason: string }[],
+    others,
+    /** What `calibre` reports: the libraries found and their books. */
+    calibreLibrary: { libraries: [] as string[], books: [] as CalibreBook[] },
+    calibre: {
+      libraries: async () => [...state.calibreLibrary.libraries],
+      books: async () => structuredClone(state.calibreLibrary.books),
+    },
     put(path: string, text: string) {
       files.set(path, { bytes: new TextEncoder().encode(text), modifiedMs: (clock += 1) });
     },
@@ -130,12 +144,22 @@ export function memorySource() {
       onProgress?.(listed.length);
       return { files: listed, skipped: [...state.skipped] };
     },
+    /** Whether this folder can be watched; `change()` then plays an outside change. */
+    watchable: true,
+    onChange: null as (() => void) | null,
+    async watch(onChange: () => void) {
+      state.onChange = onChange;
+      return state.watchable;
+    },
+    change() {
+      if (state.watchable) state.onChange?.();
+    },
     async read(ref: string) {
       if (state.permission !== 'granted') throw new Error('No access to the folder');
-      const f = files.get(ref);
+      const f = files.get(ref)?.bytes ?? others.get(ref);
       if (!f) throw new Error(`No file ${ref}`);
       state.reads.push(ref);
-      return f.bytes.slice();
+      return f.slice();
     },
   };
   return state;
@@ -173,4 +197,21 @@ export async function createFakeLibraryPlatform(
   await platform.source.pick();
   for (const [path, text] of Object.entries(files)) platform.source.put(path, text);
   return platform;
+}
+
+/** A book in a fake Calibre library: `details` over empty ones, keyed by its file. */
+export function calibreBook(file: string, details: Partial<CalibreBook> = {}): CalibreBook {
+  return {
+    key: `uuid:${file}`,
+    file,
+    cover: null,
+    title: null,
+    authors: [],
+    series: null,
+    tags: [],
+    description: null,
+    publisher: null,
+    language: null,
+    ...details,
+  };
 }

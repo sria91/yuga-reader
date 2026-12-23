@@ -3,23 +3,32 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{Access, Error, Folder, Listing, Result, walk};
+use crate::{Access, CalibreBook, Error, Folder, Listing, Result, calibre, walk, watch};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     path: PathBuf,
 }
 
+type OnChange = Arc<dyn Fn() + Send + Sync>;
+
+/// Who to tell about changes, and the watcher of the current folder.
+struct Watching {
+    on_change: OnChange,
+    watcher: Option<notify::RecommendedWatcher>,
+}
+
 pub struct LibraryFolder<R: Runtime> {
     app: AppHandle<R>,
     config: PathBuf,
     root: Mutex<Option<PathBuf>>,
+    watching: Mutex<Option<Watching>>,
 }
 
 impl<R: Runtime> LibraryFolder<R> {
@@ -32,6 +41,7 @@ impl<R: Runtime> LibraryFolder<R> {
             app,
             config,
             root: Mutex::new(root),
+            watching: Mutex::new(None),
         }
     }
 
@@ -60,6 +70,9 @@ impl<R: Runtime> LibraryFolder<R> {
             .map_err(|e| Error::Platform(e.to_string()))?;
         save(&self.config, &Saved { path: path.clone() })?;
         let folder = folder_of(&path);
+        if let Some(watching) = self.watching.lock().unwrap().as_mut() {
+            watching.watcher = start(&path, &watching.on_change);
+        }
         *self.root.lock().unwrap() = Some(path);
         Ok(Some(folder))
     }
@@ -87,6 +100,37 @@ impl<R: Runtime> LibraryFolder<R> {
     pub fn read(&self, file_ref: &str) -> Result<Vec<u8>> {
         walk::read_book(&self.root()?, file_ref)
     }
+
+    pub fn calibre_libraries(&self) -> Result<Vec<String>> {
+        Ok(calibre::find_libraries(&self.root()?))
+    }
+
+    pub fn calibre_books(&self) -> Result<Vec<CalibreBook>> {
+        calibre::read_books(&self.root()?)
+    }
+
+    /// Reports changes to `on_change`, replacing any earlier listener (a
+    /// reloaded webview asks again).
+    pub fn watch(&self, on_change: impl Fn() + Send + Sync + 'static) -> Result<bool> {
+        let on_change: OnChange = Arc::new(on_change);
+        let watcher = self
+            .root
+            .lock()
+            .unwrap()
+            .as_deref()
+            .and_then(|root| start(root, &on_change));
+        *self.watching.lock().unwrap() = Some(Watching { on_change, watcher });
+        Ok(true)
+    }
+}
+
+/// A folder that can't be watched (an unplugged drive) is still scanned on
+/// start and by hand.
+fn start(root: &Path, on_change: &OnChange) -> Option<notify::RecommendedWatcher> {
+    let on_change = on_change.clone();
+    watch::start(root, move || on_change())
+        .inspect_err(|e| eprintln!("library-folder: not watching {}: {e}", root.display()))
+        .ok()
 }
 
 fn folder_of(path: &Path) -> Folder {

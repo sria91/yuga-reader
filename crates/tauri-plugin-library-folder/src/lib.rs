@@ -11,6 +11,9 @@
 //! Listing rules, the same everywhere: recursive; names ending in `.epub` in
 //! any case; hidden files and folders skipped; symlinks never followed; files
 //! over [`MAX_BOOK_BYTES`] and folders named `*.epub` reported as skipped.
+//!
+//! On desktop, `watch` reports changes in the folder as they happen, and
+//! `calibre_books` reads the details of Calibre libraries in it ([`calibre`]).
 //! Mirrors `LibrarySource` in apps/app/src/platform/types.ts.
 
 use serde::{Deserialize, Serialize};
@@ -19,12 +22,16 @@ use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Manager, Runtime, State};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod calibre;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[cfg_attr(target_os = "ios", allow(unsafe_code))] // ios_plugin_binding! (mobile.rs)
 mod mobile;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod walk;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod watch;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use desktop::LibraryFolder;
@@ -62,6 +69,34 @@ pub struct Skipped {
 pub struct Listing {
     pub files: Vec<SourceFile>,
     pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibreSeries {
+    pub name: String,
+    pub index: Option<f64>,
+}
+
+/// One EPUB in a Calibre library ([`calibre`], desktop only), with Calibre's details for it. Fields Calibre
+/// leaves empty are `None` (or empty lists).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibreBook {
+    /// Calibre's own id for the book: its `uuid`, which survives Calibre
+    /// renaming and moving the book's folder.
+    pub key: String,
+    /// The EPUB, relative to the library folder: what a scan records as its path.
+    pub file: String,
+    /// `cover.jpg` beside it, relative to the library folder, if Calibre has one.
+    pub cover: Option<String>,
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    pub series: Option<CalibreSeries>,
+    pub tags: Vec<String>,
+    /// Plain text: Calibre keeps comments as HTML.
+    pub description: Option<String>,
+    pub publisher: Option<String>,
+    /// Calibre's first language code (ISO 639-2, e.g. "eng").
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +166,21 @@ async fn list<R: Runtime>(
     })
 }
 
+/// Sends a message on `changed` whenever something in the folder may have
+/// changed, until the app quits; follows the folder when another is picked.
+/// Resolves to false where the platform can't watch (iOS, Android): the app
+/// rescans when it comes back to the foreground instead.
+#[tauri::command]
+async fn watch<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    changed: Channel<()>,
+) -> Result<bool> {
+    state.watch(move || {
+        let _ = changed.send(());
+    })
+}
+
 #[tauri::command]
 async fn read<R: Runtime>(
     _app: AppHandle<R>,
@@ -140,12 +190,40 @@ async fn read<R: Runtime>(
     Ok(Response::new(state.read(&file_ref)?))
 }
 
+/// Where Calibre libraries are in the folder, relative to it ("" for the
+/// folder itself). Empty on iOS and Android.
+#[tauri::command]
+async fn calibre_libraries<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+) -> Result<Vec<String>> {
+    state.calibre_libraries()
+}
+
+/// Calibre's details for every EPUB in those libraries, read without changing them.
+#[tauri::command]
+async fn calibre_books<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+) -> Result<Vec<CalibreBook>> {
+    state.calibre_books()
+}
+
 /// On desktop, also register `tauri_plugin_dialog::init()` (before or after
 /// this one): `pick` uses its Rust API. It can't be registered from here, as
 /// plugin setup runs with the plugin store locked.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::<R>::new("library-folder")
-        .invoke_handler(tauri::generate_handler![folder, pick, access, list, read])
+        .invoke_handler(tauri::generate_handler![
+            folder,
+            pick,
+            access,
+            list,
+            read,
+            watch,
+            calibre_libraries,
+            calibre_books
+        ])
         .setup(|app, api| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {

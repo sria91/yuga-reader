@@ -1,8 +1,14 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
-import { createFakeLibraryPlatform, createFakePlatform } from '../../test/fakePlatform.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  calibreBook,
+  createFakeLibraryPlatform,
+  createFakePlatform,
+  fakeThumbnail,
+} from '../../test/fakePlatform.ts';
 import { renderWithProviders } from '../../test/render.tsx';
+import { createLibrary } from '../../library/library.ts';
 import { LibraryScreen } from './LibraryScreen.tsx';
 
 const EMMA = {
@@ -86,5 +92,682 @@ describe('LibraryScreen', () => {
     await renderWithProviders(<LibraryScreen />, platform);
     expect(await screen.findByRole('button', { name: 'Choose “Books” again' })).toBeInTheDocument();
     expect(screen.getByText(/can’t keep access to a folder between visits/)).toBeInTheDocument();
+  });
+
+  describe('toolbar', () => {
+    const SHELF = {
+      ...EMMA,
+      dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+    };
+    const shown = () =>
+      screen.getAllByRole('article').map((a) => a.querySelector('.font-medium')!.textContent);
+
+    async function shelf() {
+      const platform = await createFakeLibraryPlatform(SHELF, {
+        'a.epub': 'emma',
+        'b.epub': 'pride',
+        'c.epub': 'dune',
+      });
+      await renderWithProviders(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Dune/ });
+      return platform;
+    }
+
+    it('searches as you type, and clears with Escape', async () => {
+      await shelf();
+      const search = screen.getByRole('searchbox', { name: 'Search library' });
+      await userEvent.type(search, 'aust');
+      await waitFor(() => expect(shown()).toEqual(['Emma']));
+      expect(screen.getByTestId('book-count')).toHaveTextContent('1 book');
+      await userEvent.type(search, '{Escape}');
+      await waitFor(() => expect(shown()).toHaveLength(3));
+      expect(screen.getByTestId('book-count')).toHaveTextContent('3 books');
+    });
+
+    it('offers to show everything when nothing matches', async () => {
+      await shelf();
+      await userEvent.type(screen.getByRole('searchbox'), 'zzz');
+      await userEvent.click(await screen.findByRole('button', { name: 'Show all books' }));
+      await waitFor(() => expect(shown()).toHaveLength(3));
+      expect(screen.getByRole('searchbox')).toHaveValue('');
+    });
+
+    it('sorts and filters, and remembers both', async () => {
+      const platform = await shelf();
+      expect(shown()).toEqual(['Dune', 'Pride and Prejudice', 'Emma']);
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Sort' }), 'Title');
+      await waitFor(() => expect(shown()).toEqual(['Dune', 'Emma', 'Pride and Prejudice']));
+
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'Reading');
+      expect(await screen.findByText('No matching books')).toBeInTheDocument();
+      // The toolbar stays, so the filter can be changed back.
+      expect(screen.getByRole('combobox', { name: 'Show' })).toHaveValue('reading');
+
+      await waitFor(async () =>
+        expect(await createLibrary(platform).getLibraryView()).toEqual({
+          sort: 'title',
+          status: 'reading',
+          collection: null,
+        }),
+      );
+    });
+  });
+
+  describe('editing a book', () => {
+    beforeEach(() => {
+      // Vitest cannot make object URLs from jsdom Files; the preview only needs a URL.
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+      vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined);
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    async function openEditor() {
+      const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+      await renderWithProviders(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Emma/ });
+      await userEvent.click(screen.getByRole('button', { name: 'Edit details' }));
+      const dialog = await screen.findByRole('dialog', { name: 'Edit book details' });
+      return { platform, dialog };
+    }
+
+    it('saves title, authors, series and tags, and the grid shows them', async () => {
+      const { platform } = await openEditor();
+      expect(screen.getByRole('button', { name: 'Edit details' })).toHaveAccessibleDescription(
+        'Emma',
+      );
+      const title = screen.getByRole('textbox', { name: 'Title' });
+      await userEvent.clear(title);
+      await userEvent.type(title, 'Emma (Annotated)');
+      await userEvent.click(screen.getByRole('button', { name: 'Add author' }));
+      await userEvent.type(screen.getByRole('textbox', { name: 'Author 2' }), 'Fiona Stafford');
+      await userEvent.type(screen.getByRole('textbox', { name: 'Series' }), 'Penguin Classics');
+      await userEvent.type(screen.getByRole('spinbutton', { name: 'Number' }), '12');
+      await userEvent.type(screen.getByRole('combobox', { name: 'Tags' }), 'Regency, Comedy');
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(
+        await screen.findByRole('button', { name: /^Emma \(Annotated\)/ }),
+      ).toBeInTheDocument();
+      expect(screen.getByText('Jane Austen, Fiona Stafford')).toBeInTheDocument();
+      const [book] = await createLibrary(platform).listBooks();
+      expect(await createLibrary(platform).getBookDetails(book!.id)).toMatchObject({
+        series: { name: 'Penguin Classics', index: 12 },
+        tags: ['Comedy', 'Regency'],
+      });
+    });
+
+    it('removes an author and refuses to save without a title', async () => {
+      await openEditor();
+      // A lone author has no remove button: clearing the field removes them.
+      expect(screen.queryByRole('button', { name: 'Remove author 1' })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Add author' }));
+      await userEvent.type(screen.getByRole('textbox', { name: 'Author 2' }), 'Fiona Stafford');
+      await userEvent.click(screen.getByRole('button', { name: 'Remove author 1' }));
+      expect(screen.getByRole('textbox', { name: 'Author 1' })).toHaveValue('Fiona Stafford');
+      expect(screen.queryByRole('textbox', { name: 'Author 2' })).not.toBeInTheDocument();
+
+      await userEvent.clear(screen.getByRole('textbox', { name: 'Title' }));
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    });
+
+    it('closes without saving on Cancel or Escape', async () => {
+      const { platform } = await openEditor();
+      await userEvent.type(screen.getByRole('textbox', { name: 'Title' }), ' changed');
+      await userEvent.keyboard('{Escape}');
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect((await createLibrary(platform).listBooks())[0]!.title).toBe('Emma');
+    });
+
+    it('replaces the cover with a chosen image', async () => {
+      const { platform } = await openEditor();
+      const file = new File([new Uint8Array([7, 7, 7])], 'cover.png', { type: 'image/png' });
+      await userEvent.upload(screen.getByLabelText('Change cover…'), file);
+      expect(screen.getByRole('img', { name: 'New cover' })).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      const [book] = await createLibrary(platform).listBooks();
+      expect(platform.storage.files.get(book!.coverPath!)).toEqual(
+        fakeThumbnail(new Uint8Array([7, 7, 7])),
+      );
+    });
+
+    it('says why a cover could not be used, keeping the dialog open', async () => {
+      await openEditor();
+      const svg = new File(['<svg/>'], 'cover.webp', { type: 'image/webp' });
+      await userEvent.upload(screen.getByLabelText('Change cover…'), svg);
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'The details were saved, but not the cover: Yuga can’t read that image.',
+      );
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
+    });
+  });
+
+  describe('collections', () => {
+    const SHELF = {
+      ...EMMA,
+      dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+    };
+    const shown = () =>
+      screen.getAllByRole('article').map((a) => a.querySelector('.line-clamp-2')!.textContent);
+
+    async function shelf() {
+      const platform = await createFakeLibraryPlatform(SHELF, {
+        'a.epub': 'emma',
+        'b.epub': 'pride',
+        'c.epub': 'dune',
+      });
+      await renderWithProviders(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Dune/ });
+      return platform;
+    }
+
+    async function create(name: string) {
+      await userEvent.click(screen.getByRole('button', { name: 'New collection' }));
+      await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), name);
+    }
+
+    it('makes a manual collection, adds a book to it from Edit, and shows only it', async () => {
+      await shelf();
+      await create('Favourites');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      // The new collection is shown at once, empty.
+      expect(await screen.findByText('No books in “Favourites” yet')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Favourites' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      await userEvent.click(screen.getByRole('button', { name: 'All books' }));
+      await screen.findByRole('button', { name: /^Dune/ });
+      const dune = screen.getAllByRole('article').find((a) => a.textContent?.includes('Dune'))!;
+      await userEvent.click(within(dune).getByRole('button', { name: 'Edit details' }));
+      await userEvent.click(await screen.findByRole('checkbox', { name: 'Favourites' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+      await userEvent.click(screen.getByRole('button', { name: 'Favourites' }));
+      await waitFor(() => expect(shown()).toEqual(['Dune']));
+    });
+
+    it('makes a smart collection that fills itself from its rules', async () => {
+      await shelf();
+      await create('By Austen');
+      await userEvent.click(screen.getByRole('radio', { name: /match rules/ }));
+      await userEvent.selectOptions(
+        screen.getByRole('combobox', { name: 'Rule 1' }),
+        'Author contains',
+      );
+      await userEvent.type(screen.getByRole('textbox', { name: 'Rule 1 value' }), 'austen');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+      await waitFor(() => expect(shown()).toEqual(['Emma']));
+      expect(screen.getByRole('button', { name: /By Austen/, pressed: true })).toHaveAccessibleName(
+        'By Austen (smart)',
+      );
+    });
+
+    it('refuses a smart collection with an empty rule, and says why', async () => {
+      await shelf();
+      await create('Nothing');
+      await userEvent.click(screen.getByRole('radio', { name: /match rules/ }));
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Rule 1' }), 'Tag is');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('needs at least one rule');
+    });
+
+    it('renames and deletes a collection, going back to all books', async () => {
+      const platform = await shelf();
+      const library = createLibrary(platform);
+      await create('Shelf');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      await userEvent.click(await screen.findByRole('button', { name: 'Edit “Shelf”' }));
+      const name = screen.getByRole('textbox', { name: 'Name' });
+      await userEvent.clear(name);
+      await userEvent.type(name, 'Top shelf');
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await screen.findByRole('button', { name: 'Top shelf' })).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('button', { name: 'Edit “Top shelf”' }));
+      await userEvent.click(screen.getByRole('button', { name: 'Delete…' }));
+      expect(screen.getByText(/Its books stay in your library/)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Delete collection' }));
+
+      await waitFor(() => expect(shown()).toHaveLength(3));
+      expect(screen.queryByRole('button', { name: 'Top shelf' })).not.toBeInTheDocument();
+      expect(await library.collections.list()).toEqual([]);
+    });
+  });
+});
+
+describe('selecting books', () => {
+  const SHELF = {
+    ...EMMA,
+    dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+  };
+  const card = (title: RegExp) => screen.getByRole('button', { name: title });
+
+  async function shelf() {
+    const platform = await createFakeLibraryPlatform(SHELF, {
+      'a.epub': 'emma',
+      'b.epub': 'pride',
+      'c.epub': 'dune',
+    });
+    const onOpenBook = vi.fn();
+    await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await screen.findByRole('button', { name: /^Dune/ });
+    await userEvent.click(screen.getByRole('button', { name: 'Select' }));
+    const bar = screen.getByRole('region', { name: 'Selected books' });
+    return { platform, onOpenBook, bar, library: createLibrary(platform) };
+  }
+
+  it('selects books with clicks and Shift-click instead of opening them', async () => {
+    const { onOpenBook, bar } = await shelf();
+    expect(screen.queryByRole('button', { name: 'Edit details' })).not.toBeInTheDocument();
+    expect(within(bar).getByRole('button', { name: 'Mark finished' })).toBeDisabled();
+
+    // Newest first: Dune, Pride and Prejudice, Emma.
+    await userEvent.click(card(/^Dune/));
+    expect(card(/^Dune/)).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('1 book selected');
+    const user = userEvent.setup();
+    await user.keyboard('{Shift>}');
+    await user.click(card(/^Emma/));
+    await user.keyboard('{/Shift}');
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('3 books selected');
+    await userEvent.click(card(/^Pride/));
+    expect(card(/^Pride/)).toHaveAttribute('aria-pressed', 'false');
+    expect(onOpenBook).not.toHaveBeenCalled();
+
+    await userEvent.click(within(bar).getByRole('button', { name: 'Select all 3' }));
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('3 books selected');
+    await userEvent.click(within(bar).getByRole('button', { name: 'Select none' }));
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('Select books');
+
+    await userEvent.keyboard('{Control>}a{/Control}');
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('3 books selected');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: 'Selected books' })).not.toBeInTheDocument();
+    await userEvent.click(card(/^Dune/));
+    expect(onOpenBook).toHaveBeenCalled();
+  });
+
+  it('marks the selected books finished and unread', async () => {
+    const { bar } = await shelf();
+    await userEvent.click(card(/^Dune/));
+    await userEvent.click(card(/^Emma/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Mark finished' }));
+    expect(await within(bar).findByText('Marked 2 books finished.')).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'Finished');
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+
+    await userEvent.click(within(bar).getByRole('button', { name: 'Mark unread' }));
+    expect(await screen.findByText('No matching books')).toBeInTheDocument();
+  });
+
+  it('tags the selected books and takes the tag off again', async () => {
+    const { bar, library } = await shelf();
+    await userEvent.click(card(/^Dune/));
+    await userEvent.click(card(/^Pride/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Tags…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Tags for 2 books' });
+    await userEvent.type(within(dialog).getByRole('combobox', { name: 'Tag' }), 'Keep');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Add tag' }));
+    expect(await within(bar).findByText('Tagged 2 books “Keep”.')).toBeInTheDocument();
+    expect(await library.listTags()).toEqual(['Keep']);
+
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search library' }), 'keep');
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+
+    await userEvent.click(within(bar).getByRole('button', { name: 'Tags…' }));
+    const again = screen.getByRole('dialog', { name: 'Tags for 2 books' });
+    await userEvent.type(within(again).getByRole('combobox', { name: 'Tag' }), 'keep');
+    await userEvent.click(within(again).getByRole('button', { name: 'Remove tag' }));
+    expect(await within(bar).findByText('Took the tag “keep” off 2 books.')).toBeInTheDocument();
+    expect(await library.listTags()).toEqual([]);
+  });
+
+  it('adds the selected books to a new collection, and takes them out again', async () => {
+    const { bar } = await shelf();
+    await userEvent.click(card(/^Dune/));
+    await userEvent.click(card(/^Emma/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Add to collection…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add 2 books to a collection' });
+    // No manual collection yet: the only choice is a new one.
+    expect(within(dialog).getByRole('combobox', { name: 'Collection' })).toHaveValue('');
+    await userEvent.type(
+      within(dialog).getByRole('textbox', { name: 'Name of the new collection' }),
+      'Weekend',
+    );
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Add' }));
+    expect(await within(bar).findByText('Added 2 books to “Weekend”.')).toBeInTheDocument();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Weekend' }));
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+    // Still selecting, and the selection carries over to what is shown.
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('2 books selected');
+    await userEvent.click(card(/^Emma/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from “Weekend”' }));
+    expect(await within(bar).findByText('Took 1 book out of “Weekend”.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('1 book'));
+  });
+});
+
+describe('watching the folder', () => {
+  // A rescan waits for the folder to go quiet (QUIET_MS) first.
+  const settled = { timeout: 5000 };
+
+  it('rescans on its own when books are added to or removed from the folder', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    platform.source.put('Austen/pride.epub', 'pride');
+    platform.source.change();
+    platform.source.files.delete('emma.epub');
+    platform.source.change();
+    expect(
+      await screen.findByRole('button', { name: /^Pride and Prejudice/ }, settled),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Emma/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '1 book added · 1 no longer in the folder.',
+    );
+  });
+
+  it('scans again when the folder changes during a scan', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    // Held in the middle of a scan, until released.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const list = platform.source.list.bind(platform.source);
+    platform.source.list = async (onProgress) => {
+      platform.source.list = list;
+      await held;
+      return list(onProgress);
+    };
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+    expect(screen.getByRole('button', { name: 'Stop scan' })).toBeEnabled();
+    platform.source.put('pride.epub', 'pride');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1600));
+    release();
+    expect(
+      await screen.findByRole('button', { name: /^Pride and Prejudice/ }, settled),
+    ).toBeInTheDocument();
+  });
+
+  it('rescans on returning to the app where the folder cannot be watched', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    platform.source.watchable = false;
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    platform.source.put('pride.epub', 'pride');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1600));
+    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
+
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(await screen.findByRole('button', { name: /^Pride and Prejudice/ })).toBeInTheDocument();
+  });
+
+  it('never rescans a folder it can no longer read', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    const reads = platform.source.reads.length;
+
+    platform.source.permission = 'prompt';
+    platform.source.put('pride.epub', 'pride');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1800));
+    expect(platform.source.reads.length).toBe(reads);
+    expect(screen.queryByText(/Scan failed/)).not.toBeInTheDocument();
+  });
+});
+
+describe('archive, remove and duplicates', () => {
+  const SHELF = {
+    ...EMMA,
+    copy: { title: 'emma', authors: [{ name: 'Jane Austen', sortName: null, role: 'aut' }] },
+  };
+
+  async function shelf() {
+    const platform = await createFakeLibraryPlatform(SHELF, {
+      'a.epub': 'emma',
+      'b.epub': 'pride',
+      'c.epub': 'copy',
+    });
+    const onOpenBook = vi.fn();
+    await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await screen.findByRole('button', { name: /^Pride/ });
+    return { platform, onOpenBook };
+  }
+  const show = (label: string) =>
+    userEvent.selectOptions(screen.getByRole('combobox', { name: 'Show' }), label);
+  const selectThe = async (title: RegExp) => {
+    await userEvent.click(screen.getByRole('button', { name: 'Select' }));
+    await userEvent.click(screen.getByRole('button', { name: title }));
+    return screen.getByRole('region', { name: 'Selected books' });
+  };
+
+  it('archives a book and puts it back', async () => {
+    await shelf();
+    const bar = await selectThe(/^Pride/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Archive' }));
+    expect(
+      await within(bar).findByText('Archived 1 book. Find them under Show: Archived.'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+
+    await show('Archived');
+    expect(await screen.findByText(/Archived books are kept out/)).toBeInTheDocument();
+    // Still selected, now that it is shown again.
+    await waitFor(() =>
+      expect(screen.getByTestId('selected-count')).toHaveTextContent('1 book selected'),
+    );
+    await userEvent.click(within(bar).getByRole('button', { name: 'Unarchive' }));
+    expect(await screen.findByText('No archived books')).toBeInTheDocument();
+  });
+
+  it('removes a book, keeps it out of the library, and restores it', async () => {
+    const { platform, onOpenBook } = await shelf();
+    const bar = await selectThe(/^Pride/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
+    expect(await within(bar).findByText(/the files stay in the folder/)).toBeInTheDocument();
+    await userEvent.click(within(bar).getByRole('button', { name: 'Done' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('up to date'));
+    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
+    expect(platform.source.files.has('b.epub')).toBe(true);
+
+    await show('Removed');
+    // Not opened or edited while removed.
+    await userEvent.click(await screen.findByRole('button', { name: /^Pride/ }));
+    expect(onOpenBook).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Edit details' })).not.toBeInTheDocument();
+
+    const again = await selectThe(/^Pride/);
+    expect(within(again).queryByRole('button', { name: 'Tags…' })).not.toBeInTheDocument();
+    await userEvent.click(within(again).getByRole('button', { name: 'Restore' }));
+    expect(await screen.findByText('No removed books')).toBeInTheDocument();
+    await show('All books');
+    expect(await screen.findByRole('button', { name: /^Pride/ })).toBeInTheDocument();
+  });
+
+  it('counts possible duplicates in the Show menu and shows them together', async () => {
+    await shelf();
+    const option = await screen.findByRole('option', { name: 'Possible duplicates (2)' });
+    expect(option).toBeInTheDocument();
+    await show('Possible duplicates (2)');
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+    expect(screen.getByText(/Books with the same title and authors/)).toBeInTheDocument();
+
+    const bar = await selectThe(/^emma/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
+    expect(await screen.findByText('No possible duplicates')).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Possible duplicates' })).toBeInTheDocument();
+  });
+});
+
+describe('importing from Calibre', () => {
+  const calibreEmma = calibreBook('Jane Austen/Emma (1)/Emma - Jane Austen.epub', {
+    title: 'Emma: A Novel',
+    authors: ['Jane Austen'],
+    tags: ['Classic'],
+  });
+
+  async function calibreShelf(books = [calibreEmma]) {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'Jane Austen/Emma (1)/Emma - Jane Austen.epub': 'emma',
+      'pride.epub': 'pride',
+    });
+    // Scanned before Calibre's library is there: the import has something to change.
+    await createLibrary(platform).scan();
+    platform.source.calibreLibrary = { libraries: [''], books };
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    return platform;
+  }
+
+  it('offers no import where the folder has no Calibre library', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    expect(screen.queryByRole('button', { name: 'Import from Calibre' })).not.toBeInTheDocument();
+  });
+
+  it('asks first, then takes Calibre’s details and says what it did', async () => {
+    await calibreShelf();
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    const dialog = screen.getByRole('dialog', { name: 'Import from Calibre' });
+    expect(dialog).toHaveTextContent('The books of the Calibre library in “Books”');
+
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByRole('button', { name: /^Emma: A Novel/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Imported Calibre’s details for 1 book.');
+  });
+
+  it('changes nothing when cancelled', async () => {
+    await calibreShelf();
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    await userEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }),
+    );
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Emma/ })).toHaveAccessibleName(/^Emma(?!:)/);
+  });
+
+  it('says why it couldn’t import', async () => {
+    await calibreShelf([]);
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'There are no Calibre books in your library folder.',
+    );
+  });
+
+  it('points out Calibre books not in the library yet', async () => {
+    await calibreShelf([calibreEmma, calibreBook('Elsewhere/Other.epub', { title: 'Other' })]);
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(
+      await screen.findByText(
+        /1 Calibre book isn’t in the library yet: rescan, then import again\./,
+      ),
+    ).toBeInTheDocument();
+  });
+});
+
+describe('stopping', () => {
+  beforeEach(() => {
+    // Vitest cannot make object URLs from jsdom Blobs; imported covers only need a URL.
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:cover');
+    vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Makes reading `path` wait until the returned function is called. */
+  function holdRead(platform: Awaited<ReturnType<typeof createFakeLibraryPlatform>>, path: string) {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const read = platform.source.read.bind(platform.source);
+    platform.source.read = (async (ref: string) => {
+      if (ref === path) await held;
+      return read(ref);
+    }) as typeof platform.source.read;
+    return release;
+  }
+
+  it('stops a scan, keeping the books it found', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'a-emma.epub': 'emma',
+      'b-pride.epub': 'pride',
+    });
+    const release = holdRead(platform, 'b-pride.epub');
+    await renderWithProviders(<LibraryScreen />, platform);
+    expect(await screen.findByText('Scanning… reading 1 of 2')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Stop scan' }));
+    expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        'Scan stopped: 1 book added. Yuga won’t rescan on its own until you click Rescan.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
+    release();
+
+    // Changes to the folder wait for a rescan by hand.
+    platform.source.put('c.epub', 'emma-copy');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1700));
+    expect(screen.getByRole('button', { name: 'Rescan' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Scan stopped');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+    expect(await screen.findByRole('button', { name: /^Pride/ })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('1 book added · 1 couldn’t be read.');
+  });
+
+  it('stops an import from Calibre, keeping what it did', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'Austen/Emma/emma.epub': 'emma',
+      'Austen/Pride/pride.epub': 'pride',
+    });
+    const book = (file: string, title: string, cover: string) =>
+      calibreBook(file, { title, cover });
+    await createLibrary(platform).scan();
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [
+        book('Austen/Emma/emma.epub', 'Emma (Calibre)', 'Austen/Emma/cover.jpg'),
+        book('Austen/Pride/pride.epub', 'Pride (Calibre)', 'Austen/Pride/cover.jpg'),
+      ],
+    };
+    platform.source.others.set('Austen/Emma/cover.jpg', new Uint8Array([0xff, 0xd8, 1]));
+    platform.source.others.set('Austen/Pride/cover.jpg', new Uint8Array([0xff, 0xd8, 2]));
+    holdRead(platform, 'Austen/Pride/cover.jpg');
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Import from Calibre' }));
+    const dialog = screen.getByRole('dialog');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+    expect(await within(dialog).findByText('Importing covers… 1 of 2')).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Stop' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Calibre import stopped. Imported Calibre’s details for 2 books, with 1 cover. Import again to finish.',
+    );
+    expect(await screen.findByRole('button', { name: /^Pride \(Calibre\)/ })).toBeInTheDocument();
   });
 });
