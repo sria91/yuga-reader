@@ -11,6 +11,8 @@
 //! Listing rules, the same everywhere: recursive; names ending in `.epub` in
 //! any case; hidden files and folders skipped; symlinks never followed; files
 //! over [`MAX_BOOK_BYTES`] and folders named `*.epub` reported as skipped.
+//!
+//! On desktop, `watch` reports changes in the folder as they happen.
 //! Mirrors `LibrarySource` in apps/app/src/platform/types.ts.
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,8 @@ mod desktop;
 mod mobile;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod walk;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod watch;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use desktop::LibraryFolder;
@@ -131,6 +135,21 @@ async fn list<R: Runtime>(
     })
 }
 
+/// Sends a message on `changed` whenever something in the folder may have
+/// changed, until the app quits; follows the folder when another is picked.
+/// Resolves to false where the platform can't watch (iOS, Android): the app
+/// rescans when it comes back to the foreground instead.
+#[tauri::command]
+async fn watch<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    changed: Channel<()>,
+) -> Result<bool> {
+    state.watch(move || {
+        let _ = changed.send(());
+    })
+}
+
 #[tauri::command]
 async fn read<R: Runtime>(
     _app: AppHandle<R>,
@@ -145,7 +164,9 @@ async fn read<R: Runtime>(
 /// plugin setup runs with the plugin store locked.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::<R>::new("library-folder")
-        .invoke_handler(tauri::generate_handler![folder, pick, access, list, read])
+        .invoke_handler(tauri::generate_handler![
+            folder, pick, access, list, read, watch
+        ])
         .setup(|app, api| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {

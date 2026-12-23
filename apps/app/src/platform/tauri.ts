@@ -59,6 +59,11 @@ export function createTauriAdapter(): PlatformAdapter {
       return call<FolderListing>('list', { progress });
     },
     read: async (ref) => new Uint8Array(await call<ArrayBuffer>('read', { fileRef: ref })),
+    watch(onChange) {
+      const changed = new Channel<null>();
+      changed.onmessage = () => onChange();
+      return call<boolean>('watch', { changed });
+    },
   };
 
   return {

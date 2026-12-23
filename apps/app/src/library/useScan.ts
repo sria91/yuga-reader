@@ -19,6 +19,10 @@ class Scanner {
   state: ScanState = { status: 'idle' };
   /** Whether this app session has scanned yet (the scan on start). */
   started = false;
+  /** A change came in while scanning: scan again once this one is done. */
+  private again = false;
+  private watching = false;
+  private quiet: ReturnType<typeof setTimeout> | undefined;
   private listeners = new Set<() => void>();
 
   subscribe = (listener: () => void) => {
@@ -34,6 +38,7 @@ class Scanner {
   async run(library: Library, onBooksChanged: () => void): Promise<void> {
     if (this.state.status === 'scanning') return;
     this.started = true;
+    this.again = false;
     this.set({ status: 'scanning', progress: null });
     let refreshedAt = Date.now();
     try {
@@ -52,8 +57,44 @@ class Scanner {
     } finally {
       onBooksChanged();
     }
+    if (this.again) await this.run(library, onBooksChanged);
+  }
+
+  /**
+   * Rescans when the folder changes, for the rest of the session: as changes
+   * happen where the platform can watch the folder, otherwise each time the
+   * app comes back to the foreground. Starts once; later calls do nothing.
+   */
+  watch(platform: PlatformAdapter, rescan: () => Promise<void>) {
+    if (this.watching) return;
+    this.watching = true;
+    const { source } = platform;
+    // Only a folder the app can read right now: never prompt or fail on its own.
+    const scanIfReadable = async () => {
+      if ((await source.access().catch(() => 'none')) !== 'granted') return;
+      if (this.state.status === 'scanning') this.again = true;
+      else await rescan();
+    };
+    const changed = () => {
+      // Copying a folder of books in is many changes: wait until it settles.
+      clearTimeout(this.quiet);
+      this.quiet = setTimeout(() => void scanIfReadable(), QUIET_MS);
+    };
+    void source
+      .watch(changed)
+      .catch(() => false)
+      .then((watched) => {
+        // A snapshot of picked files (some browsers) never changes: nothing to rescan.
+        if (watched || !source.remembersAccess || typeof document === 'undefined') return;
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && this.started) void scanIfReadable();
+        });
+      });
   }
 }
+
+/** How long the folder must stay unchanged before a rescan. */
+export const QUIET_MS = 1500;
 
 /** How often a running scan refreshes the library grid. */
 const REFRESH_MS = 2000;
@@ -109,10 +150,15 @@ export function useLibraryFolder() {
     return ok;
   }, [platform, queryClient, rescan]);
 
-  /** The scan on app start: once per session, once access is granted. */
+  /**
+   * The scan on app start, once per session once access is granted, and the
+   * rescans on later changes to the folder.
+   */
   const scanOnStart = useCallback(() => {
-    if (!scanner.started && folderQuery.data?.access === 'granted') void rescan();
-  }, [scanner, folderQuery.data?.access, rescan]);
+    if (folderQuery.data?.access !== 'granted') return;
+    scanner.watch(platform, rescan);
+    if (!scanner.started) void rescan();
+  }, [scanner, platform, folderQuery.data?.access, rescan]);
 
   return {
     folder: folderQuery.data,

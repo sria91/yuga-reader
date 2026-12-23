@@ -37,6 +37,12 @@ interface FileHandle {
   name: string;
   getFile(): Promise<File>;
 }
+/** Chromium's FileSystemObserver, not yet in TypeScript's DOM types. */
+interface FileSystemObserverLike {
+  observe(handle: DirectoryHandle, options: { recursive: boolean }): Promise<void>;
+  disconnect(): void;
+}
+type FileSystemObserverClass = new (callback: () => void) => FileSystemObserverLike;
 type DirectoryPicker = (options: { id?: string; mode?: 'read' }) => Promise<DirectoryHandle>;
 
 const isEpubName = (name: string) => name.length > 5 && name.toLowerCase().endsWith('.epub');
@@ -56,6 +62,28 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
   const root = () => (cached ??= store.get().catch(() => null));
   /** File handles from the last listing, by ref. */
   let handles = new Map<string, FileHandle>();
+
+  // Chromium can watch a picked folder (FileSystemObserver); other browsers can't.
+  let onChange: (() => void) | null = null;
+  let observer: FileSystemObserverLike | null = null;
+  /** (Re)starts watching the chosen folder; resolves to whether it is watched. */
+  async function observe(): Promise<boolean> {
+    observer?.disconnect();
+    observer = null;
+    const Observer = (globalThis as { FileSystemObserver?: FileSystemObserverClass })
+      .FileSystemObserver;
+    const handle = await root();
+    if (!Observer || !onChange || !handle || !(await permitted(handle))) return false;
+    const notify = onChange;
+    const next = new Observer(() => notify());
+    try {
+      await next.observe(handle, { recursive: true });
+    } catch {
+      return false;
+    }
+    observer = next;
+    return true;
+  }
 
   // Browsers without the permission methods grant a picked handle for good.
   async function permitted(handle: DirectoryHandle): Promise<boolean> {
@@ -86,6 +114,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
       await store.set(handle);
       cached = Promise.resolve(handle);
       handles = new Map();
+      if (onChange) await observe();
       return { name: handle.name };
     },
     async access(): Promise<FolderAccess> {
@@ -96,7 +125,13 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     async reconnect() {
       const handle = await root();
       if (!handle) return false;
-      return ((await handle.requestPermission?.({ mode: 'read' })) ?? 'granted') === 'granted';
+      const ok = ((await handle.requestPermission?.({ mode: 'read' })) ?? 'granted') === 'granted';
+      if (ok && onChange && !observer) await observe();
+      return ok;
+    },
+    watch(listener) {
+      onChange = listener;
+      return observe().catch(() => false);
     },
     async list(onProgress) {
       const listing: FolderListing = { files: [], skipped: [] };
@@ -225,6 +260,8 @@ function inputSource(): LibrarySource {
 
   return {
     remembersAccess: false,
+    // The picked files are a snapshot: there is nothing to watch.
+    watch: async () => false,
     async folder() {
       const name = savedName();
       return name ? { name } : null;

@@ -140,6 +140,14 @@ export interface LibrarySource {
   list(onProgress?: (found: number) => void): Promise<FolderListing>;
   /** Rejects if the file is gone or outside the folder. */
   read(ref: string): Promise<Uint8Array>;
+  /**
+   * Calls `onChange` whenever something in the folder may have changed, for as
+   * long as the app runs, following the folder when another is picked. A later
+   * call replaces the listener. Resolves to false where the platform can't
+   * watch (iOS, Android, most browsers): the app rescans on returning to the
+   * foreground instead.
+   */
+  watch(onChange: () => void): Promise<boolean>;
 }
 
 /** Larger files are skipped by the scan rather than read into memory. */

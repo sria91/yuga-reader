@@ -355,10 +355,22 @@
           "markdownDescription": "Denies the read command without any pre-configured scope."
         },
         {
-          "description": "Choose the library folder, list the books in it and read them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`",
+          "description": "Enables the watch command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-watch",
+          "markdownDescription": "Enables the watch command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the watch command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-watch",
+          "markdownDescription": "Denies the watch command without any pre-configured scope."
+        },
+        {
+          "description": "Choose the library folder, list the books in it, read them and watch for changes.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Choose the library folder, list the books in it and read them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`"
+          "markdownDescription": "Choose the library folder, list the books in it, read them and watch for changes.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`"
         }
       ]
     }

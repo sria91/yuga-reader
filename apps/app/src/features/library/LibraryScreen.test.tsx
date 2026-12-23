@@ -452,3 +452,81 @@ describe('selecting books', () => {
     await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('1 book'));
   });
 });
+
+describe('watching the folder', () => {
+  // A rescan waits for the folder to go quiet (QUIET_MS) first.
+  const settled = { timeout: 5000 };
+
+  it('rescans on its own when books are added to or removed from the folder', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    platform.source.put('Austen/pride.epub', 'pride');
+    platform.source.change();
+    platform.source.files.delete('emma.epub');
+    platform.source.change();
+    expect(
+      await screen.findByRole('button', { name: /^Pride and Prejudice/ }, settled),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Emma/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '1 book added · 1 no longer in the folder.',
+    );
+  });
+
+  it('scans again when the folder changes during a scan', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    // Held in the middle of a scan, until released.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const list = platform.source.list.bind(platform.source);
+    platform.source.list = async (onProgress) => {
+      platform.source.list = list;
+      await held;
+      return list(onProgress);
+    };
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+    expect(screen.getByRole('button', { name: 'Scanning…' })).toBeDisabled();
+    platform.source.put('pride.epub', 'pride');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1600));
+    release();
+    expect(
+      await screen.findByRole('button', { name: /^Pride and Prejudice/ }, settled),
+    ).toBeInTheDocument();
+  });
+
+  it('rescans on returning to the app where the folder cannot be watched', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    platform.source.watchable = false;
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+
+    platform.source.put('pride.epub', 'pride');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1600));
+    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
+
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(await screen.findByRole('button', { name: /^Pride and Prejudice/ })).toBeInTheDocument();
+  });
+
+  it('never rescans a folder it can no longer read', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    const reads = platform.source.reads.length;
+
+    platform.source.permission = 'prompt';
+    platform.source.put('pride.epub', 'pride');
+    platform.source.change();
+    await new Promise((r) => setTimeout(r, 1800));
+    expect(platform.source.reads.length).toBe(reads);
+    expect(screen.queryByText(/Scan failed/)).not.toBeInTheDocument();
+  });
+});

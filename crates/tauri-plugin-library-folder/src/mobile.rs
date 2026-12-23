@@ -76,6 +76,11 @@ impl<R: Runtime> LibraryFolder<R> {
         Ok(listing)
     }
 
+    /// Neither platform can watch a folder tree for others' changes reliably.
+    pub fn watch(&self, _on_change: impl Fn() + Send + Sync + 'static) -> Result<bool> {
+        Ok(false)
+    }
+
     pub fn read(&self, file_ref: &str) -> Result<Vec<u8>> {
         let copied: CopiedTo = self.call("read", ReadArgs { file_ref })?;
         let bytes = std::fs::read(&copied.path);

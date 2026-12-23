@@ -130,6 +130,16 @@ export function memorySource() {
       onProgress?.(listed.length);
       return { files: listed, skipped: [...state.skipped] };
     },
+    /** Whether this folder can be watched; `change()` then plays an outside change. */
+    watchable: true,
+    onChange: null as (() => void) | null,
+    async watch(onChange: () => void) {
+      state.onChange = onChange;
+      return state.watchable;
+    },
+    change() {
+      if (state.watchable) state.onChange?.();
+    },
     async read(ref: string) {
       if (state.permission !== 'granted') throw new Error('No access to the folder');
       const f = files.get(ref);

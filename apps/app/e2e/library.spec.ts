@@ -272,6 +272,22 @@ test('selects several books and tags, collects and marks them at once', async ({
   await expect(page.getByRole('article')).toHaveCount(2);
 });
 
+test('picks up a book added to the folder without a rescan, where it can watch', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  const watchable = await page.evaluate(() => 'FileSystemObserver' in window);
+  test.skip(!watchable, 'This browser can’t watch a folder: it rescans on returning instead.');
+  await folder.put('a.epub', VOYAGE);
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await folder.put('More/b.epub', 'hostile/external-links.epub');
+  await expect(page.getByRole('article')).toHaveCount(2, { timeout: 10_000 });
+  await expect(page.getByRole('status')).toContainText('1 book added');
+});
+
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();

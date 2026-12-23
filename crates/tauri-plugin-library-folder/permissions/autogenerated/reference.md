@@ -1,6 +1,6 @@
 ## Default Permission
 
-Choose the library folder, list the books in it and read them.
+Choose the library folder, list the books in it, read them and watch for changes.
 
 #### This default permission set includes the following:
 
@@ -9,6 +9,7 @@ Choose the library folder, list the books in it and read them.
 - `allow-access`
 - `allow-list`
 - `allow-read`
+- `allow-watch`
 
 ## Permission Table
 
@@ -145,6 +146,32 @@ Enables the read command without any pre-configured scope.
 <td>
 
 Denies the read command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-watch`
+
+</td>
+<td>
+
+Enables the watch command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-watch`
+
+</td>
+<td>
+
+Denies the watch command without any pre-configured scope.
 
 </td>
 </tr>
