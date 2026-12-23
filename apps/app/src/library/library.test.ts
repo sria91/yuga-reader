@@ -755,3 +755,82 @@ describe('titleFromFileName', () => {
     expect(await library.readCover(book!.coverPath!)).toBeNull();
   });
 });
+
+describe('bulk actions', () => {
+  const FILES = { 'pride.epub': 'pride', 'emma.epub': 'emma', 'vector.epub': 'svgCover' };
+
+  it('adds a tag to many books at once, matching an existing tag in any case', async () => {
+    const { library, ids } = await scanned(FILES);
+    await library.updateBook(ids['emma.epub']!, {
+      ...(await library.getBookDetails(ids['emma.epub']!))!,
+      tags: ['Sci-Fi'],
+    });
+    const all = Object.values(ids);
+    expect(await library.tagBooks(all, '  sci-fi ', true)).toBe(2);
+    expect(await library.listTags()).toEqual(['Sci-Fi']);
+    for (const id of all) expect((await library.getBookDetails(id))!.tags).toEqual(['Sci-Fi']);
+    // Search finds the new tag.
+    expect((await library.listBooks({ search: 'sci' })).length).toBe(3);
+    expect(await library.tagBooks(all, 'Sci-Fi', true)).toBe(0);
+  });
+
+  it('takes a tag off books, deleting it once no book has it', async () => {
+    const { library, ids } = await scanned(FILES);
+    const all = Object.values(ids);
+    await library.tagBooks(all, 'favourite', true);
+    expect(await library.tagBooks([ids['pride.epub']!], 'FAVOURITE', false)).toBe(1);
+    expect((await library.getBookDetails(ids['pride.epub']!))!.tags).toEqual([]);
+    expect(await library.listTags()).toEqual(['favourite']);
+    expect((await library.listBooks({ search: 'favourite' })).map((b) => b.title).sort()).toEqual([
+      'Emma',
+      'Vector',
+    ]);
+    await library.tagBooks(all, 'favourite', false);
+    expect(await library.listTags()).toEqual([]);
+    expect(await library.tagBooks(all, 'never used', false)).toBe(0);
+  });
+
+  it('refuses a blank tag and leaves out books no longer in the folder', async () => {
+    const { platform, library, ids } = await scanned(FILES);
+    await expect(library.tagBooks(Object.values(ids), '   ', true)).rejects.toBeInstanceOf(
+      BookEditError,
+    );
+    platform.source.files.delete('emma.epub');
+    await library.scan();
+    expect(await library.tagBooks([...Object.values(ids), 'no-such-id'], 'x', true)).toBe(2);
+  });
+
+  it('marks books finished, and unread again from the start', async () => {
+    const { library, ids } = await scanned(FILES);
+    const pride = ids['pride.epub']!;
+    const emma = ids['emma.epub']!;
+    await library.saveReadingPosition(pride, { cfi: 'epubcfi(/6/4)', fraction: 0.4 });
+    await library.markBooks([pride, emma], 'finished');
+    expect(await library.getReadingState(pride)).toEqual({
+      cfi: 'epubcfi(/6/4)',
+      progressPct: 40,
+      status: 'finished',
+    });
+    expect((await library.getReadingState(emma))!.status).toBe('finished');
+    expect((await library.listBooks({ status: 'finished' })).length).toBe(2);
+
+    await library.markBooks([pride, emma, ids['vector.epub']!], 'unread');
+    expect(await library.getReadingState(pride)).toEqual({
+      cfi: null,
+      progressPct: 0,
+      status: 'unread',
+    });
+    expect((await library.listBooks({ status: 'unread' })).length).toBe(3);
+    // Reading it again works as usual.
+    await library.saveReadingPosition(pride, { cfi: 'epubcfi(/6/8)', fraction: 0.1 });
+    expect((await library.getReadingState(pride))!.status).toBe('reading');
+  });
+
+  it('handles thousands of books in one go', async () => {
+    const { library, ids } = await scanned(FILES);
+    const many = [...Object.values(ids), ...Array.from({ length: 5000 }, (_, i) => `gone-${i}`)];
+    expect(await library.tagBooks(many, 'big', true)).toBe(3);
+    await library.markBooks(many, 'finished');
+    expect((await library.listBooks({ status: 'finished' })).length).toBe(3);
+  });
+});

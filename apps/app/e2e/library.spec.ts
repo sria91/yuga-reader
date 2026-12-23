@@ -233,6 +233,45 @@ test('a smart collection fills as books are tagged, and stays after reload', asy
   await expect(page.getByRole('article')).toHaveCount(1);
 });
 
+test('selects several books and tags, collects and marks them at once', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  await page.getByRole('button', { name: 'Select' }).click();
+  const bar = page.getByRole('region', { name: 'Selected books' });
+  await bar.getByRole('button', { name: 'Select all 2' }).click();
+  await expect(bar.getByTestId('selected-count')).toHaveText('2 books selected');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+
+  await bar.getByRole('button', { name: 'Tags…' }).click();
+  const tags = page.getByRole('dialog', { name: 'Tags for 2 books' });
+  await tags.getByRole('combobox', { name: 'Tag' }).fill('shelf');
+  await tags.getByRole('button', { name: 'Add tag' }).click();
+  await expect(bar.getByText('Tagged 2 books “shelf”.')).toBeVisible();
+
+  await bar.getByRole('button', { name: 'Add to collection…' }).click();
+  const collect = page.getByRole('dialog', { name: 'Add 2 books to a collection' });
+  await collect.getByRole('textbox', { name: 'Name of the new collection' }).fill('Trip');
+  await collect.getByRole('button', { name: 'Add' }).click();
+  await expect(bar.getByText('Added 2 books to “Trip”.')).toBeVisible();
+
+  await bar.getByRole('button', { name: 'Mark finished' }).click();
+  await expect(bar.getByText('Marked 2 books finished.')).toBeVisible();
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar).toBeHidden();
+
+  await page.getByRole('button', { name: 'Trip', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Finished');
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('shelf');
+  await expect(page.getByRole('article')).toHaveCount(2);
+});
+
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();

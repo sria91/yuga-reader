@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useDeferredValue, useEffect, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type {
   BookSort,
   BookStatusFilter,
@@ -15,6 +15,7 @@ import { BookGrid } from './BookGrid.tsx';
 import { useCollections } from '../../library/useCollections.ts';
 import { CollectionBar, CollectionDialog } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
+import { SelectionBar } from './Selection.tsx';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
@@ -51,6 +52,50 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
   const [collectionDialog, setCollectionDialog] = useState<{ collection?: Collection } | null>(
     null,
   );
+
+  // Selecting: clicks select books, and the bar at the bottom acts on them.
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [anchor, setAnchor] = useState<number | null>(null);
+  const [bulkDialog, setBulkDialog] = useState<'collection' | 'tags' | null>(null);
+  /** The selected books still shown: a search or filter can hide some. */
+  const selectedShown = useMemo(
+    () => (books ?? []).filter((b) => selected.has(b.id)).map((b) => b.id),
+    [books, selected],
+  );
+  const stopSelecting = () => {
+    setSelecting(false);
+    setSelected(new Set());
+    setAnchor(null);
+  };
+  const selectAll = () => setSelected(new Set((books ?? []).map((b) => b.id)));
+  const select = (index: number, range: boolean) => {
+    if (!books?.[index]) return;
+    const next = new Set(selected);
+    if (range && anchor !== null) {
+      const [from, to] = anchor < index ? [anchor, index] : [index, anchor];
+      for (const b of books.slice(from, to + 1)) next.add(b.id);
+    } else {
+      const id = books[index].id;
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setAnchor(index);
+    }
+    setSelected(next);
+  };
+  useEffect(() => {
+    if (!selecting || bulkDialog) return;
+    const onKey = (e: KeyboardEvent) => {
+      const typing = (e.target as HTMLElement | null)?.closest?.('input, textarea, select');
+      if (e.key === 'Escape' && !typing) stopSelecting();
+      if (e.key === 'a' && (e.metaKey || e.ctrlKey) && !typing) {
+        e.preventDefault();
+        setSelected(new Set((books ?? []).map((b) => b.id)));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selecting, bulkDialog, books]);
 
   const changeView = (change: Partial<LibraryView>) => {
     if (!view) return;
@@ -115,7 +160,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
         <ScanStatus scan={scan} />
       </div>
 
-      <main className="flex flex-1 flex-col">
+      <main className={`flex flex-1 flex-col ${selecting ? 'pb-36' : ''}`}>
         {view && books && (books.length > 0 || filtered) && (
           <CollectionBar
             active={view.collection}
@@ -131,11 +176,19 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
             count={books.length}
             onSearch={setSearch}
             onChange={changeView}
+            selecting={selecting}
+            onSelecting={() => (selecting ? stopSelecting() : setSelecting(true))}
           />
         )}
 
         {books && books.length > 0 ? (
-          <BookGrid books={books} onOpenBook={onOpenBook} onEditBook={setEditing} />
+          <BookGrid
+            books={books}
+            onOpenBook={onOpenBook}
+            onEditBook={setEditing}
+            selected={selecting ? selected : undefined}
+            onSelect={select}
+          />
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
             {!books || !folder ? (
@@ -198,6 +251,18 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
         )}
       </main>
 
+      {selecting && (
+        <SelectionBar
+          selected={selectedShown}
+          shown={books?.length ?? 0}
+          collection={shownCollection}
+          dialog={bulkDialog}
+          onDialog={setBulkDialog}
+          onSelectAll={selectAll}
+          onSelectNone={() => setSelected(new Set())}
+          onDone={stopSelecting}
+        />
+      )}
       {editing && <EditBookDialog bookId={editing} onClose={() => setEditing(null)} />}
       {collectionDialog && (
         <CollectionDialog
@@ -239,12 +304,16 @@ function LibraryToolbar({
   count: shown,
   onSearch,
   onChange,
+  selecting,
+  onSelecting,
 }: {
   view: LibraryView;
   search: string;
   count: number;
   onSearch: (search: string) => void;
   onChange: (change: Partial<LibraryView>) => void;
+  selecting: boolean;
+  onSelecting: () => void;
 }) {
   return (
     <div role="search" className="flex flex-wrap items-center gap-3 px-6 pt-4">
@@ -288,6 +357,9 @@ function LibraryToolbar({
       <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="book-count">
         {count(shown, 'book')}
       </p>
+      <button type="button" aria-pressed={selecting} onClick={onSelecting} className={buttonClass}>
+        Select
+      </button>
     </div>
   );
 }

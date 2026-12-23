@@ -18,10 +18,16 @@ export function BookGrid({
   books,
   onOpenBook,
   onEditBook,
+  selected,
+  onSelect,
 }: {
   books: BookSummary[];
   onOpenBook?: ((bookId: string) => void) | undefined;
   onEditBook?: ((bookId: string) => void) | undefined;
+  /** Set while selecting: a click then selects a book instead of opening it. */
+  selected?: ReadonlySet<string> | undefined;
+  /** A card was clicked while selecting; `range` when Shift was held. */
+  onSelect?: ((index: number, range: boolean) => void) | undefined;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -81,9 +87,19 @@ export function BookGrid({
               transform: `translateY(${row.start - virtualizer.options.scrollMargin}px)`,
             }}
           >
-            {books.slice(row.index * columns, (row.index + 1) * columns).map((book) => (
-              <BookCard key={book.id} book={book} onOpen={onOpenBook} onEdit={onEditBook} />
-            ))}
+            {books.slice(row.index * columns, (row.index + 1) * columns).map((book, i) => {
+              const index = row.index * columns + i;
+              return selected ? (
+                <BookCard
+                  key={book.id}
+                  book={book}
+                  selected={selected.has(book.id)}
+                  onOpen={(_, range) => onSelect?.(index, range)}
+                />
+              ) : (
+                <BookCard key={book.id} book={book} onOpen={onOpenBook} onEdit={onEditBook} />
+              );
+            })}
           </div>
         ))}
       </div>
@@ -93,11 +109,14 @@ export function BookGrid({
 
 function BookCard({
   book,
+  selected,
   onOpen,
   onEdit,
 }: {
   book: BookSummary;
-  onOpen?: ((bookId: string) => void) | undefined;
+  /** Defined while selecting: the card is a toggle button. */
+  selected?: boolean | undefined;
+  onOpen?: ((bookId: string, range: boolean) => void) | undefined;
   onEdit?: ((bookId: string) => void) | undefined;
 }) {
   const titleId = useId();
@@ -105,10 +124,33 @@ function BookCard({
     <article className="group relative">
       <button
         type="button"
-        onClick={() => onOpen?.(book.id)}
+        aria-pressed={selected}
+        onClick={(e) => onOpen?.(book.id, e.shiftKey)}
+        // Shift-click selects a range: don't let it also select the page's text.
+        onMouseDown={(e) => selected !== undefined && e.shiftKey && e.preventDefault()}
         className="flex w-full flex-col gap-2 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-4"
       >
-        <BookCover coverPath={book.coverPath} title={book.title} />
+        <span className="relative block">
+          <BookCover coverPath={book.coverPath} title={book.title} />
+          {selected !== undefined && (
+            <span
+              aria-hidden="true"
+              className={`absolute inset-0 rounded ${
+                selected ? 'bg-stone-900/25 ring-4 ring-stone-900 dark:ring-stone-100' : ''
+              }`}
+            >
+              <span
+                className={`absolute top-1.5 right-1.5 flex size-6 items-center justify-center rounded-full border-2 text-sm font-bold shadow ${
+                  selected
+                    ? 'border-stone-900 bg-stone-900 text-stone-50 dark:border-stone-100 dark:bg-stone-100 dark:text-stone-900'
+                    : 'border-white bg-white/70 text-transparent'
+                }`}
+              >
+                ✓
+              </span>
+            </span>
+          )}
+        </span>
         {book.progressPct > 0 && (
           <div
             role="progressbar"

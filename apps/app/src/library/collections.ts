@@ -3,7 +3,7 @@
  * in it (`collection_books`); a smart one holds whichever books match its rule
  * when it is shown, so it stays current as books are tagged, read or edited.
  */
-import type { Database, SqlValue, Statement } from '@yuga/db';
+import type { Database, SqlValue } from '@yuga/db';
 import { uuidv7 } from './ids.ts';
 
 export type RuleCondition =
@@ -202,24 +202,24 @@ export function createCollections(db: Database) {
       if (!collection) throw new CollectionError('This collection no longer exists.');
       if (collection.rule)
         throw new CollectionError('Books join a smart collection by matching its rule.');
-      const statements: Statement[] = bookIds.map((bookId) =>
+      // One statement for any number of books; the ones added keep their order.
+      const ids = JSON.stringify([...new Set(bookIds)]);
+      await db.batch([
         member
           ? {
               sql: `INSERT OR IGNORE INTO collection_books (collection_id, book_id, position)
-                    VALUES (?, ?, (SELECT coalesce(max(position), -1) + 1 FROM collection_books
-                                   WHERE collection_id = ?))`,
-              params: [collectionId, bookId, collectionId],
+                    SELECT ?, b.id, (SELECT coalesce(max(position), -1) + 1 FROM collection_books
+                                     WHERE collection_id = ?) + j.key
+                    FROM json_each(?) j JOIN books b ON b.id = j.value`,
+              params: [collectionId, collectionId, ids],
             }
           : {
-              sql: 'DELETE FROM collection_books WHERE collection_id = ? AND book_id = ?',
-              params: [collectionId, bookId],
+              sql: `DELETE FROM collection_books
+                    WHERE collection_id = ? AND book_id IN (SELECT value FROM json_each(?))`,
+              params: [collectionId, ids],
             },
-      );
-      statements.push({
-        sql: `UPDATE collections SET updated_at = ${NOW} WHERE id = ?`,
-        params: [collectionId],
-      });
-      await db.batch(statements);
+        { sql: `UPDATE collections SET updated_at = ${NOW} WHERE id = ?`, params: [collectionId] },
+      ]);
     },
   };
 }

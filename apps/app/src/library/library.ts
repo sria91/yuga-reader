@@ -14,6 +14,8 @@ import type {
 import { collectionFilter, createCollections, type Collections } from './collections.ts';
 import { uuidv7 } from './ids.ts';
 
+const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
 /** What a scan of the library folder changed. */
 export interface ScanSummary {
   /** Books new to the library. */
@@ -134,6 +136,16 @@ export interface Library {
   replaceCover(bookId: string, image: Uint8Array): Promise<string>;
   /** Every tag in use, for suggestions. */
   listTags(): Promise<string[]>;
+  /**
+   * Adds a tag to books (`add`) or takes it off them. Tags match case-insensitively;
+   * returns how many books changed.
+   */
+  tagBooks(bookIds: string[], tag: string, add: boolean): Promise<number>;
+  /**
+   * Marks books finished, or unread. Unread forgets the reading position, so the
+   * book opens at its start; finished keeps it.
+   */
+  markBooks(bookIds: string[], status: 'unread' | 'finished'): Promise<void>;
   /** Manual and smart collections, and putting books in manual ones. */
   collections: Collections;
 }
@@ -610,6 +622,61 @@ export function createLibrary(platform: PlatformAdapter): Library {
       const rows = await db.select<{ name: string }>('SELECT name FROM tags');
       return rows.map((r) => r.name).sort(compareText);
     },
+
+    async tagBooks(bookIds, tag, add) {
+      const name = tag.trim().replace(/\s+/g, ' ');
+      if (!name) throw new BookEditError('Type a tag.');
+      // Only books still in the library; one statement for any number of them.
+      const ids = JSON.stringify([...new Set(bookIds)]);
+      const books = `SELECT b.id FROM books b JOIN json_each(?) j ON j.value = b.id
+                     WHERE b.deleted_at IS NULL AND b.missing_at IS NULL`;
+      const tagId = 'SELECT id FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1';
+      const changed = await db.select<{ n: number }>(
+        `SELECT count(*) AS n FROM (${books}) b WHERE ${add ? 'NOT' : ''} EXISTS
+           (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id AND bt.tag_id = (${tagId}))`,
+        [ids, name],
+      );
+      await db.batch([
+        ...(add
+          ? [
+              {
+                sql: `INSERT INTO tags (id, name) SELECT ?, ?
+                      WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name = ? COLLATE NOCASE)`,
+                params: [uuidv7(), name, name],
+              },
+              {
+                sql: `INSERT OR IGNORE INTO book_tags (book_id, tag_id)
+                      SELECT id, (${tagId}) FROM (${books})`,
+                params: [name, ids],
+              },
+            ]
+          : [
+              {
+                sql: `DELETE FROM book_tags WHERE tag_id = (${tagId}) AND book_id IN (${books})`,
+                params: [name, ids],
+              },
+              { sql: 'DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM book_tags)' },
+            ]),
+        ...refreshSearchRows(`SELECT value FROM json_each(?)`, [ids]),
+      ]);
+      return changed[0]?.n ?? 0;
+    },
+
+    async markBooks(bookIds, status) {
+      const ids = JSON.stringify([...new Set(bookIds)]);
+      const books = `SELECT b.id FROM books b JOIN json_each(?) j ON j.value = b.id
+                     WHERE b.deleted_at IS NULL AND b.missing_at IS NULL`;
+      await db.execute(
+        status === 'finished'
+          ? `INSERT INTO reading_state (book_id, progress_pct, status, updated_at)
+             SELECT id, 100, 'finished', ${NOW} FROM (${books}) WHERE true
+             ON CONFLICT (book_id) DO UPDATE SET
+               status = 'finished', updated_at = excluded.updated_at`
+          : `UPDATE reading_state SET cfi = NULL, progress_pct = 0, status = 'unread',
+               updated_at = ${NOW} WHERE book_id IN (${books})`,
+        [ids],
+      );
+    },
   };
 
   async function getBookDetails(bookId: string): Promise<BookDetails | null> {
@@ -654,8 +721,13 @@ export function createLibrary(platform: PlatformAdapter): Library {
 
 /** Rebuilds a book's search row from what the library now says about it. */
 function refreshSearchRow(bookId: string): Statement[] {
+  return refreshSearchRows('?', [bookId]);
+}
+
+/** Rebuilds the search rows of the books `ids` (SQL giving book ids) selects. */
+function refreshSearchRows(ids: string, params: SqlValue[]): Statement[] {
   return [
-    { sql: 'DELETE FROM books_fts WHERE book_id = ?', params: [bookId] },
+    { sql: `DELETE FROM books_fts WHERE book_id IN (${ids})`, params },
     {
       sql: `INSERT INTO books_fts (book_id, title, authors, series, tags, description)
             SELECT b.id, b.title,
@@ -666,8 +738,8 @@ function refreshSearchRow(bookId: string): Statement[] {
               coalesce((SELECT group_concat(t.name, ' ') FROM book_tags bt
                         JOIN tags t ON t.id = bt.tag_id WHERE bt.book_id = b.id), ''),
               coalesce(b.description, '')
-            FROM books b WHERE b.id = ?`,
-      params: [bookId],
+            FROM books b WHERE b.id IN (${ids})`,
+      params,
     },
   ];
 }

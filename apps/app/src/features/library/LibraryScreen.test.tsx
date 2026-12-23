@@ -339,3 +339,116 @@ describe('LibraryScreen', () => {
     });
   });
 });
+
+describe('selecting books', () => {
+  const SHELF = {
+    ...EMMA,
+    dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+  };
+  const card = (title: RegExp) => screen.getByRole('button', { name: title });
+
+  async function shelf() {
+    const platform = await createFakeLibraryPlatform(SHELF, {
+      'a.epub': 'emma',
+      'b.epub': 'pride',
+      'c.epub': 'dune',
+    });
+    const onOpenBook = vi.fn();
+    await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await screen.findByRole('button', { name: /^Dune/ });
+    await userEvent.click(screen.getByRole('button', { name: 'Select' }));
+    const bar = screen.getByRole('region', { name: 'Selected books' });
+    return { platform, onOpenBook, bar, library: createLibrary(platform) };
+  }
+
+  it('selects books with clicks and Shift-click instead of opening them', async () => {
+    const { onOpenBook, bar } = await shelf();
+    expect(screen.queryByRole('button', { name: 'Edit details' })).not.toBeInTheDocument();
+    expect(within(bar).getByRole('button', { name: 'Mark finished' })).toBeDisabled();
+
+    // Newest first: Dune, Pride and Prejudice, Emma.
+    await userEvent.click(card(/^Dune/));
+    expect(card(/^Dune/)).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('1 book selected');
+    const user = userEvent.setup();
+    await user.keyboard('{Shift>}');
+    await user.click(card(/^Emma/));
+    await user.keyboard('{/Shift}');
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('3 books selected');
+    await userEvent.click(card(/^Pride/));
+    expect(card(/^Pride/)).toHaveAttribute('aria-pressed', 'false');
+    expect(onOpenBook).not.toHaveBeenCalled();
+
+    await userEvent.click(within(bar).getByRole('button', { name: 'Select all 3' }));
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('3 books selected');
+    await userEvent.click(within(bar).getByRole('button', { name: 'Select none' }));
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('Select books');
+
+    await userEvent.keyboard('{Control>}a{/Control}');
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('3 books selected');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: 'Selected books' })).not.toBeInTheDocument();
+    await userEvent.click(card(/^Dune/));
+    expect(onOpenBook).toHaveBeenCalled();
+  });
+
+  it('marks the selected books finished and unread', async () => {
+    const { bar } = await shelf();
+    await userEvent.click(card(/^Dune/));
+    await userEvent.click(card(/^Emma/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Mark finished' }));
+    expect(await within(bar).findByText('Marked 2 books finished.')).toBeInTheDocument();
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'Finished');
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+
+    await userEvent.click(within(bar).getByRole('button', { name: 'Mark unread' }));
+    expect(await screen.findByText('No matching books')).toBeInTheDocument();
+  });
+
+  it('tags the selected books and takes the tag off again', async () => {
+    const { bar, library } = await shelf();
+    await userEvent.click(card(/^Dune/));
+    await userEvent.click(card(/^Pride/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Tags…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Tags for 2 books' });
+    await userEvent.type(within(dialog).getByRole('combobox', { name: 'Tag' }), 'Keep');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Add tag' }));
+    expect(await within(bar).findByText('Tagged 2 books “Keep”.')).toBeInTheDocument();
+    expect(await library.listTags()).toEqual(['Keep']);
+
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search library' }), 'keep');
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+
+    await userEvent.click(within(bar).getByRole('button', { name: 'Tags…' }));
+    const again = screen.getByRole('dialog', { name: 'Tags for 2 books' });
+    await userEvent.type(within(again).getByRole('combobox', { name: 'Tag' }), 'keep');
+    await userEvent.click(within(again).getByRole('button', { name: 'Remove tag' }));
+    expect(await within(bar).findByText('Took the tag “keep” off 2 books.')).toBeInTheDocument();
+    expect(await library.listTags()).toEqual([]);
+  });
+
+  it('adds the selected books to a new collection, and takes them out again', async () => {
+    const { bar } = await shelf();
+    await userEvent.click(card(/^Dune/));
+    await userEvent.click(card(/^Emma/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Add to collection…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add 2 books to a collection' });
+    // No manual collection yet: the only choice is a new one.
+    expect(within(dialog).getByRole('combobox', { name: 'Collection' })).toHaveValue('');
+    await userEvent.type(
+      within(dialog).getByRole('textbox', { name: 'Name of the new collection' }),
+      'Weekend',
+    );
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Add' }));
+    expect(await within(bar).findByText('Added 2 books to “Weekend”.')).toBeInTheDocument();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Weekend' }));
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+    // Still selecting, and the selection carries over to what is shown.
+    expect(screen.getByTestId('selected-count')).toHaveTextContent('2 books selected');
+    await userEvent.click(card(/^Emma/));
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from “Weekend”' }));
+    expect(await within(bar).findByText('Took 1 book out of “Weekend”.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('1 book'));
+  });
+});
