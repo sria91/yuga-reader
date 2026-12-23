@@ -7,6 +7,7 @@ import {
   BookUnavailableError,
   createLibrary,
   defaultLibraryView,
+  duplicateKey,
   ftsQuery,
   sortTitle,
   titleFromFileName,
@@ -832,5 +833,129 @@ describe('bulk actions', () => {
     expect(await library.tagBooks(many, 'big', true)).toBe(3);
     await library.markBooks(many, 'finished');
     expect((await library.listBooks({ status: 'finished' })).length).toBe(3);
+  });
+});
+
+describe('archive and remove', () => {
+  const FILES = { 'pride.epub': 'pride', 'emma.epub': 'emma', 'vector.epub': 'svgCover' };
+
+  it('archives books out of the library and its collections, keeping their progress', async () => {
+    const { library, ids } = await scanned(FILES);
+    const pride = ids['pride.epub']!;
+    const shelf = await library.collections.create('Shelf', null);
+    await library.collections.setMembership(shelf.id, [pride, ids['emma.epub']!], true);
+    await library.saveReadingPosition(pride, { cfi: 'epubcfi(/6/4)', fraction: 0.3 });
+
+    await library.archiveBooks([pride], true);
+    expect(await titles(library)).toEqual(['Emma', 'Vector']);
+    expect((await library.listBooks({ collection: shelf.id })).map((b) => b.title)).toEqual([
+      'Emma',
+    ]);
+    expect((await library.listBooks({ search: 'pride' })).length).toBe(0);
+    expect((await library.listBooks({ status: 'archived' })).map((b) => b.title)).toEqual([
+      'Pride and Prejudice',
+    ]);
+    // Still readable, where it left off, and kept through rescans.
+    expect((await library.readBookBytes(pride)).byteLength).toBeGreaterThan(0);
+    expect((await library.getReadingState(pride))!.progressPct).toBe(30);
+    await library.scan();
+    expect((await library.listBooks({ status: 'archived' })).length).toBe(1);
+
+    await library.archiveBooks([pride], false);
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice', 'Vector']);
+    expect((await library.listBooks({ collection: shelf.id })).length).toBe(2);
+  });
+
+  it('removes books without touching their files, and a rescan doesn’t add them back', async () => {
+    const { platform, library, ids } = await scanned(FILES);
+    const emma = ids['emma.epub']!;
+    await library.saveReadingPosition(emma, { cfi: 'epubcfi(/6/2)', fraction: 0.5 });
+    await library.removeBooks([emma], true);
+    expect(await titles(library)).toEqual(['Pride and Prejudice', 'Vector']);
+    expect(await library.getBook(emma)).toBeNull();
+    expect(platform.source.files.has('emma.epub')).toBe(true);
+
+    // Touched and moved while removed: followed, but not reported or listed.
+    platform.source.move('emma.epub', 'Austen/emma.epub');
+    platform.source.put('Austen/emma.epub', 'emma');
+    expect(await library.scan()).toMatchObject({
+      added: 0,
+      removed: 0,
+      restored: 0,
+      unchanged: 2,
+      failed: [],
+      duplicates: [],
+    });
+    expect(await titles(library)).toEqual(['Pride and Prejudice', 'Vector']);
+    expect((await library.listBooks({ status: 'removed' })).map((b) => b.title)).toEqual(['Emma']);
+
+    await library.removeBooks([emma], false);
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice', 'Vector']);
+    expect((await library.getBookDetails(emma))!.filePath).toBe('Austen/emma.epub');
+    expect((await library.getReadingState(emma))!.progressPct).toBe(50);
+  });
+
+  it('lists a removed book only while its file is in the folder', async () => {
+    const { platform, library, ids } = await scanned(FILES);
+    await library.removeBooks([ids['emma.epub']!], true);
+    platform.source.files.delete('emma.epub');
+    expect(await library.scan()).toMatchObject({ removed: 0 });
+    expect(await library.listBooks({ status: 'removed' })).toEqual([]);
+  });
+
+  it('keeps an archived book archived when it is removed and restored', async () => {
+    const { library, ids } = await scanned(FILES);
+    const vector = ids['vector.epub']!;
+    await library.archiveBooks([vector], true);
+    await library.removeBooks([vector], true);
+    expect(await library.listBooks({ status: 'archived' })).toEqual([]);
+    await library.removeBooks([vector], false);
+    expect((await library.listBooks({ status: 'archived' })).length).toBe(1);
+  });
+});
+
+describe('possible duplicates', () => {
+  const author = (name: string) => [{ name, sortName: null, role: 'aut' }];
+  const COPIES = {
+    a: { title: 'The Count of Monte Cristo', authors: author('Alexandre Dumas') },
+    b: { title: 'Count of Monte-Cristo', authors: author('ALEXANDRE DUMAS') },
+    c: { title: 'The Count of Monte Cristo', authors: author('Someone Else') },
+    d: { title: 'Émile', authors: author('Jean-Jacques Rousseau') },
+    e: { title: 'Emile', authors: author('Jean-Jacques Rousseau') },
+    f: { title: 'Candide', authors: author('Voltaire') },
+  };
+
+  it('groups books with the same title and authors, however they are written', async () => {
+    const platform = await createFakeLibraryPlatform(COPIES, {
+      '1.epub': 'a',
+      '2.epub': 'd',
+      '3.epub': 'c',
+      '4.epub': 'b',
+      '5.epub': 'f',
+      '6.epub': 'e',
+    });
+    const library = createLibrary(platform);
+    await library.scan();
+    const shown = await library.listBooks({ status: 'duplicates', sort: 'title' });
+    expect(shown.map((b) => `${b.title} / ${b.authors}`)).toEqual([
+      'The Count of Monte Cristo / Alexandre Dumas',
+      'Count of Monte-Cristo / ALEXANDRE DUMAS',
+      'Emile / Jean-Jacques Rousseau',
+      'Émile / Jean-Jacques Rousseau',
+    ]);
+    // Removing one copy leaves nothing to tidy up.
+    await library.removeBooks([shown[0]!.id, shown[2]!.id], true);
+    expect(await library.listBooks({ status: 'duplicates' })).toEqual([]);
+  });
+
+  it('compares titles and authors loosely, authors in any order', () => {
+    expect(duplicateKey('The Hobbit!', 'J. R. R. Tolkien')).toBe(
+      duplicateKey('hobbit', 'j r r tolkien'),
+    );
+    expect(duplicateKey('Good Omens', 'Terry Pratchett, Neil Gaiman')).toBe(
+      duplicateKey('Good Omens', 'Neil Gaiman, Terry Pratchett'),
+    );
+    expect(duplicateKey('Emma', 'Jane Austen')).not.toBe(duplicateKey('Emma', null));
+    expect(duplicateKey('Emma', 'Jane Austen')).not.toBe(duplicateKey('Emma 2', 'Jane Austen'));
   });
 });

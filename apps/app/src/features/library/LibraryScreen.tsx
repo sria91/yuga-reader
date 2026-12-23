@@ -45,6 +45,12 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
     // Keeps the grid in place while the next results load, instead of flashing "Loading…".
     placeholderData: keepPreviousData,
   });
+  // Under the ['books'] key, so it refreshes whenever the books do.
+  const { data: duplicateCount } = useQuery({
+    queryKey: ['books', 'duplicate-count'],
+    queryFn: async () => (await library.listBooks({ status: 'duplicates' })).length,
+  });
+  const status = view?.status ?? 'all';
   const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all' || !!view?.collection;
   const { data: collections } = useCollections();
   const shownCollection = collections?.find((c) => c.id === view?.collection);
@@ -178,14 +184,21 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
             onChange={changeView}
             selecting={selecting}
             onSelecting={() => (selecting ? stopSelecting() : setSelecting(true))}
+            duplicates={duplicateCount ?? 0}
           />
         )}
 
+        {VIEW_NOTES[status] && books && books.length > 0 && (
+          <p className="px-6 pt-3 text-sm text-stone-600 dark:text-stone-300">
+            {VIEW_NOTES[status]}
+          </p>
+        )}
         {books && books.length > 0 ? (
           <BookGrid
             books={books}
-            onOpenBook={onOpenBook}
-            onEditBook={setEditing}
+            // Removed books aren't opened or edited: restore them first.
+            onOpenBook={status === 'removed' ? undefined : onOpenBook}
+            onEditBook={status === 'removed' ? undefined : setEditing}
             selected={selecting ? selected : undefined}
             onSelect={select}
           />
@@ -223,7 +236,9 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
               </>
             ) : filtered ? (
               <>
-                <p className="text-lg font-medium">No matching books</p>
+                <p className="text-lg font-medium">
+                  {(!search.trim() && EMPTY_VIEWS[status]) || 'No matching books'}
+                </p>
                 <button
                   type="button"
                   onClick={() => {
@@ -255,6 +270,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
         <SelectionBar
           selected={selectedShown}
           shown={books?.length ?? 0}
+          status={status}
           collection={shownCollection}
           dialog={bulkDialog}
           onDialog={setBulkDialog}
@@ -293,6 +309,24 @@ const STATUS_LABELS: Record<BookStatusFilter, string> = {
   unread: 'Unread',
   reading: 'Reading',
   finished: 'Finished',
+  duplicates: 'Possible duplicates',
+  archived: 'Archived',
+  removed: 'Removed',
+};
+
+/** What the views that aren't the library proper show, said above their books. */
+const VIEW_NOTES: Partial<Record<BookStatusFilter, string>> = {
+  duplicates:
+    'Books with the same title and authors. Select the copies you don’t need, then archive or remove them.',
+  archived: 'Archived books are kept out of the library and its collections, with their progress.',
+  removed:
+    'Removed books are ignored by Yuga, though their files stay in the folder. Select books to restore them.',
+};
+
+const EMPTY_VIEWS: Partial<Record<BookStatusFilter, string>> = {
+  duplicates: 'No possible duplicates',
+  archived: 'No archived books',
+  removed: 'No removed books',
 };
 
 const fieldClass =
@@ -306,6 +340,7 @@ function LibraryToolbar({
   onChange,
   selecting,
   onSelecting,
+  duplicates,
 }: {
   view: LibraryView;
   search: string;
@@ -314,6 +349,8 @@ function LibraryToolbar({
   onChange: (change: Partial<LibraryView>) => void;
   selecting: boolean;
   onSelecting: () => void;
+  /** How many books look like duplicates, for the Show menu. */
+  duplicates: number;
 }) {
   return (
     <div role="search" className="flex flex-wrap items-center gap-3 px-6 pt-4">
@@ -347,11 +384,20 @@ function LibraryToolbar({
           onChange={(e) => onChange({ status: e.target.value as BookStatusFilter })}
           className={fieldClass}
         >
-          {Object.entries(STATUS_LABELS).map(([value, label]) => (
+          {(['all', 'unread', 'reading', 'finished'] as const).map((value) => (
             <option key={value} value={value}>
-              {label}
+              {STATUS_LABELS[value]}
             </option>
           ))}
+          <optgroup label="Tidy up">
+            {(['duplicates', 'archived', 'removed'] as const).map((value) => (
+              <option key={value} value={value}>
+                {value === 'duplicates' && duplicates
+                  ? `${STATUS_LABELS[value]} (${duplicates.toLocaleString()})`
+                  : STATUS_LABELS[value]}
+              </option>
+            ))}
+          </optgroup>
         </select>
       </label>
       <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="book-count">

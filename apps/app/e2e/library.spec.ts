@@ -288,6 +288,41 @@ test('picks up a book added to the folder without a rescan, where it can watch',
   await expect(page.getByRole('status')).toContainText('1 book added');
 });
 
+test('a removed book stays out of the library through reloads and rescans until restored', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  await page.getByRole('button', { name: 'Select' }).click();
+  await page.getByRole('button', { name: /^The Synthetic Voyage/ }).click();
+  const bar = page.getByRole('region', { name: 'Selected books' });
+  await bar.getByRole('button', { name: 'Remove from library' }).click();
+  await expect(bar.getByText(/the files stay in the folder/)).toBeVisible();
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await page.reload();
+  if (!folder.remembersAccess) await folder.regainAccess();
+  await expect(page.getByRole('status')).toContainText('up to date', { timeout: 15_000 });
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Removed');
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await expect(page.getByRole('article')).toContainText('The Synthetic Voyage');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page.getByRole('button', { name: 'Select' }).click();
+  await bar.getByRole('button', { name: 'Select all 1' }).click();
+  await bar.getByRole('button', { name: 'Restore' }).click();
+  await expect(page.getByText('No removed books')).toBeVisible();
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('All books');
+  await expect(page.getByRole('article')).toHaveCount(2);
+});
+
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();

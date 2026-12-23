@@ -41,7 +41,12 @@ export class BookUnavailableError extends Error {
 }
 
 export type BookSort = 'added' | 'title' | 'author' | 'recent';
-export type BookStatusFilter = 'all' | 'unread' | 'reading' | 'finished';
+/**
+ * Which books the library shows: by reading status, books that look like
+ * duplicates of one another, or the archived or removed ones (shown nowhere else).
+ */
+export type BookStatusFilter =
+  'all' | 'unread' | 'reading' | 'finished' | 'duplicates' | 'archived' | 'removed';
 
 /** How the library grid is sorted and filtered; kept between visits. */
 export interface LibraryView {
@@ -146,6 +151,16 @@ export interface Library {
    * book opens at its start; finished keeps it.
    */
   markBooks(bookIds: string[], status: 'unread' | 'finished'): Promise<void>;
+  /**
+   * Archives books (they leave the library and its collections, keeping their
+   * progress, for Show: Archived), or brings them back.
+   */
+  archiveBooks(bookIds: string[], archived: boolean): Promise<void>;
+  /**
+   * Removes books from the library (for Show: Removed), or restores them. The
+   * files stay in the folder, untouched; a rescan doesn't add them back.
+   */
+  removeBooks(bookIds: string[], removed: boolean): Promise<void>;
   /** Manual and smart collections, and putting books in manual ones. */
   collections: Collections;
 }
@@ -223,9 +238,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
     const listing = await source.list((found) => onProgress?.({ phase: 'listing', found }));
     const files = [...listing.files].sort((x, y) => compareText(x.path, y.path));
 
+    // Books removed from the library too: their files are still followed, so
+    // a rescan never adds them back and restoring one finds its file.
     const rows = await db.select<BookRow>(
-      `SELECT id, content_hash, file_ref, file_path, file_size, file_mtime, missing_at
-       FROM books WHERE deleted_at IS NULL`,
+      `SELECT id, content_hash, file_ref, file_path, file_size, file_mtime, missing_at, deleted_at
+       FROM books`,
     );
     const present = new Map(
       rows.filter((r) => !r.missing_at && r.file_ref).map((r) => [r.file_ref!, r]),
@@ -356,9 +373,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
         })),
       );
     }
-    summary.removed = gone.length;
-    summary.restored = rows.filter((r) => r.missing_at && claimed.has(r.id)).length;
-    summary.unchanged = claimed.size - summary.added - summary.restored;
+    // Removed books come and go unreported: they are not in the library.
+    const listed = (r: BookRow) => !r.deleted_at;
+    summary.removed = gone.filter(listed).length;
+    summary.restored = rows.filter((r) => listed(r) && r.missing_at && claimed.has(r.id)).length;
+    summary.unchanged = rows.filter((r) => listed(r) && !r.missing_at && claimed.has(r.id)).length;
     return summary;
   }
 
@@ -375,7 +394,12 @@ export function createLibrary(platform: PlatformAdapter): Library {
 
     async listBooks(query = {}) {
       const { sort, status, collection } = normalizeView(query);
-      const where = ['b.deleted_at IS NULL', 'b.missing_at IS NULL'];
+      const where = [
+        status === 'removed' ? 'b.deleted_at IS NOT NULL' : 'b.deleted_at IS NULL',
+        'b.missing_at IS NULL',
+      ];
+      if (status !== 'removed')
+        where.push(status === 'archived' ? 'b.archived_at IS NOT NULL' : 'b.archived_at IS NULL');
       const params: SqlValue[] = [];
       if (collection) {
         const filter = await collectionFilter(db, collection);
@@ -388,7 +412,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
         where.push('b.id IN (SELECT book_id FROM books_fts WHERE books_fts MATCH ?)');
         params.push(match);
       }
-      if (status !== 'all') {
+      if (status === 'unread' || status === 'reading' || status === 'finished') {
         where.push("coalesce(rs.status, 'unread') = ?");
         params.push(status);
       }
@@ -423,7 +447,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
             compareText(x.sort_title, y.sort_title),
         );
       }
-      return rows.map((r) => ({
+      const shown = status === 'duplicates' ? likelyDuplicates(rows) : rows;
+      return shown.map((r) => ({
         id: r.id,
         title: r.title,
         authors: r.authors,
@@ -662,6 +687,24 @@ export function createLibrary(platform: PlatformAdapter): Library {
       return changed[0]?.n ?? 0;
     },
 
+    async archiveBooks(bookIds, archived) {
+      await db.execute(
+        `UPDATE books SET archived_at = ${archived ? NOW : 'NULL'}, updated_at = ${NOW}
+         WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
+           AND (archived_at IS NULL) = ?`,
+        [JSON.stringify(bookIds), archived ? 1 : 0],
+      );
+    },
+
+    async removeBooks(bookIds, removed) {
+      // Restored books come back as they were, archived or not.
+      await db.execute(
+        `UPDATE books SET deleted_at = ${removed ? NOW : 'NULL'}, updated_at = ${NOW}
+         WHERE id IN (SELECT value FROM json_each(?)) AND (deleted_at IS NULL) = ?`,
+        [JSON.stringify(bookIds), removed ? 1 : 0],
+      );
+    },
+
     async markBooks(bookIds, status) {
       const ids = JSON.stringify([...new Set(bookIds)]);
       const books = `SELECT b.id FROM books b JOIN json_each(?) j ON j.value = b.id
@@ -787,7 +830,15 @@ const ORDER_BY: Record<BookSort, string> = {
 };
 
 const SORTS = Object.keys(ORDER_BY) as BookSort[];
-const STATUSES: BookStatusFilter[] = ['all', 'unread', 'reading', 'finished'];
+const STATUSES: BookStatusFilter[] = [
+  'all',
+  'unread',
+  'reading',
+  'finished',
+  'duplicates',
+  'archived',
+  'removed',
+];
 
 /** Any stored or passed value as a valid view; unknown fields fall back to the default. */
 function normalizeView(value: unknown): LibraryView {
@@ -799,6 +850,35 @@ function normalizeView(value: unknown): LibraryView {
       : defaultLibraryView.status,
     collection: typeof v.collection === 'string' && v.collection ? v.collection : null,
   };
+}
+
+/**
+ * What two copies of a book share however they were made: the title without
+ * case, accents, punctuation or a leading English article, and the same set of
+ * authors.
+ */
+export function duplicateKey(title: string, authors: string | null): string {
+  const plain = (text: string) =>
+    text
+      .normalize('NFKD')
+      .replace(/\p{M}/gu, '')
+      .toLocaleLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+  const names = (authors ?? '').split(', ').map(plain).filter(Boolean).sort().join(' & ');
+  return `${plain(title).replace(/^(the|a|an) /, '')}\u0000${names}`;
+}
+
+/** Books whose key another book shares, each group together, in the order given. */
+function likelyDuplicates<T extends { title: string; authors: string | null }>(rows: T[]): T[] {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = duplicateKey(row.title, row.authors);
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  return [...groups.values()].filter((g) => g.length > 1).flat();
 }
 
 /**
@@ -823,6 +903,7 @@ type BookRow = {
   file_size: number;
   file_mtime: number | null;
   missing_at: string | null;
+  deleted_at: string | null;
 };
 
 /** Database writes for one book, waiting to be committed with others. */
@@ -837,7 +918,14 @@ interface PendingWrite {
 const FLUSH_BOOKS = 50;
 const FLUSH_MS = 1000;
 
-const newRow = { file_ref: null, file_path: '', file_size: 0, file_mtime: null, missing_at: null };
+const newRow = {
+  file_ref: null,
+  file_path: '',
+  file_size: 0,
+  file_mtime: null,
+  missing_at: null,
+  deleted_at: null,
+};
 
 const runningScans = new WeakMap<PlatformAdapter, Promise<ScanSummary>>();
 

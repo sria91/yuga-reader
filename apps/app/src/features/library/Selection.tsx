@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useId, useState, type FormEvent, type ReactNode } from 'react';
 import type { Collection } from '../../library/collections.ts';
+import type { BookStatusFilter } from '../../library/library.ts';
 import { useCollections } from '../../library/useCollections.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePanel } from '../reader/usePanel.ts';
@@ -27,6 +28,7 @@ type BulkDialog = 'collection' | 'tags' | null;
 export function SelectionBar({
   selected,
   shown,
+  status,
   collection,
   dialog,
   onDialog,
@@ -36,6 +38,8 @@ export function SelectionBar({
 }: {
   selected: string[];
   shown: number;
+  /** What the library shows: removed books can only be restored. */
+  status: BookStatusFilter;
   /** The collection on screen, if any: its books can be taken out of it. */
   collection: Collection | undefined;
   dialog: BulkDialog;
@@ -49,6 +53,7 @@ export function SelectionBar({
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const none = selected.length === 0;
+  const removedView = status === 'removed';
 
   async function run(action: () => Promise<string>) {
     setBusy(true);
@@ -62,6 +67,17 @@ export function SelectionBar({
       setBusy(false);
     }
   }
+
+  const action = (label: string, act: () => Promise<string>) => (
+    <button
+      type="button"
+      disabled={none || busy}
+      onClick={() => void run(act)}
+      className={barButtonClass}
+    >
+      {label}
+    </button>
+  );
 
   return (
     <>
@@ -84,63 +100,58 @@ export function SelectionBar({
             </button>
           )}
           <span className="hidden h-6 w-px bg-stone-300 sm:block dark:bg-stone-600" />
-          <button
-            type="button"
-            disabled={none || busy}
-            onClick={() => onDialog('collection')}
-            className={barButtonClass}
-          >
-            Add to collection…
-          </button>
-          {collection && !collection.rule && (
-            <button
-              type="button"
-              disabled={none || busy}
-              onClick={() =>
-                void run(async () => {
+          {removedView ? (
+            action('Restore', async () => {
+              await library.removeBooks(selected, false);
+              return `Restored ${books(selected.length)} to the library.`;
+            })
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={none || busy}
+                onClick={() => onDialog('collection')}
+                className={barButtonClass}
+              >
+                Add to collection…
+              </button>
+              {collection &&
+                !collection.rule &&
+                action(`Remove from “${collection.name}”`, async () => {
                   await library.collections.setMembership(collection.id, selected, false);
                   return `Took ${books(selected.length)} out of “${collection.name}”.`;
-                })
-              }
-              className={barButtonClass}
-            >
-              Remove from “{collection.name}”
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={none || busy}
-            onClick={() => onDialog('tags')}
-            className={barButtonClass}
-          >
-            Tags…
-          </button>
-          <button
-            type="button"
-            disabled={none || busy}
-            onClick={() =>
-              void run(async () => {
+                })}
+              <button
+                type="button"
+                disabled={none || busy}
+                onClick={() => onDialog('tags')}
+                className={barButtonClass}
+              >
+                Tags…
+              </button>
+              {action('Mark finished', async () => {
                 await library.markBooks(selected, 'finished');
                 return `Marked ${books(selected.length)} finished.`;
-              })
-            }
-            className={barButtonClass}
-          >
-            Mark finished
-          </button>
-          <button
-            type="button"
-            disabled={none || busy}
-            onClick={() =>
-              void run(async () => {
+              })}
+              {action('Mark unread', async () => {
                 await library.markBooks(selected, 'unread');
                 return `Marked ${books(selected.length)} unread.`;
-              })
-            }
-            className={barButtonClass}
-          >
-            Mark unread
-          </button>
+              })}
+              {status === 'archived'
+                ? action('Unarchive', async () => {
+                    await library.archiveBooks(selected, false);
+                    return `Put ${books(selected.length)} back in the library.`;
+                  })
+                : action('Archive', async () => {
+                    await library.archiveBooks(selected, true);
+                    return `Archived ${books(selected.length)}. Find them under Show: Archived.`;
+                  })}
+              {action('Remove from library', async () => {
+                await library.removeBooks(selected, true);
+                return `Removed ${books(selected.length)} from the library; the files stay in the folder. Find them under Show: Removed.`;
+              })}
+            </>
+          )}
           <button type="button" onClick={onDone} className={`${primaryButtonClass} ml-auto`}>
             Done
           </button>

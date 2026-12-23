@@ -530,3 +530,87 @@ describe('watching the folder', () => {
     expect(screen.queryByText(/Scan failed/)).not.toBeInTheDocument();
   });
 });
+
+describe('archive, remove and duplicates', () => {
+  const SHELF = {
+    ...EMMA,
+    copy: { title: 'emma', authors: [{ name: 'Jane Austen', sortName: null, role: 'aut' }] },
+  };
+
+  async function shelf() {
+    const platform = await createFakeLibraryPlatform(SHELF, {
+      'a.epub': 'emma',
+      'b.epub': 'pride',
+      'c.epub': 'copy',
+    });
+    const onOpenBook = vi.fn();
+    await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await screen.findByRole('button', { name: /^Pride/ });
+    return { platform, onOpenBook };
+  }
+  const show = (label: string) =>
+    userEvent.selectOptions(screen.getByRole('combobox', { name: 'Show' }), label);
+  const selectThe = async (title: RegExp) => {
+    await userEvent.click(screen.getByRole('button', { name: 'Select' }));
+    await userEvent.click(screen.getByRole('button', { name: title }));
+    return screen.getByRole('region', { name: 'Selected books' });
+  };
+
+  it('archives a book and puts it back', async () => {
+    await shelf();
+    const bar = await selectThe(/^Pride/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Archive' }));
+    expect(
+      await within(bar).findByText('Archived 1 book. Find them under Show: Archived.'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+
+    await show('Archived');
+    expect(await screen.findByText(/Archived books are kept out/)).toBeInTheDocument();
+    // Still selected, now that it is shown again.
+    await waitFor(() =>
+      expect(screen.getByTestId('selected-count')).toHaveTextContent('1 book selected'),
+    );
+    await userEvent.click(within(bar).getByRole('button', { name: 'Unarchive' }));
+    expect(await screen.findByText('No archived books')).toBeInTheDocument();
+  });
+
+  it('removes a book, keeps it out of the library, and restores it', async () => {
+    const { platform, onOpenBook } = await shelf();
+    const bar = await selectThe(/^Pride/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
+    expect(await within(bar).findByText(/the files stay in the folder/)).toBeInTheDocument();
+    await userEvent.click(within(bar).getByRole('button', { name: 'Done' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('up to date'));
+    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
+    expect(platform.source.files.has('b.epub')).toBe(true);
+
+    await show('Removed');
+    // Not opened or edited while removed.
+    await userEvent.click(await screen.findByRole('button', { name: /^Pride/ }));
+    expect(onOpenBook).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Edit details' })).not.toBeInTheDocument();
+
+    const again = await selectThe(/^Pride/);
+    expect(within(again).queryByRole('button', { name: 'Tags…' })).not.toBeInTheDocument();
+    await userEvent.click(within(again).getByRole('button', { name: 'Restore' }));
+    expect(await screen.findByText('No removed books')).toBeInTheDocument();
+    await show('All books');
+    expect(await screen.findByRole('button', { name: /^Pride/ })).toBeInTheDocument();
+  });
+
+  it('counts possible duplicates in the Show menu and shows them together', async () => {
+    await shelf();
+    const option = await screen.findByRole('option', { name: 'Possible duplicates (2)' });
+    expect(option).toBeInTheDocument();
+    await show('Possible duplicates (2)');
+    await waitFor(() => expect(screen.getByTestId('book-count')).toHaveTextContent('2 books'));
+    expect(screen.getByText(/Books with the same title and authors/)).toBeInTheDocument();
+
+    const bar = await selectThe(/^emma/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
+    expect(await screen.findByText('No possible duplicates')).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Possible duplicates' })).toBeInTheDocument();
+  });
+});
