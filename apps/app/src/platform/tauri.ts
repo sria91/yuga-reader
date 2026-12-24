@@ -14,9 +14,16 @@ import type {
   PlatformInfo,
 } from './types.ts';
 
+/** `library_inspect`'s result: JSON, so the cover's bytes come as numbers. */
+interface NativeInspection extends BookInspection {
+  cover: { bytes: number[]; thumbnail: boolean } | null;
+}
+
 /**
  * Native implementation: calls the Rust commands in src-tauri/src. Binary
- * payloads go as raw IPC bodies, not JSON arrays.
+ * payloads go as raw IPC bodies, not JSON arrays, except on Android, whose
+ * webview can't give the app a request body: there they cross as JSON, which
+ * is why a scan's books never cross at all (`library_inspect`).
  */
 export function createTauriAdapter(): PlatformAdapter {
   const core: CoreApi = {
@@ -60,6 +67,16 @@ export function createTauriAdapter(): PlatformAdapter {
       return call<FolderListing>('list', { progress });
     },
     read: async (ref) => new Uint8Array(await call<ArrayBuffer>('read', { fileRef: ref })),
+    // The book stays in Rust: only its details and cover come across.
+    async inspect(ref) {
+      const { cover, ...inspection } = await invoke<NativeInspection>('library_inspect', {
+        fileRef: ref,
+      });
+      return {
+        ...inspection,
+        cover: cover && { bytes: new Uint8Array(cover.bytes), thumbnail: cover.thumbnail },
+      };
+    },
     watch(onChange) {
       const changed = new Channel<null>();
       changed.onmessage = () => onChange();

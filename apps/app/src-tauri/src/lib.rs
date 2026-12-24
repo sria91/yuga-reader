@@ -3,6 +3,7 @@ mod db;
 mod durable;
 mod error;
 mod ipc;
+mod scan;
 mod storage;
 
 use serde::Serialize;
@@ -52,6 +53,7 @@ pub fn run() {
             core_cmds::core_inspect,
             core_cmds::core_extract_cover,
             core_cmds::core_thumbnail,
+            scan::library_inspect,
             db::db_select,
             db::db_execute,
             db::db_batch,

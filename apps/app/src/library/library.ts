@@ -8,6 +8,7 @@ import type {
   BookInspection,
   BookMetadata,
   CalibreBook,
+  CoverImage,
   PlatformAdapter,
   SkippedFile,
   SourceFile,
@@ -395,25 +396,21 @@ export function createLibrary(platform: PlatformAdapter): Library {
    */
   async function prepareBook(
     file: SourceFile,
-    bytes: Uint8Array,
     inspection: BookInspection,
+    image: CoverImage | null,
   ): Promise<PendingWrite & { bookId: string }> {
     const { contentHash, metadata } = inspection;
     const bookId = uuidv7();
     const covers: string[] = [];
-    // A broken cover never keeps a book out of the library.
     let coverPath: string | null = null;
-    const cover = metadata.cover && (await core.extractCover(bytes).catch(() => null));
-    if (cover) {
-      // The grid shows a small JPEG. Covers the core cannot decode (e.g. SVG)
-      // are kept as they are, if a browser can show them.
-      const thumb = await core.thumbnail(cover).catch(() => null);
-      const ext = thumb ? 'jpg' : COVER_EXTENSIONS[metadata.cover!.mediaType];
-      if (ext) {
-        coverPath = `covers/${bookId}.${ext}`;
-        await storage.write(coverPath, thumb ?? cover);
-        covers.push(coverPath);
-      }
+    // The grid shows a small JPEG. Covers the core cannot decode (e.g. SVG)
+    // are kept as they are, if a browser can show them.
+    const ext =
+      image && (image.thumbnail ? 'jpg' : COVER_EXTENSIONS[metadata.cover?.mediaType ?? '']);
+    if (image && ext) {
+      coverPath = `covers/${bookId}.${ext}`;
+      await storage.write(coverPath, image.bytes);
+      covers.push(coverPath);
     }
     return {
       bookId,
@@ -431,6 +428,31 @@ export function createLibrary(platform: PlatformAdapter): Library {
         }),
       ],
     };
+  }
+
+  /**
+   * What a scan needs of a book: by the platform, where the file is, if it
+   * can; otherwise read here and handed to the core, which then makes the
+   * cover only if `cover()` is called, for a book new to the library.
+   */
+  async function inspectFile(
+    ref: string,
+  ): Promise<{ inspection: BookInspection; cover: () => Promise<CoverImage | null> }> {
+    if (source.inspect) {
+      const { cover, ...inspection } = await source.inspect(ref);
+      return { inspection, cover: async () => cover };
+    }
+    const bytes = await source.read(ref);
+    const inspection = await core.inspect(bytes);
+    return { inspection, cover: () => coverOf(bytes, inspection.metadata) };
+  }
+
+  /** A broken cover never keeps a book out of the library: null. */
+  async function coverOf(bytes: Uint8Array, metadata: BookMetadata): Promise<CoverImage | null> {
+    const image = metadata.cover && (await core.extractCover(bytes).catch(() => null));
+    if (!image) return null;
+    const thumb = await core.thumbnail(image).catch(() => null);
+    return thumb ? { bytes: thumb, thumbnail: true } : { bytes: image, thumbnail: false };
   }
 
   async function runScan(
@@ -556,8 +578,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
     // One book in memory at a time, plus the next one being read.
     const readAt = (i: number) =>
       i < toRead.length
-        ? source.read(toRead[i]!.ref).then(
-            (bytes) => ({ bytes }),
+        ? inspectFile(toRead[i]!.ref).then(
+            (book) => ({ book }),
             (error: unknown) => ({ error }),
           )
         : null;
@@ -573,7 +595,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
       next = readAt(i + 1);
       try {
         if ('error' in read) throw read.error;
-        const inspection = await core.inspect(read.bytes);
+        const { inspection, cover } = read.book;
         const known = byHash.get(inspection.contentHash);
         if (known && claimed.has(known.id)) {
           summary.duplicates.push(file.path);
@@ -588,7 +610,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
             statements: reattach(file, known.id),
           });
         } else {
-          const write = await prepareBook(file, read.bytes, inspection);
+          const write = await prepareBook(file, inspection, await cover());
           byHash.set(inspection.contentHash, {
             ...newRow,
             id: write.bookId,

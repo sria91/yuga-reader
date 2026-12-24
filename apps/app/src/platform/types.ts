@@ -47,6 +47,21 @@ export interface BookInspection {
   metadata: BookMetadata;
 }
 
+/** A book's cover for the library grid. */
+export interface CoverImage {
+  bytes: Uint8Array;
+  /**
+   * A JPEG thumbnail (`CoreApi.thumbnail`); otherwise the book's own image,
+   * which the core could not decode (an SVG, say), of `metadata.cover`'s type.
+   */
+  thumbnail: boolean;
+}
+
+export interface SourceInspection extends BookInspection {
+  /** Null if the book has none, or its cover can't be read. */
+  cover: CoverImage | null;
+}
+
 /** yuga-core: native over IPC, or compiled to WASM on the web. */
 export interface CoreApi {
   /** Rejects with the parser's message if the bytes are not a readable EPUB. */
@@ -140,6 +155,13 @@ export interface LibrarySource {
   list(onProgress?: (found: number) => void): Promise<FolderListing>;
   /** Rejects if the file is gone or outside the folder. */
   read(ref: string): Promise<Uint8Array>;
+  /**
+   * What a scan needs of a book, worked out where the file is (natively):
+   * `read` and `CoreApi` give the same, but carry the whole book across to
+   * the app, which costs seconds a book through Android's webview. Rejects
+   * as `read` does, or with the parser's message.
+   */
+  inspect?(ref: string): Promise<SourceInspection>;
   /**
    * Calls `onChange` whenever something in the folder may have changed, for as
    * long as the app runs, following the folder when another is picked. A later
