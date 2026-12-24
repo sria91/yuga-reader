@@ -1,3 +1,4 @@
+mod book_protocol;
 mod core_cmds;
 mod db;
 mod durable;
@@ -36,7 +37,8 @@ fn platform_info() -> PlatformInfo {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_library_folder::init());
+        .plugin(tauri_plugin_library_folder::init())
+        .register_asynchronous_uri_scheme_protocol(book_protocol::SCHEME, book_protocol::handle);
     // The library folder picker on desktop (only its Rust API: no webview permissions).
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
