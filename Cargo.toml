@@ -22,18 +22,15 @@ panic = "abort"
 strip = true
 
 # Web build of yuga-core-wasm: wasm-bindgen needs the `target_features` section that `strip` removes.
-# Image decoding/resizing is ~20x slower unoptimised; keep `tauri dev` imports fast.
-[profile.dev.package.image]
+# Debug builds (`tauri dev`, and the debug APK CI builds) scan a library about
+# as fast as release ones. Unoptimised, a scan is several times slower: cover
+# thumbnails, hashing and unzipping, the image crates' generic code too, as it
+# is compiled into yuga-core. Dependencies rarely change, so this costs a
+# slower first build only. Workspace code other than yuga-core stays quick to
+# rebuild and easy to debug.
+[profile.dev.package."*"]
 opt-level = 3
-[profile.dev.package.zune-jpeg]
-opt-level = 3
-[profile.dev.package.png]
-opt-level = 3
-[profile.dev.package.fdeflate]
-opt-level = 3
-[profile.dev.package.image-webp]
-opt-level = 3
-[profile.dev.package.gif]
+[profile.dev.package.yuga-core]
 opt-level = 3
 
 [profile.wasm-release]
