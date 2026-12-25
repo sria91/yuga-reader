@@ -1,0 +1,28 @@
+[package]
+name = "tauri-plugin-text-services"
+description = "The system's dictionary and translator, for text selected in Yuga Reader."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+links = "tauri-plugin-text-services"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+tauri = { version = "2.13.1", default-features = false }
+thiserror = "2.0.21"
+
+# Registering the Swift plugin needs the wry runtime.
+[target.'cfg(target_os = "ios")'.dependencies]
+tauri = { version = "2.13.1", default-features = false, features = ["wry"] }
+
+[build-dependencies]
+tauri-plugin = { version = "2.8.1", features = ["build"] }
+
+# Not `lints.workspace`: that forbids unsafe code outright, and the iOS plugin
+# binding is an `extern` block. Denied here, allowed in `mod mobile` on iOS.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

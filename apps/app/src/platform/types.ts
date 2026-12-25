@@ -215,6 +215,13 @@ export interface PlatformAdapter {
    * mail client natively, in a new tab on the web.
    */
   openExternal(url: string): Promise<void>;
+  /**
+   * Shows the system dictionary's entry for the text, or else opens an online
+   * dictionary with it (see textServices.ts).
+   */
+  lookUp(text: string): Promise<void>;
+  /** Shows the system's translation of the text, or else opens an online translator. */
+  translate(text: string): Promise<void>;
 }
 
 const STORAGE_PATH = /^covers\/(?!\.)[A-Za-z0-9._-]+$/;

@@ -28,7 +28,12 @@ it what an old CFI finds. The plan's risk table lists this anchor drift for Phas
   on every theme, and an underline. The style is stored in `colour` by name, not as a colour
   value, so the colours can change without touching saved highlights.
 - **Selecting text shows a toolbar; nothing is saved until a button is chosen.** Tapping a
-  highlight shows the same toolbar, with its style marked and a Delete button.
+  highlight shows the same toolbar, with its styles marked and a Delete button.
+- **Styles layer.** One passage can have several colours and an underline: each is its own
+  `highlight` row with the same CFI, drawn together as one mark, the colours blending and the
+  underline on top. On a tapped passage each style toggles; Delete removes them all. The
+  notes panel lists the passage once, with its swatches. A note stays with the passage when
+  the style holding it is taken off.
 - **A bookmark is a page's start.** It keeps the CFI where the page begins and how the page
   begins (up to 120 characters) as its label. A page counts as bookmarked when a bookmark
   falls within it, so it stays found after a font or margin change moves where pages break.

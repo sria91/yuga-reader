@@ -4,8 +4,9 @@ import {
   type HighlightStyle,
   type TextSelection,
 } from '@yuga/reader';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { Annotation } from '../../library/annotations.ts';
+import { byPassage } from './passages.ts';
 import { usePanel } from './usePanel.ts';
 
 const STYLE_LABELS: Record<HighlightStyle, string> = {
@@ -63,8 +64,9 @@ export function StyleSwatch({ style }: { style: HighlightStyle }) {
 
 /**
  * The bar by selected text or a tapped highlight: a style for it, a note,
- * copying its text, and for a highlight already made, deleting it. It never
- * takes focus, which would clear the book's selection on some platforms.
+ * copying its text, looking it up or translating it, and for a highlight
+ * already made, deleting it. It never takes focus, which would clear the
+ * book's selection on some platforms.
  */
 export function HighlightToolbar({
   rect,
@@ -73,17 +75,22 @@ export function HighlightToolbar({
   onStyle,
   onNote,
   onCopy,
+  onLookUp,
+  onTranslate,
   onDelete,
   onClose,
 }: {
   rect: TextSelection['rect'];
   /** The reader's size, to keep the bar on screen. */
   bounds: { width: number; height: number };
-  /** The highlight's style, if it is one already. */
-  current: HighlightStyle | null;
+  /** The passage's styles, if it is highlighted already; each one toggles. */
+  current: HighlightStyle[] | null;
   onStyle: (style: HighlightStyle) => void;
   onNote: () => void;
   onCopy: () => void;
+  /** Left out for text too long to look up, or to translate. */
+  onLookUp?: (() => void) | undefined;
+  onTranslate?: (() => void) | undefined;
   onDelete?: () => void;
   onClose: () => void;
 }) {
@@ -97,16 +104,26 @@ export function HighlightToolbar({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // Its size as laid out: on a narrow screen it wraps onto two rows.
+  const bar = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ width: 480, height: 44 });
+  useLayoutEffect(() => {
+    const el = bar.current;
+    if (el && el.offsetWidth > 0) setSize({ width: el.offsetWidth, height: el.offsetHeight });
+  }, [bounds.width, onDelete, onLookUp, onTranslate]);
+
   // Above the text if there is room, else below it; never off either side.
-  const BAR_HEIGHT = 44;
-  const BAR_WIDTH = 360;
-  const above = rect.top - BAR_HEIGHT - 8;
-  const top = above >= 0 ? above : Math.min(rect.top + rect.height + 8, bounds.height - BAR_HEIGHT);
-  const centre = rect.left + rect.width / 2 - BAR_WIDTH / 2;
-  const left = Math.max(8, Math.min(centre, bounds.width - BAR_WIDTH - 8));
+  const above = rect.top - size.height - 8;
+  const top = Math.max(
+    0,
+    above >= 0 ? above : Math.min(rect.top + rect.height + 8, bounds.height - size.height),
+  );
+  const centre = rect.left + rect.width / 2 - size.width / 2;
+  const left = Math.max(8, Math.min(centre, bounds.width - size.width - 8));
 
   return (
     <div
+      ref={bar}
       role="toolbar"
       aria-label={current ? 'Highlight' : 'Selected text'}
       style={{ top, left, maxWidth: `calc(100% - 16px)` }}
@@ -120,7 +137,7 @@ export function HighlightToolbar({
           type="button"
           className={`${toolButton} px-2`}
           aria-label={style === 'underline' ? 'Underline' : `${STYLE_LABELS[style]} highlight`}
-          aria-pressed={current === null ? undefined : current === style}
+          aria-pressed={current === null ? undefined : current.includes(style)}
           onClick={() => onStyle(style)}
         >
           <StyleSwatch style={style} />
@@ -133,6 +150,16 @@ export function HighlightToolbar({
       <button type="button" className={toolButton} onClick={onCopy}>
         Copy
       </button>
+      {onLookUp && (
+        <button type="button" className={toolButton} onClick={onLookUp}>
+          Look up
+        </button>
+      )}
+      {onTranslate && (
+        <button type="button" className={toolButton} onClick={onTranslate}>
+          Translate
+        </button>
+      )}
       {onDelete && (
         <button type="button" className={toolButton} onClick={onDelete}>
           Delete
@@ -245,7 +272,8 @@ export function AnnotationsPanel({
 }: {
   annotations: Annotation[];
   onSelect: (annotation: Annotation) => void;
-  onDelete: (annotation: Annotation) => void;
+  /** A bookmark, or a passage's highlights. */
+  onDelete: (group: Annotation[]) => void;
   onClose: () => void;
 }) {
   const panel = usePanel<HTMLElement>(onClose);
@@ -273,9 +301,11 @@ export function AnnotationsPanel({
           </p>
         ) : (
           <ol className="flex flex-col gap-1">
-            {annotations.map((a) => {
+            {byPassage(annotations).map((group) => {
+              const a = group[0]!;
               const what = a.kind === 'bookmark' ? 'bookmark' : 'highlight';
               const label = a.text || 'Bookmarked page';
+              const notes = group.flatMap((g) => (g.note ? [g.note] : [])).join('\n\n');
               return (
                 <li
                   key={a.id}
@@ -286,19 +316,19 @@ export function AnnotationsPanel({
                     className="flex min-w-0 flex-1 items-start gap-2 px-2 py-2 text-left text-sm"
                     onClick={() => onSelect(a)}
                   >
-                    <span className="mt-0.5 shrink-0">
-                      {a.style ? (
-                        <StyleSwatch style={a.style} />
-                      ) : (
+                    <span className="mt-0.5 flex shrink-0 gap-0.5">
+                      {a.kind === 'bookmark' ? (
                         <BookmarkIcon filled className="h-4 w-4" />
+                      ) : (
+                        group.map((g) => g.style && <StyleSwatch key={g.id} style={g.style} />)
                       )}
                     </span>
                     <span className="min-w-0">
                       <span className="sr-only">{a.kind === 'bookmark' ? 'Bookmark: ' : ''}</span>
                       <span className="line-clamp-3">{label}</span>
-                      {a.note && (
+                      {notes && (
                         <span className="mt-1 line-clamp-3 block text-xs whitespace-pre-line opacity-75">
-                          {a.note}
+                          {notes}
                         </span>
                       )}
                     </span>
@@ -307,7 +337,7 @@ export function AnnotationsPanel({
                     type="button"
                     aria-label={`Delete ${what}: ${label.slice(0, 40)}`}
                     className="shrink-0 rounded px-2 py-2 text-xs opacity-60 hover:bg-current/10 hover:opacity-100"
-                    onClick={() => onDelete(a)}
+                    onClick={() => onDelete(group)}
                   >
                     ✕
                   </button>

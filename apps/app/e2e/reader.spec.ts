@@ -290,6 +290,20 @@ test('highlights selected text, which stays drawn at its text after a reload', a
     'aria-pressed',
     'true',
   );
+  // An underline too: both drawn at the passage, which a tap finds as one.
+  await highlight.getByRole('button', { name: 'Underline' }).click();
+  await expect(highlight).toBeHidden();
+  const layered = async () => {
+    const bar = await tapHighlight();
+    for (const name of ['Blue highlight', 'Underline'])
+      await expect(bar.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+    await expect(bar.getByRole('button', { name: 'Yellow highlight' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    return bar;
+  };
+  await layered();
   await page.keyboard.press('Escape');
 
   await page.getByRole('button', { name: 'Notes' }).click();
@@ -300,11 +314,7 @@ test('highlights selected text, which stays drawn at its text after a reload', a
   await page.reload();
   await folder.regainAccess();
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
-  highlight = await tapHighlight();
-  await expect(highlight.getByRole('button', { name: 'Blue highlight' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
+  highlight = await layered();
   await highlight.getByRole('button', { name: 'Delete' }).click();
   await page.getByRole('button', { name: 'Notes' }).click();
   await expect(page.getByText(/Nothing yet/)).toBeVisible();
@@ -341,4 +351,43 @@ test('search reads chapters as they are shown, without their scripts', async ({
   await input.press('Enter');
   await expect(page.getByRole('status')).toHaveText('No results for “localStorage”');
   expect(await page.title()).not.toContain('PWNED');
+});
+
+test('looks up and translates selected text online on the web', async ({
+  page,
+  context,
+}, testInfo) => {
+  // Never reach the real sites: only the address matters.
+  await context.route(/wiktionary\.org|translate\.google\.com/, (route) =>
+    route.fulfill({ body: 'stub', contentType: 'text/plain' }),
+  );
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const selectWord = () =>
+    book.locator('p', { hasText: 'Paragraph 1 of chapter one' }).evaluate((p) => {
+      const text = p.firstChild!;
+      const range = p.ownerDocument.createRange();
+      range.setStart(text, 0);
+      range.setEnd(text, 'Paragraph'.length);
+      const selection = p.ownerDocument.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      p.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+  const toolbar = page.getByRole('toolbar', { name: 'Selected text' });
+
+  await selectWord();
+  let popup = context.waitForEvent('page');
+  await toolbar.getByRole('button', { name: 'Look up' }).click();
+  const lookUp = new URL((await popup).url());
+  expect(lookUp.hostname).toMatch(/^[a-z]{2,3}\.wiktionary\.org$/);
+  expect(lookUp.searchParams.get('search')).toBe('Paragraph');
+  await expect(toolbar).toBeHidden();
+
+  await selectWord();
+  popup = context.waitForEvent('page');
+  await toolbar.getByRole('button', { name: 'Translate' }).click();
+  const translate = new URL((await popup).url());
+  expect(translate.hostname).toBe('translate.google.com');
+  expect(translate.searchParams.get('text')).toBe('Paragraph');
 });

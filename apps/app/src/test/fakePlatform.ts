@@ -170,11 +170,14 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     storage: ReturnType<typeof memoryStorage>;
     source: ReturnType<typeof memorySource>;
     opened: string[];
+    /** Look up and Translate requests, as `lookUp: text` / `translate: text`. */
+    services: string[];
   }
 > {
   const db = createMemoryDatabase();
   await migrate(db);
   const opened: string[] = [];
+  const services: string[] = [];
   return {
     info: async () => ({ kind: 'desktop', os: 'testos', coreVersion: '0.0.0-test' }),
     core: fakeCore(books),
@@ -184,6 +187,13 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     opened,
     async openExternal(url) {
       opened.push(url);
+    },
+    services,
+    async lookUp(text) {
+      services.push(`lookUp: ${text}`);
+    },
+    async translate(text) {
+      services.push(`translate: ${text}`);
     },
   };
 }

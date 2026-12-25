@@ -13,6 +13,11 @@ import type {
   PlatformAdapter,
   PlatformInfo,
 } from './types.ts';
+import { onlineLookUpUrl, onlineTranslateUrl } from './textServices.ts';
+
+/** Whether the system took the text (tauri-plugin-text-services). */
+const textService = (command: 'look_up' | 'translate', text: string) =>
+  invoke<boolean>(`plugin:text-services|${command}`, { text });
 
 /** `library_inspect`'s result: JSON, so the cover's bytes come as numbers. */
 interface NativeInspection extends BookInspection {
@@ -105,5 +110,12 @@ export function createTauriAdapter(): PlatformAdapter {
     source,
     // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.
     openExternal: (url) => openUrl(url),
+    // The system's own where there is one; else online, in the browser.
+    lookUp: async (text) => {
+      if (!(await textService('look_up', text))) await openUrl(onlineLookUpUrl(text));
+    },
+    translate: async (text) => {
+      if (!(await textService('translate', text))) await openUrl(onlineTranslateUrl(text));
+    },
   };
 }

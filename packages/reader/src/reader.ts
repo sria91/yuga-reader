@@ -6,7 +6,9 @@ import { Overlayer } from '../vendor/foliate-js/overlayer.js';
 import {
   findQuote,
   HIGHLIGHT_COLOURS,
+  HIGHLIGHT_STYLES,
   normalizeText,
+  type HighlightStyle,
   type ReaderAnnotation,
   type TextSelection,
 } from './annotations.ts';
@@ -35,6 +37,23 @@ type Handlers = { [K in keyof ReaderEvents]: Set<ReaderEvents[K]> };
  * Creates a reader inside `container`. One reader shows one book at a time;
  * call `destroy()` before dropping it.
  */
+/**
+ * The highlights of one passage, as one mark: each colour translucent over
+ * the ones before, so they blend, then the underline on top.
+ */
+function drawStyles(rects: DOMRectList, { styles }: { styles: HighlightStyle[] }): SVGElement {
+  const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  for (const style of HIGHLIGHT_STYLES) {
+    if (!styles.includes(style)) continue;
+    g.append(
+      style === 'underline'
+        ? Overlayer.underline(rects, { color: HIGHLIGHT_COLOURS.underline, width: 2 })
+        : Overlayer.highlight(rects, { color: HIGHLIGHT_COLOURS[style] }),
+    );
+  }
+  return g;
+}
+
 export async function createReader(container: HTMLElement): Promise<ReaderController> {
   await import('../vendor/foliate-js/view.js');
   const view = document.createElement('foliate-view') as FoliateView;
@@ -76,9 +95,12 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       });
   });
 
-  // The book's highlights, by id and by CFI (foliate-js keys them by CFI).
+  // The book's highlights, by id and by CFI. foliate-js keys what it draws by
+  // CFI, so the highlights of one CFI are drawn together, as one mark.
   const annotations = new Map<string, ReaderAnnotation>();
-  const idAt = new Map<string, string>();
+  const idsAt = new Map<string, string[]>();
+  const place = (a: ReaderAnnotation) => idsAt.set(a.cfi, [...(idsAt.get(a.cfi) ?? []), a.id]);
+  const at = (cfi: string) => (idsAt.get(cfi) ?? []).flatMap((id) => annotations.get(id) ?? []);
   // Moved once already this session: drawn where they are, never chased again.
   const moved = new Set<string>();
   const sectionOf = (cfi: string) => view.resolveNavigation(cfi)?.index;
@@ -88,8 +110,7 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
   // A chapter has loaded: draw its highlights.
   view.addEventListener('create-overlay', (e) => {
     const { index } = (e as CustomEvent<{ index: number }>).detail;
-    for (const a of annotations.values())
-      if (sectionOf(a.cfi) === index) void draw({ value: a.cfi });
+    for (const cfi of idsAt.keys()) if (sectionOf(cfi) === index) void draw({ value: cfi });
   });
 
   view.addEventListener('draw-annotation', (e) => {
@@ -106,8 +127,8 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
         range?: Range;
       }>
     ).detail;
-    const id = idAt.get(annotation.value);
-    const a = id && annotations.get(id);
+    const group = at(annotation.value);
+    const a = group[0];
     if (!a) return;
     // The CFI finds other text than was highlighted: look for the quote.
     if (
@@ -119,21 +140,19 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       const found = findQuote(doc, a.text);
       const index = sectionOf(a.cfi);
       if (found && index !== undefined) {
-        moved.add(a.id);
         const cfi = view.getCFI(index, found) as Cfi;
-        idAt.delete(a.cfi);
-        annotations.set(a.id, { ...a, cfi });
-        idAt.set(cfi, a.id);
+        idsAt.delete(a.cfi);
+        for (const g of group) {
+          moved.add(g.id);
+          annotations.set(g.id, { ...g, cfi });
+          place({ ...g, cfi });
+        }
         void draw({ value: cfi });
-        for (const h of handlers['annotation-moved']) h(a.id, cfi);
+        for (const g of group) for (const h of handlers['annotation-moved']) h(g.id, cfi);
         return;
       }
     }
-    const underline = a.style === 'underline';
-    paint(underline ? Overlayer.underline : Overlayer.highlight, {
-      color: HIGHLIGHT_COLOURS[a.style],
-      ...(underline && { width: 2 }),
-    });
+    paint(drawStyles, { styles: group.map((g) => g.style) });
   });
 
   // Where a range in a chapter is, relative to the container.
@@ -151,9 +170,10 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
 
   view.addEventListener('show-annotation', (e) => {
     const { value, range } = (e as CustomEvent<{ value: string; range: Range }>).detail;
-    const id = idAt.get(value);
+    const ids = idsAt.get(value);
     const doc = range.startContainer.ownerDocument;
-    if (id && doc) for (const h of handlers['annotation-click']) h(id, onScreen(range, doc));
+    if (ids?.length && doc)
+      for (const h of handlers['annotation-click']) h(ids, onScreen(range, doc));
   });
 
   // The chapter whose text was last selected, to clear it.
@@ -282,16 +302,16 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       applyToRenderer();
     },
     setAnnotations(list) {
-      const before = [...annotations.values()];
+      const before = [...idsAt.keys()];
       annotations.clear();
-      idAt.clear();
+      idsAt.clear();
       for (const a of list) {
         annotations.set(a.id, a);
-        idAt.set(a.cfi, a.id);
+        place(a);
       }
       if (!opened) return;
-      for (const a of before) void draw({ value: a.cfi }, true);
-      for (const a of list) void draw({ value: a.cfi });
+      for (const cfi of before) void draw({ value: cfi }, true);
+      for (const cfi of idsAt.keys()) void draw({ value: cfi });
     },
     async *search(query, options) {
       const run = ++searchRun;

@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "library-folder:default",
+    "text-services:default",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

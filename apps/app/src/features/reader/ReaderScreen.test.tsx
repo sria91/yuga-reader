@@ -327,33 +327,64 @@ describe('annotations in the reader', () => {
     expect(screen.getByText('The heroine')).toBeInTheDocument();
   });
 
-  it('restyles, annotates and deletes a tapped highlight', async () => {
+  it('layers styles on a tapped passage, annotates it and deletes it', async () => {
     const user = userEvent.setup();
     const { library, bookId } = await openReader();
     select('Emma Woodhouse');
     await user.click(screen.getByRole('button', { name: 'Yellow highlight' }));
     await vi.waitFor(() => expect(fake.drawn).toHaveLength(1));
-    const id = fake.drawn[0]!.id;
+    const tap = () =>
+      act(() =>
+        fake.handlers['annotation-click']!(
+          fake.drawn.map((a) => a.id),
+          RECT,
+        ),
+      );
+    const pressed = (toolbar: HTMLElement, name: string) =>
+      within(toolbar).getByRole('button', { name }).getAttribute('aria-pressed');
 
-    act(() => fake.handlers['annotation-click']!(id, RECT));
+    // A colour and an underline more: all three drawn at the passage.
+    tap();
     let toolbar = screen.getByRole('toolbar', { name: 'Highlight' });
-    expect(within(toolbar).getByRole('button', { name: 'Yellow highlight' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    await user.click(within(toolbar).getByRole('button', { name: 'Underline' }));
-    await vi.waitFor(() => expect(fake.drawn[0]?.style).toBe('underline'));
+    expect(pressed(toolbar, 'Yellow highlight')).toBe('true');
+    expect(pressed(toolbar, 'Blue highlight')).toBe('false');
+    await user.click(within(toolbar).getByRole('button', { name: 'Blue highlight' }));
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(2));
+    tap();
+    await user.click(screen.getByRole('button', { name: 'Underline' }));
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(3));
+    expect(new Set(fake.drawn.map((a) => a.cfi))).toEqual(new Set([HIGHLIGHT_CFI]));
+    expect(fake.drawn.map((a) => a.style).sort()).toEqual(['blue', 'underline', 'yellow']);
 
-    act(() => fake.handlers['annotation-click']!(id, RECT));
+    tap();
     await user.click(screen.getByRole('button', { name: 'Note' }));
     const dialog = screen.getByRole('dialog', { name: 'Add a note' });
     await user.type(within(dialog).getByRole('textbox'), 'Handsome, clever and rich');
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
     await vi.waitFor(async () =>
-      expect((await library.annotations.get(id))?.note).toBe('Handsome, clever and rich'),
+      expect((await library.annotations.list(bookId)).some((a) => a.note)).toBe(true),
     );
 
-    act(() => fake.handlers['annotation-click']!(id, RECT));
+    // Taking off the style that holds the note keeps the note on the passage.
+    const holder = (await library.annotations.list(bookId)).find((a) => a.note)!;
+    tap();
+    toolbar = screen.getByRole('toolbar', { name: 'Highlight' });
+    await user.click(
+      within(toolbar).getByRole('button', {
+        name: holder.style === 'underline' ? 'Underline' : /^Yellow/,
+      }),
+    );
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(2));
+    const left = await library.annotations.list(bookId);
+    expect(left.filter((a) => a.note).map((a) => a.note)).toEqual(['Handsome, clever and rich']);
+
+    // One entry in the panel for the passage, with its swatches.
+    await user.click(screen.getByRole('button', { name: 'Notes' }));
+    const panel = screen.getByRole('region', { name: 'Notes and highlights' });
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(1);
+    await user.keyboard('{Escape}');
+
+    tap();
     toolbar = screen.getByRole('toolbar', { name: 'Highlight' });
     await user.click(within(toolbar).getByRole('button', { name: 'Delete' }));
     await vi.waitFor(() => expect(fake.drawn).toEqual([]));
@@ -398,6 +429,36 @@ describe('annotations in the reader', () => {
     act(() => fake.handlers['annotation-moved']!(fake.drawn[0]!.id, moved as never));
     await vi.waitFor(async () =>
       expect((await library.annotations.list(bookId))[0]?.cfi).toBe(moved),
+    );
+  });
+
+  it('looks up and translates selected text with the platform’s services', async () => {
+    const user = userEvent.setup();
+    const { platform } = await openReader();
+    select('rich');
+    await user.click(
+      within(screen.getByRole('toolbar', { name: 'Selected text' })).getByRole('button', {
+        name: 'Look up',
+      }),
+    );
+    expect(screen.queryByRole('toolbar')).toBeNull();
+    select('handsome, clever, and rich');
+    await user.click(screen.getByRole('button', { name: 'Translate' }));
+    expect(platform.services).toEqual(['lookUp: rich', 'translate: handsome, clever, and rich']);
+  });
+
+  it('offers no Look up for a passage, and says if a service fails', async () => {
+    const user = userEvent.setup();
+    const { platform } = await openReader();
+    platform.translate = async () => {
+      throw new Error('No translator');
+    };
+    select('word '.repeat(30));
+    const toolbar = screen.getByRole('toolbar', { name: 'Selected text' });
+    expect(within(toolbar).queryByRole('button', { name: 'Look up' })).toBeNull();
+    await user.click(within(toolbar).getByRole('button', { name: 'Translate' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not translate the text: No translator',
     );
   });
 

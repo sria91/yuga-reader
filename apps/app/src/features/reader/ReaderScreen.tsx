@@ -24,6 +24,14 @@ import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
 
 const SAVE_DELAY_MS = 500;
+/** Longer text is a passage, not a word or phrase to look up. */
+const LOOK_UP_MAX_CHARS = 100;
+/** As MAX_TEXT_CHARS in tauri-plugin-text-services. */
+const TRANSLATE_MAX_CHARS = 5_000;
+const fits = (text: string, max: number) => {
+  const length = text.trim().length;
+  return length > 0 && length <= max;
+};
 
 type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
 
@@ -61,8 +69,9 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const annotationsRef = useRef<Annotation[]>([]);
   // Text selected in the book, or a highlight tapped: the toolbar is for it.
   const [selection, setSelection] = useState<TextSelection | null>(null);
+  // A tapped passage's highlights: one per style it has.
   const [tapped, setTapped] = useState<{
-    annotation: Annotation;
+    group: Annotation[];
     rect: TextSelection['rect'];
   } | null>(null);
   const [noteFor, setNoteFor] = useState<{
@@ -118,10 +127,28 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     closeToolbar();
   };
 
+  /** Look up or Translate, by the system's service or an online one. */
+  const textService = (service: 'lookUp' | 'translate', text: string) => {
+    closeToolbar();
+    setProblem(null);
+    platform[service](text).catch((e: unknown) =>
+      setProblem(
+        `Could not ${service === 'lookUp' ? 'look up' : 'translate'} the text: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      ),
+    );
+  };
+
   const highlightSelection = (style: HighlightStyle, note?: string) => {
     const s = selection;
     if (!s) return Promise.resolve();
     closeToolbar();
+    // This passage has the style already: nothing to add.
+    const same = annotationsRef.current.find(
+      (a) => a.kind === 'highlight' && a.cfi === s.cfi && a.style === style,
+    );
+    if (same && !note) return Promise.resolve();
     return annotate(() =>
       library.annotations.addHighlight(bookId, {
         cfi: s.cfi,
@@ -130,6 +157,32 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         note: note ?? null,
       }),
     );
+  };
+
+  /**
+   * Adds the style to the tapped passage, or takes it off if it has it. The
+   * note stays with the passage while it has any style left.
+   */
+  const toggleStyle = (group: Annotation[], style: HighlightStyle) => {
+    const [first] = group;
+    if (!first) return;
+    const layer = group.find((a) => a.style === style);
+    void annotate(async () => {
+      if (!layer) {
+        await library.annotations.addHighlight(bookId, {
+          cfi: first.cfi,
+          text: first.text,
+          style,
+          note: null,
+        });
+        return;
+      }
+      await library.annotations.remove(layer.id);
+      const rest = group.filter((a) => a !== layer);
+      if (layer.note && rest[0] && !rest.some((a) => a.note)) {
+        await library.annotations.update(rest[0].id, { note: layer.note });
+      }
+    }).catch(() => {});
   };
 
   const runSearch = async (query: string) => {
@@ -243,9 +296,9 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         setSelection(s);
         if (s) setTapped(null);
       });
-      reader.on('annotation-click', (id, rect) => {
-        const annotation = annotationsRef.current.find((a) => a.id === id);
-        if (annotation) setTapped({ annotation, rect });
+      reader.on('annotation-click', (ids, rect) => {
+        const group = annotationsRef.current.filter((a) => ids.includes(a.id));
+        if (group.length) setTapped({ group, rect });
       });
       // The reader found a highlight's text elsewhere: keep where.
       reader.on('annotation-moved', (id, cfi) => {
@@ -427,7 +480,11 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
               setPanel(null);
               void controller.current?.goTo(a.cfi);
             }}
-            onDelete={(a) => void annotate(() => library.annotations.remove(a.id)).catch(() => {})}
+            onDelete={(group) =>
+              void annotate(async () => {
+                for (const a of group) await library.annotations.remove(a.id);
+              }).catch(() => {})
+            }
             onClose={() => setPanel(null)}
           />
         )}
@@ -458,6 +515,16 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
               });
             }}
             onCopy={() => copy(selection.text)}
+            onLookUp={
+              fits(selection.text, LOOK_UP_MAX_CHARS)
+                ? () => textService('lookUp', selection.text)
+                : undefined
+            }
+            onTranslate={
+              fits(selection.text, TRANSLATE_MAX_CHARS)
+                ? () => textService('translate', selection.text)
+                : undefined
+            }
             onClose={closeToolbar}
           />
         )}
@@ -465,14 +532,15 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           <HighlightToolbar
             rect={tapped.rect}
             bounds={bounds}
-            current={tapped.annotation.style}
+            current={tapped.group.flatMap((a) => (a.style ? [a.style] : []))}
             onStyle={(style) => {
-              const { id } = tapped.annotation;
               setTapped(null);
-              void annotate(() => library.annotations.update(id, { style })).catch(() => {});
+              toggleStyle(tapped.group, style);
             }}
             onNote={() => {
-              const { id, text, note } = tapped.annotation;
+              // The passage's note is on one of its highlights.
+              const holder = tapped.group.find((a) => a.note) ?? tapped.group[0]!;
+              const { id, text, note } = holder;
               setTapped(null);
               setNoteFor({
                 quote: text,
@@ -480,11 +548,23 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
                 save: (n) => annotate(() => library.annotations.update(id, { note: n })),
               });
             }}
-            onCopy={() => copy(tapped.annotation.text)}
+            onCopy={() => copy(tapped.group[0]!.text)}
+            onLookUp={
+              fits(tapped.group[0]!.text, LOOK_UP_MAX_CHARS)
+                ? () => textService('lookUp', tapped.group[0]!.text)
+                : undefined
+            }
+            onTranslate={
+              fits(tapped.group[0]!.text, TRANSLATE_MAX_CHARS)
+                ? () => textService('translate', tapped.group[0]!.text)
+                : undefined
+            }
             onDelete={() => {
-              const { id } = tapped.annotation;
+              const ids = tapped.group.map((a) => a.id);
               setTapped(null);
-              void annotate(() => library.annotations.remove(id)).catch(() => {});
+              void annotate(async () => {
+                for (const id of ids) await library.annotations.remove(id);
+              }).catch(() => {});
             }}
             onClose={() => setTapped(null)}
           />

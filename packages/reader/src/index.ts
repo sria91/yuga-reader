@@ -96,8 +96,12 @@ export interface ReaderEvents {
   'external-link': (url: string) => void;
   /** Text was selected in the book, or the selection was cleared (null). */
   selection: (selection: TextSelection | null) => void;
-  /** A highlight was tapped: its id, and where it is on screen (as a selection's `rect`). */
-  'annotation-click': (id: string, rect: TextSelection['rect']) => void;
+  /**
+   * A highlight was tapped: the ids of every highlight of that passage (one
+   * passage can have several colours and an underline), and where it is on
+   * screen (as a selection's `rect`).
+   */
+  'annotation-click': (ids: string[], rect: TextSelection['rect']) => void;
   /**
    * A highlight's CFI no longer found its text, which the reader found again
    * elsewhere in the chapter: its new CFI, to keep.
