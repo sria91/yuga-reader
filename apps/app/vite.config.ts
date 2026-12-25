@@ -1,17 +1,40 @@
 /// <reference types="vitest/config" />
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
-import { defineConfig } from 'vite';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 // Set by `tauri ios dev` / `tauri android dev` so devices can reach the dev server.
 const host = process.env.TAURI_DEV_HOST;
 const isTauri = Boolean(process.env.TAURI_ENV_PLATFORM);
 
+/** An icon in public/ with its content hash added: browsers, Safari above all,
+ * keep a site's icon by URL and seldom fetch it again, so a changed icon needs
+ * a changed URL to show. */
+function versioned(file: string): string {
+  const bytes = readFileSync(new URL(`./public/${file}`, import.meta.url));
+  return `${file}?v=${createHash('sha256').update(bytes).digest('hex').slice(0, 8)}`;
+}
+
+/** Adds the content hash to the icons index.html links. */
+function versionedIcons(): Plugin {
+  return {
+    name: 'yuga:versioned-icons',
+    transformIndexHtml: (html) =>
+      html.replace(
+        /(<link rel="(?:icon|apple-touch-icon)"[^>]*href=")\/([^"?]+)"/g,
+        (_, start: string, file: string) => `${start}/${versioned(file)}"`,
+      ),
+  };
+}
+
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    versionedIcons(),
     // The service worker is only for the web build; Tauri serves assets itself.
     !isTauri &&
       VitePWA({
@@ -23,7 +46,18 @@ export default defineConfig({
           theme_color: '#1c1917',
           background_color: '#fafaf9',
           display: 'standalone',
-          icons: [{ src: 'icon.svg', sizes: 'any', type: 'image/svg+xml' }],
+          // Drawn by icon/generate.mjs, like every other platform's icons.
+          icons: [
+            { src: versioned('yuga-icon.svg'), sizes: 'any', type: 'image/svg+xml' },
+            { src: versioned('yuga-icon-192.png'), sizes: '192x192', type: 'image/png' },
+            { src: versioned('yuga-icon-512.png'), sizes: '512x512', type: 'image/png' },
+            {
+              src: versioned('yuga-icon-maskable-512.png'),
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ],
         },
       }),
   ],

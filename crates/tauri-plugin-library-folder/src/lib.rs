@@ -34,9 +34,9 @@ pub mod walk;
 pub mod watch;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use desktop::LibraryFolder;
+pub use desktop::LibraryFolder;
 #[cfg(any(target_os = "android", target_os = "ios"))]
-use mobile::LibraryFolder;
+pub use mobile::LibraryFolder;
 
 /// Larger files are skipped by the scan rather than read into memory.
 pub const MAX_BOOK_BYTES: u64 = 512 * 1024 * 1024;

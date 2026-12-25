@@ -13,7 +13,8 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "test:perf": "playwright test e2e/perf --project=chromium",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "icons": "node icon/generate.mjs"
   },
   "dependencies": {
     "@journeyapps/wa-sqlite": "^1.7.2",

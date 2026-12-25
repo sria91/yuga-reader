@@ -309,6 +309,46 @@ describe('library', () => {
     expect((await library.readCover(book!.coverPath!))?.type).toBe('image/svg+xml');
   });
 
+  it('takes a source’s own inspections, never reading the books itself', async () => {
+    const files = {
+      'a.epub': 'pride',
+      'e.epub': 'emma',
+      'v.epub': 'svgCover',
+      'o.epub': 'oddCover',
+      'bad.epub': 'not a book',
+    };
+    // How the native apps scan: the source reads, parses and thumbnails each
+    // book where it is, as library_inspect does.
+    const native = await createFakeLibraryPlatform(BOOKS, files);
+    const { source, core } = native;
+    const inspected: string[] = [];
+    Object.assign(source, {
+      async inspect(ref: string) {
+        inspected.push(ref);
+        const bytes = source.files.get(ref)!.bytes;
+        const inspection = await core.inspect(bytes);
+        const image = inspection.metadata.cover && (await core.extractCover(bytes));
+        const thumb = image && (await core.thumbnail(image).catch(() => null));
+        const cover =
+          image && (thumb ? { bytes: thumb, thumbnail: true } : { bytes: image, thumbnail: false });
+        return { ...inspection, cover };
+      },
+    });
+    const nativeLibrary = createLibrary(native);
+    const nativeSummary = await nativeLibrary.scan();
+    const { library, summary } = await scanned(files);
+
+    expect(source.reads).toEqual([]);
+    expect(inspected.sort()).toEqual(Object.keys(files).sort());
+    expect(nativeSummary).toEqual(summary);
+    const shown = async (l: Library) =>
+      (await l.listBooks())
+        .map((b) => ({ title: b.title, authors: b.authors, cover: b.coverPath?.split('.').pop() }))
+        .sort((x, y) => x.title.localeCompare(y.title));
+    expect(await shown(nativeLibrary)).toEqual(await shown(library));
+    expect(nativeSummary.failed.map((f) => f.path)).toEqual(['bad.epub']);
+  });
+
   it('adds a book without a cover it can neither thumbnail nor show', async () => {
     const { platform, library } = await scanned({ 'o.epub': 'oddCover' });
     expect((await library.listBooks())[0]!.coverPath).toBeNull();

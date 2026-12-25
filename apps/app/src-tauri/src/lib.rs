@@ -1,8 +1,10 @@
+mod book_protocol;
 mod core_cmds;
 mod db;
 mod durable;
 mod error;
 mod ipc;
+mod scan;
 mod storage;
 
 use serde::Serialize;
@@ -35,7 +37,8 @@ fn platform_info() -> PlatformInfo {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_library_folder::init());
+        .plugin(tauri_plugin_library_folder::init())
+        .register_asynchronous_uri_scheme_protocol(book_protocol::SCHEME, book_protocol::handle);
     // The library folder picker on desktop (only its Rust API: no webview permissions).
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
@@ -52,6 +55,7 @@ pub fn run() {
             core_cmds::core_inspect,
             core_cmds::core_extract_cover,
             core_cmds::core_thumbnail,
+            scan::library_inspect,
             db::db_select,
             db::db_execute,
             db::db_batch,

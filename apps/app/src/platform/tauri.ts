@@ -1,4 +1,4 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type { Database, Row, SqlValue, Statement } from '@yuga/db';
 import type {
@@ -14,9 +14,17 @@ import type {
   PlatformInfo,
 } from './types.ts';
 
+/** `library_inspect`'s result: JSON, so the cover's bytes come as numbers. */
+interface NativeInspection extends BookInspection {
+  cover: { bytes: number[]; thumbnail: boolean } | null;
+}
+
 /**
  * Native implementation: calls the Rust commands in src-tauri/src. Binary
- * payloads go as raw IPC bodies, not JSON arrays.
+ * payloads go as raw IPC bodies, not JSON arrays, except on Android, whose
+ * webview can't give the app a request body: there they cross as JSON, which
+ * is why a scan's books never cross at all (`library_inspect`) and a book
+ * opened to read comes by URL (`read`).
  */
 export function createTauriAdapter(): PlatformAdapter {
   const core: CoreApi = {
@@ -59,7 +67,24 @@ export function createTauriAdapter(): PlatformAdapter {
       if (onProgress) progress.onmessage = onProgress;
       return call<FolderListing>('list', { progress });
     },
-    read: async (ref) => new Uint8Array(await call<ArrayBuffer>('read', { fileRef: ref })),
+    // A GET of the app's yuga-book scheme (src-tauri/src/book_protocol.rs):
+    // Android's webview gives command results as JSON, a number a byte, but
+    // a URL's response as it is.
+    async read(ref) {
+      const response = await fetch(convertFileSrc(ref, 'yuga-book'));
+      if (!response.ok) throw new Error(await response.text());
+      return new Uint8Array(await response.arrayBuffer());
+    },
+    // The book stays in Rust: only its details and cover come across.
+    async inspect(ref) {
+      const { cover, ...inspection } = await invoke<NativeInspection>('library_inspect', {
+        fileRef: ref,
+      });
+      return {
+        ...inspection,
+        cover: cover && { bytes: new Uint8Array(cover.bytes), thumbnail: cover.thumbnail },
+      };
+    },
     watch(onChange) {
       const changed = new Channel<null>();
       changed.onmessage = () => onChange();

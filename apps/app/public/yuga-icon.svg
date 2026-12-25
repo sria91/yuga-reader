@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+  <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#292524"/><stop offset="1" stop-color="#1c1917"/>
+  </linearGradient>
+  <radialGradient id="sun" cx="0.5" cy="0.4" r="0.6">
+    <stop offset="0" stop-color="#fcd34d"/><stop offset="1" stop-color="#f59e0b"/>
+  </radialGradient>
+  <filter id="blur" x="-10%" y="-10%" width="120%" height="120%">
+    <feGaussianBlur stdDeviation="14"/>
+  </filter>
+</defs>
+<rect width="1024" height="1024" rx="230" fill="url(#tile)"/>
+<g>
+  <path d="M484 576 H540 V822 L512 792 L484 822 Z" fill="#d97706"/>
+  <circle cx="512" cy="330" r="100" fill="url(#sun)"/>
+  <path d="M512 616 C452 496 352 396 226 348 L282 252 C392 294 476 386 512 496 Z" fill="#fafaf9"/>
+  <path d="M512 616 C572 496 672 396 798 348 L742 252 C632 294 548 386 512 496 Z" fill="#e7e5e4"/>
+  <g fill="none" stroke="#a8a29e" stroke-width="7" stroke-linecap="round">
+    <path d="M512 576 C460 476 372 394 244 318"/><path d="M512 538 C468 446 384 362 262 286"/><path d="M512 576 C564 476 652 394 780 318"/><path d="M512 538 C556 446 640 362 762 286"/>
+  </g>
+</g>
+</svg>
