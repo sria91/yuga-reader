@@ -6,6 +6,7 @@ import type {
   ReaderEvents,
   RelocateEvent,
   SearchUpdate,
+  SpeechBlock,
 } from '@yuga/reader';
 import { defaultReaderSettings } from '@yuga/reader';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,6 +32,11 @@ const fake = vi.hoisted(() => ({
   searchUpdates: [] as SearchUpdate[],
   searched: [] as string[],
   searchCleared: 0,
+  /** The book read aloud, a block at a time; where it is; marks shown. */
+  book: [] as SpeechBlock[],
+  at: -1,
+  marks: [] as string[],
+  speechStopped: 0,
 }));
 
 vi.mock('@yuga/reader', async (importOriginal) => ({
@@ -62,6 +68,14 @@ vi.mock('@yuga/reader', async (importOriginal) => ({
       yield* fake.searchUpdates;
     },
     clearSearch: () => void fake.searchCleared++,
+    speech: {
+      start: async () => fake.book[(fake.at = 0)] ?? null,
+      resume: async () => fake.book[fake.at] ?? null,
+      next: async () => fake.book[++fake.at] ?? null,
+      prev: async () => fake.book[(fake.at = Math.max(0, fake.at - 1))] ?? null,
+      mark: (name) => void fake.marks.push(name),
+      stop: () => void fake.speechStopped++,
+    },
     on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]) {
       fake.handlers[event] = handler;
       if (event === 'relocate') fake.relocate = handler as (e: RelocateEvent) => void;
@@ -578,5 +592,105 @@ describe('search in the reader', () => {
     expect(screen.queryByRole('searchbox')).toBeNull();
     await user.keyboard('{Meta>}f{/Meta}');
     expect(screen.getByRole('searchbox')).toBeInTheDocument();
+  });
+});
+
+describe('reading aloud', () => {
+  const block = (lang: string, ...sentences: string[]): SpeechBlock => ({
+    lang,
+    segments: sentences.map((text, i) => ({ mark: String(i), text })),
+  });
+
+  beforeEach(() => {
+    fake.opened = [];
+    fake.handlers = {};
+    fake.book = [block('en', 'Emma Woodhouse.', 'Handsome.'), block('en', 'She was rich.')];
+    fake.at = -1;
+    fake.marks = [];
+    fake.speechStopped = 0;
+  });
+
+  const startReading = async () => {
+    const user = userEvent.setup();
+    const env = await openReader();
+    const button = screen.getByRole('button', { name: 'Read aloud' });
+    await vi.waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    return { user, ...env, button };
+  };
+
+  it('reads sentence by sentence, marking each, on through the book', async () => {
+    const { platform, button } = await startReading();
+    const speech = platform.speech;
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    await vi.waitFor(() => expect(speech.spoken.map((s) => s.text)).toEqual(['Emma Woodhouse.']));
+    expect(speech.spoken[0]).toMatchObject({ lang: 'en', rate: 1 });
+    expect(fake.marks).toEqual(['0']);
+    act(() => speech.finish());
+    await vi.waitFor(() => expect(speech.spoken).toHaveLength(2));
+    act(() => speech.finish());
+    await vi.waitFor(() => expect(speech.spoken.at(-1)?.text).toBe('She was rich.'));
+    expect(fake.marks).toEqual(['0', '1', '0']);
+
+    // The end of the book: it stops, and the highlight goes.
+    act(() => speech.finish());
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('toolbar', { name: 'Read aloud' })).toBeNull(),
+    );
+    expect(button).toHaveAttribute('aria-pressed', 'false');
+    expect(fake.speechStopped).toBe(1);
+  });
+
+  it('pauses and resumes in the sentence, skips paragraphs and stops', async () => {
+    const { user, platform } = await startReading();
+    const speech = platform.speech;
+    const bar = await screen.findByRole('toolbar', { name: 'Read aloud' });
+    await vi.waitFor(() => expect(speech.speaking).toBe(true));
+
+    await user.click(within(bar).getByRole('button', { name: 'Pause' }));
+    expect(speech.speaking).toBe(false);
+    await user.click(within(bar).getByRole('button', { name: 'Resume' }));
+    await vi.waitFor(() =>
+      expect(speech.spoken.map((s) => s.text)).toEqual(['Emma Woodhouse.', 'Emma Woodhouse.']),
+    );
+
+    await user.click(within(bar).getByRole('button', { name: 'Next paragraph' }));
+    await vi.waitFor(() => expect(speech.spoken.at(-1)?.text).toBe('She was rich.'));
+
+    await user.click(within(bar).getByRole('button', { name: 'Stop reading aloud' }));
+    expect(screen.queryByRole('toolbar', { name: 'Read aloud' })).toBeNull();
+    expect(speech.speaking).toBe(false);
+    expect(fake.speechStopped).toBeGreaterThan(0);
+  });
+
+  it('changes speed from the next sentence, and keeps it', async () => {
+    const { user, platform, library } = await startReading();
+    const speech = platform.speech;
+    await vi.waitFor(() => expect(speech.speaking).toBe(true));
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Speed' }), '1.5');
+    act(() => speech.finish());
+    await vi.waitFor(() => expect(speech.spoken[1]).toMatchObject({ rate: 1.5 }));
+    await vi.waitFor(async () => expect((await library.getReaderSettings()).speechRate).toBe(1.5));
+  });
+
+  it('says so, and stops, if the voice fails', async () => {
+    const { platform } = await startReading();
+    platform.speech.speak = async () => {
+      throw new Error('No voice');
+    };
+    act(() => platform.speech.finish());
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not read aloud: No voice');
+    expect(screen.queryByRole('toolbar', { name: 'Read aloud' })).toBeNull();
+  });
+
+  it('offers no Read aloud where nothing can speak', async () => {
+    const env = await setup();
+    env.platform.speech = null as never;
+    await renderWithProviders(
+      <ReaderScreen bookId={env.bookId} onClose={() => {}} />,
+      env.platform,
+    );
+    await screen.findByRole('button', { name: 'Notes' });
+    expect(screen.queryByRole('button', { name: 'Read aloud' })).toBeNull();
   });
 });

@@ -2,6 +2,7 @@ import type { Database, Row, SqlValue } from '@yuga/db';
 import type { BookStorage, CoreApi, PlatformAdapter } from '../types.ts';
 import { createWebLibrarySource } from './folder.ts';
 import { onlineLookUpUrl, onlineTranslateUrl } from '../textServices.ts';
+import { webSpeechEngine } from '../webSpeech.ts';
 import type { WorkerReply, WorkerRequest } from './protocol.ts';
 
 /**
@@ -63,6 +64,7 @@ export function createWebAdapter(): PlatformAdapter {
     async translate(text) {
       window.open(onlineTranslateUrl(text), '_blank', 'noopener,noreferrer');
     },
+    speech: webSpeechEngine(),
   };
 }
 

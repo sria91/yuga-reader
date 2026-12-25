@@ -391,3 +391,68 @@ test('looks up and translates selected text online on the web', async ({
   expect(translate.hostname).toBe('translate.google.com');
   expect(translate.searchParams.get('text')).toBe('Paragraph');
 });
+
+test('reads aloud sentence by sentence, turning pages and chapters to follow', async ({
+  page,
+}, testInfo) => {
+  // A voice that says each sentence at once, keeping what it said.
+  await page.addInitScript(() => {
+    type Utterance = { text: string; onend?: () => void; onerror?: (e: { error: string }) => void };
+    const said: string[] = [];
+    let speaking: Utterance | null = null;
+    Object.assign(window, {
+      __said: said,
+      SpeechSynthesisUtterance: class {
+        lang = '';
+        rate = 1;
+        voice = null;
+        onend?: () => void;
+        onerror?: (e: { error: string }) => void;
+        constructor(public text: string) {}
+      },
+    });
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [],
+        speak(u: Utterance) {
+          said.push(u.text);
+          speaking = u;
+          setTimeout(() => {
+            if (speaking !== u) return;
+            speaking = null;
+            u.onend?.();
+          }, 5);
+        },
+        cancel() {
+          const u = speaking;
+          speaking = null;
+          u?.onerror?.({ error: 'canceled' });
+        },
+      },
+    });
+  });
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const said = () => page.evaluate(() => (window as unknown as { __said: string[] }).__said);
+
+  await page.getByRole('button', { name: 'Read aloud' }).click();
+  await expect
+    .poll(async () => (await said()).slice(0, 3))
+    .toEqual([
+      'Chapter One',
+      'Paragraph 1 of chapter one.',
+      'The ship sailed on through calm and synthetic seas.',
+    ]);
+  // On through the pages and into the next chapter, which it turns to.
+  await expect
+    .poll(async () => (await said()).includes('Paragraph 1 of chapter two.'), {
+      timeout: 20_000,
+    })
+    .toBe(true);
+  await expect(footer(page)).toContainText('Chapter Two');
+  // To the end of the book, where it stops.
+  await expect(page.getByRole('toolbar', { name: 'Read aloud' })).toBeHidden({ timeout: 20_000 });
+  const all = await said();
+  expect(all.filter((s) => s.startsWith('Paragraph'))).toHaveLength(40);
+  expect(all.at(-2)).toBe('Paragraph 20 of chapter two.');
+});

@@ -135,7 +135,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 - Highlights (four colours and an underline) with notes, bookmarks; annotation side panel; jump to annotation (ADR-0007).
 - In-book full-text search (⌘/Ctrl+F): matches outlined in the book and listed by chapter, searched in chapters as displayed (sanitised), so results land on the shown text.
 - Look up and Translate on selected text: the system's dictionary and translator where there is one, else online ones (ADR-0008).
-- Text-to-speech (Web Speech API; native plugin on mobile if quality requires).
+- Text-to-speech: reads aloud a sentence at a time, highlighting each and following it through pages and chapters; the webview's speech, or Android's engine natively (ADR-0009).
 - Export annotations (Markdown, JSON); reading statistics.
 
 **Exit:** Annotations survive book re-import (matched by content hash) and render at correct ranges across all platforms.

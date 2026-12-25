@@ -37,6 +37,22 @@ export interface FoliateRenderer extends HTMLElement {
   setStyles?(css: string | [string, string]): void;
   next(): Promise<void>;
   prev(): Promise<void>;
+  nextSection(): Promise<void>;
+  prevSection(): Promise<void>;
+  /** `select` selects the range, too. */
+  scrollToAnchor(anchor: Range, select?: boolean): Promise<void>;
+  getContents(): { index: number; doc: Document }[];
+}
+
+/** foliate-js's reading aloud (tts.js): a section's blocks, as SSML. Undefined past either end. */
+export interface FoliateTTS {
+  doc: Document;
+  start(): string | undefined;
+  resume(): string | undefined;
+  next(paused?: boolean): string | undefined;
+  prev(paused?: boolean): string | undefined;
+  from(range: Range): string | undefined;
+  setMark(mark: string): void;
 }
 
 export interface FoliateView extends HTMLElement {
@@ -74,4 +90,7 @@ export interface FoliateView extends HTMLElement {
     | 'done'
   >;
   clearSearch(): void;
+  /** Sets up `tts` for the section shown; `highlight` is given each sentence as it is marked. */
+  initTTS(granularity: 'word' | 'sentence', highlight: (range: Range) => void): Promise<void>;
+  tts?: FoliateTTS;
 }

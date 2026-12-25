@@ -15,6 +15,7 @@ describe('normalizeSettings', () => {
       fontScale: 140,
       lineHeight: 1.8,
       marginPct: 10,
+      speechRate: 1.5,
     };
     expect(normalizeSettings(s)).toEqual(s);
   });
@@ -37,6 +38,8 @@ describe('normalizeSettings', () => {
       marginPct: 8,
     });
     expect(normalizeSettings({ lineHeight: 1.6300001 }).lineHeight).toBe(1.6);
+    expect(normalizeSettings({ speechRate: 9 }).speechRate).toBe(2);
+    expect(normalizeSettings({ speechRate: 1.1 }).speechRate).toBe(1);
     expect(normalizeSettings({ fontScale: Number.NaN, marginPct: '12' })).toMatchObject({
       fontScale: defaultReaderSettings.fontScale,
       marginPct: defaultReaderSettings.marginPct,

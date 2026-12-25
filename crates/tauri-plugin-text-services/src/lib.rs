@@ -9,6 +9,9 @@
 //! - Android: a dictionary app among those that take selected text
 //!   (`PROCESS_TEXT`) for Look up, and a translator app for Translate.
 //! - Windows and Linux: neither.
+//!
+//! `speak` and `stop_speaking` read text aloud with Android's speech engine,
+//! whose webview has no Web Speech API. Elsewhere the app uses the webview's.
 
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Runtime};
@@ -66,6 +69,34 @@ async fn look_up<R: Runtime>(
     state.look_up(checked(&text)?)
 }
 
+/// Speaks the text; answers once it has been spoken (true) or was stopped (false).
+#[tauri::command]
+async fn speak<R: Runtime>(
+    _app: AppHandle<R>,
+    state: tauri::State<'_, TextServices<R>>,
+    text: String,
+    lang: Option<String>,
+    rate: f64,
+) -> Result<bool> {
+    checked(&text)?;
+    if !(0.25..=4.0).contains(&rate) {
+        return Err(Error::Platform(format!("Not a speech rate: {rate}")));
+    }
+    // It waits as long as the speech lasts: not on the async runtime's threads.
+    let services = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || services.speak(text.trim(), lang.as_deref(), rate))
+        .await
+        .map_err(|e| Error::Platform(e.to_string()))?
+}
+
+#[tauri::command]
+async fn stop_speaking<R: Runtime>(
+    _app: AppHandle<R>,
+    state: tauri::State<'_, TextServices<R>>,
+) -> Result<()> {
+    state.stop_speaking()
+}
+
 #[tauri::command]
 async fn translate<R: Runtime>(
     _app: AppHandle<R>,
@@ -77,7 +108,12 @@ async fn translate<R: Runtime>(
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::<R>::new("text-services")
-        .invoke_handler(tauri::generate_handler![look_up, translate])
+        .invoke_handler(tauri::generate_handler![
+            look_up,
+            translate,
+            speak,
+            stop_speaking
+        ])
         .setup(|app, api| {
             use tauri::Manager;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

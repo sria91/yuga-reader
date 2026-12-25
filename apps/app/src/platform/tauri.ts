@@ -12,12 +12,20 @@ import type {
   LibrarySource,
   PlatformAdapter,
   PlatformInfo,
+  SpeechEngine,
 } from './types.ts';
 import { onlineLookUpUrl, onlineTranslateUrl } from './textServices.ts';
+import { webSpeechEngine } from './webSpeech.ts';
 
 /** Whether the system took the text (tauri-plugin-text-services). */
 const textService = (command: 'look_up' | 'translate', text: string) =>
   invoke<boolean>(`plugin:text-services|${command}`, { text });
+
+const androidSpeech: SpeechEngine = {
+  speak: (text, { lang, rate }) =>
+    invoke<boolean>('plugin:text-services|speak', { text, lang, rate }),
+  stop: () => void invoke('plugin:text-services|stop_speaking').catch(() => {}),
+};
 
 /** `library_inspect`'s result: JSON, so the cover's bytes come as numbers. */
 interface NativeInspection extends BookInspection {
@@ -117,5 +125,7 @@ export function createTauriAdapter(): PlatformAdapter {
     translate: async (text) => {
       if (!(await textService('translate', text))) await openUrl(onlineTranslateUrl(text));
     },
+    // Android's webview has no Web Speech API: its speech engine, natively.
+    speech: /Android/i.test(navigator.userAgent) ? androidSpeech : webSpeechEngine(),
   };
 }

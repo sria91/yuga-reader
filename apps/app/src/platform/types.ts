@@ -203,6 +203,16 @@ export interface CalibreSource {
 /** Larger files are skipped by the scan rather than read into memory. */
 export const MAX_BOOK_BYTES = 512 * 1024 * 1024;
 
+/** Reading aloud: speaks a sentence at a time. */
+export interface SpeechEngine {
+  /**
+   * Speaks the text, stopping any being spoken. Resolves true once spoken,
+   * false if stopped first; rejects if the engine fails.
+   */
+  speak(text: string, options: { lang: string | null; rate: number }): Promise<boolean>;
+  stop(): void;
+}
+
 export interface PlatformAdapter {
   info(): Promise<PlatformInfo>;
   core: CoreApi;
@@ -222,6 +232,8 @@ export interface PlatformAdapter {
   lookUp(text: string): Promise<void>;
   /** Shows the system's translation of the text, or else opens an online translator. */
   translate(text: string): Promise<void>;
+  /** Null where nothing can read aloud. */
+  speech: SpeechEngine | null;
 }
 
 const STORAGE_PATH = /^covers\/(?!\.)[A-Za-z0-9._-]+$/;

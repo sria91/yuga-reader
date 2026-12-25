@@ -6,12 +6,17 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.os.Build
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Translator apps, in order of preference; each takes selected text. */
 private val TRANSLATORS = listOf(
@@ -42,6 +47,90 @@ private val NOT_DICTIONARIES = setOf(
  */
 @TauriPlugin
 class TextServicesPlugin(private val activity: Activity) : Plugin(activity) {
+  // Reading aloud: the engine (started on first use), the calls waiting for
+  // it to start, and the utterances being spoken, each answered when done.
+  private var tts: TextToSpeech? = null
+  private var ttsReady = false
+  private val waitingForTts = mutableListOf<Pair<Invoke, (TextToSpeech) -> Unit>>()
+  private val speaking = ConcurrentHashMap<String, Invoke>()
+
+  private fun withTts(invoke: Invoke, use: (TextToSpeech) -> Unit) {
+    val engine = tts
+    if (engine != null && ttsReady) return use(engine)
+    waitingForTts.add(invoke to use)
+    if (engine != null) return
+    tts = TextToSpeech(activity) { status ->
+      val waiting = waitingForTts.toList()
+      waitingForTts.clear()
+      if (status == TextToSpeech.SUCCESS) {
+        ttsReady = true
+        tts?.setOnUtteranceProgressListener(progress)
+        waiting.forEach { (_, use) -> tts?.let(use) }
+      } else {
+        tts?.shutdown()
+        tts = null
+        waiting.forEach { (invoke, _) -> invoke.reject("This device has no speech engine") }
+      }
+    }
+  }
+
+  private val progress = object : UtteranceProgressListener() {
+    override fun onStart(id: String) {}
+
+    override fun onDone(id: String) {
+      speaking.remove(id)?.resolve(JSObject().put("finished", true))
+    }
+
+    override fun onStop(id: String, interrupted: Boolean) {
+      speaking.remove(id)?.resolve(JSObject().put("finished", false))
+    }
+
+    @Deprecated("Superseded by onError(String, Int)")
+    override fun onError(id: String) {
+      speaking.remove(id)?.reject("The speech engine failed")
+    }
+
+    override fun onError(id: String, errorCode: Int) {
+      speaking.remove(id)?.reject("The speech engine failed ($errorCode)")
+    }
+  }
+
+  /** Speaks the text, replacing any being spoken; answers once done. */
+  @Command
+  fun speak(invoke: Invoke) {
+    val args = invoke.parseArgs(SpeakArgs::class.java)
+    withTts(invoke) { engine ->
+      args.lang?.let { Locale.forLanguageTag(it) }?.let { locale ->
+        if (engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+          engine.language = locale
+        }
+      }
+      engine.setSpeechRate(args.rate.toFloat())
+      val id = UUID.randomUUID().toString()
+      speaking[id] = invoke
+      if (engine.speak(args.text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.ERROR) {
+        speaking.remove(id)
+        invoke.reject("The speech engine refused the text")
+      }
+    }
+  }
+
+  @Command
+  fun stopSpeaking(invoke: Invoke) {
+    tts?.stop()
+    // Engines don't all report a stop: answer those still waiting.
+    for (id in speaking.keys.toList()) {
+      speaking.remove(id)?.resolve(JSObject().put("finished", false))
+    }
+    invoke.resolve()
+  }
+
+  override fun onDestroy() {
+    tts?.shutdown()
+    tts = null
+    super.onDestroy()
+  }
+
   @Command
   fun lookUp(invoke: Invoke) {
     val text = invoke.parseArgs(TextArgs::class.java).text
@@ -110,4 +199,11 @@ class TextServicesPlugin(private val activity: Activity) : Plugin(activity) {
 @InvokeArg
 class TextArgs {
   lateinit var text: String
+}
+
+@InvokeArg
+class SpeakArgs {
+  lateinit var text: String
+  var lang: String? = null
+  var rate: Double = 1.0
 }

@@ -307,6 +307,30 @@
           "markdownDescription": "Denies the look_up command without any pre-configured scope."
         },
         {
+          "description": "Enables the speak command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-speak",
+          "markdownDescription": "Enables the speak command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the speak command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-speak",
+          "markdownDescription": "Denies the speak command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop_speaking command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-speaking",
+          "markdownDescription": "Enables the stop_speaking command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop_speaking command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-speaking",
+          "markdownDescription": "Denies the stop_speaking command without any pre-configured scope."
+        },
+        {
           "description": "Enables the translate command without any pre-configured scope.",
           "type": "string",
           "const": "allow-translate",
@@ -319,10 +343,10 @@
           "markdownDescription": "Denies the translate command without any pre-configured scope."
         },
         {
-          "description": "Look up and translate text with the system's dictionary and translator.\n#### This default permission set includes:\n\n- `allow-look-up`\n- `allow-translate`",
+          "description": "Look up and translate text with the system's dictionary and translator, and read text aloud with its speech engine (Android).\n#### This default permission set includes:\n\n- `allow-look-up`\n- `allow-translate`\n- `allow-speak`\n- `allow-stop-speaking`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Look up and translate text with the system's dictionary and translator.\n#### This default permission set includes:\n\n- `allow-look-up`\n- `allow-translate`"
+          "markdownDescription": "Look up and translate text with the system's dictionary and translator, and read text aloud with its speech engine (Android).\n#### This default permission set includes:\n\n- `allow-look-up`\n- `allow-translate`\n- `allow-speak`\n- `allow-stop-speaking`"
         }
       ]
     }

@@ -19,10 +19,12 @@ import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { AnnotationsPanel, BookmarkIcon, HighlightToolbar, NoteDialog } from './Annotations.tsx';
 import { BackIcon, ContentsIcon, NotesIcon } from './HeaderIcons.tsx';
 import { LinkDialog } from './LinkDialog.tsx';
+import { ReadAloudBar, SpeakerIcon } from './ReadAloudBar.tsx';
 import { SearchIcon, SearchPanel } from './SearchPanel.tsx';
 import { noSearch, type SearchState } from './searchState.ts';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
+import { useReadAloud } from './useReadAloud.ts';
 
 const SAVE_DELAY_MS = 500;
 /** Longer text is a passage, not a word or phrase to look up. */
@@ -86,6 +88,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const [bounds, setBounds] = useState({ width: 0, height: 0 });
   const [settings, setSettings] = useState<ReaderSettings>(defaultReaderSettings);
   const [link, setLink] = useState<string | null>(null);
+  const readAloud = useReadAloud(controller, platform.speech, settings.speechRate, setProblem);
   const settingsSave = useRef<{
     timer?: ReturnType<typeof setTimeout>;
     pending?: ReaderSettings | undefined;
@@ -595,6 +598,18 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
             onClose={() => setNoteFor(null)}
           />
         )}
+        {readAloud.status !== 'idle' && (
+          <ReadAloudBar
+            status={readAloud.status}
+            rate={settings.speechRate}
+            onPause={readAloud.pause}
+            onResume={readAloud.resume}
+            onPrev={readAloud.prev}
+            onNext={readAloud.next}
+            onRate={(speechRate) => changeSettings({ speechRate })}
+            onStop={readAloud.stop}
+          />
+        )}
         {problem && (
           <p
             role="alert"
@@ -618,6 +633,18 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           {location?.tocItem?.label}
           {percent !== null && <span data-testid="reader-progress"> · {percent}%</span>}
         </p>
+        {readAloud.available && (
+          <button
+            type="button"
+            className={buttonClass}
+            disabled={status.kind !== 'ready'}
+            aria-label="Read aloud"
+            aria-pressed={readAloud.status !== 'idle'}
+            onClick={readAloud.status === 'idle' ? readAloud.start : readAloud.stop}
+          >
+            <SpeakerIcon />
+          </button>
+        )}
         <button
           type="button"
           className={buttonClass}

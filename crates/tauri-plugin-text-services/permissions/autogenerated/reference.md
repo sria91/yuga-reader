@@ -1,11 +1,13 @@
 ## Default Permission
 
-Look up and translate text with the system's dictionary and translator.
+Look up and translate text with the system's dictionary and translator, and read text aloud with its speech engine (Android).
 
 #### This default permission set includes the following:
 
 - `allow-look-up`
 - `allow-translate`
+- `allow-speak`
+- `allow-stop-speaking`
 
 ## Permission Table
 
@@ -38,6 +40,58 @@ Enables the look_up command without any pre-configured scope.
 <td>
 
 Denies the look_up command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`text-services:allow-speak`
+
+</td>
+<td>
+
+Enables the speak command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`text-services:deny-speak`
+
+</td>
+<td>
+
+Denies the speak command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`text-services:allow-stop-speaking`
+
+</td>
+<td>
+
+Enables the stop_speaking command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`text-services:deny-stop-speaking`
+
+</td>
+<td>
+
+Denies the stop_speaking command without any pre-configured scope.
 
 </td>
 </tr>

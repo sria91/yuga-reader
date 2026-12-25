@@ -15,6 +15,12 @@ tauri::ios_plugin_binding!(init_plugin_text_services);
 
 pub struct TextServices<R: Runtime>(PluginHandle<R>);
 
+impl<R: Runtime> Clone for TextServices<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 pub fn init<R: Runtime, C: DeserializeOwned>(
     _app: &AppHandle<R>,
     api: PluginApi<R, C>,
@@ -36,6 +42,18 @@ struct TextArgs<'a> {
     text: &'a str,
 }
 
+#[derive(Serialize)]
+struct SpeakArgs<'a> {
+    text: &'a str,
+    lang: Option<&'a str>,
+    rate: f64,
+}
+
+#[derive(Deserialize)]
+struct Spoken {
+    finished: bool,
+}
+
 impl<R: Runtime> TextServices<R> {
     fn call(&self, command: &str, text: &str) -> Result<bool> {
         self.0
@@ -50,5 +68,20 @@ impl<R: Runtime> TextServices<R> {
 
     pub fn translate(&self, text: &str) -> Result<bool> {
         self.call("translate", text)
+    }
+
+    /// iOS reads aloud with the webview's speech: this is for Android.
+    pub fn speak(&self, text: &str, lang: Option<&str>, rate: f64) -> Result<bool> {
+        self.0
+            .run_mobile_plugin::<Spoken>("speak", SpeakArgs { text, lang, rate })
+            .map(|s| s.finished)
+            .map_err(|e| Error::Platform(e.to_string()))
+    }
+
+    pub fn stop_speaking(&self) -> Result<()> {
+        self.0
+            .run_mobile_plugin::<serde::de::IgnoredAny>("stopSpeaking", ())
+            .map(|_| ())
+            .map_err(|e| Error::Platform(e.to_string()))
     }
 }

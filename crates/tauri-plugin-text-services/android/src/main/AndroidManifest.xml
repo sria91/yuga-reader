@@ -10,5 +10,9 @@
         <intent>
             <action android:name="android.intent.action.TRANSLATE" />
         </intent>
+        <!-- The speech engine, for reading aloud. -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 </manifest>

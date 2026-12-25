@@ -29,6 +29,7 @@ import {
 import { safeExternalUrl } from './links.ts';
 import { isSanitizedType, sanitizeDocument } from './sanitize.ts';
 import { SEARCH_COLOUR, sanitizedDocumentLoader, type SearchUpdate } from './search.ts';
+import { parseSsml, SPEECH_COLOUR, type SpeechBlock } from './speech.ts';
 import { readerCss, rendererAttributes, THEMES } from './styles.ts';
 
 type Handlers = { [K in keyof ReaderEvents]: Set<ReaderEvents[K]> };
@@ -111,6 +112,7 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
   view.addEventListener('create-overlay', (e) => {
     const { index } = (e as CustomEvent<{ index: number }>).detail;
     for (const cfi of idsAt.keys()) if (sectionOf(cfi) === index) void draw({ value: cfi });
+    if (spoken && sectionOf(spoken) === index) void draw({ value: spoken });
   });
 
   view.addEventListener('draw-annotation', (e) => {
@@ -127,6 +129,10 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
         range?: Range;
       }>
     ).detail;
+    if (annotation.value === spoken) {
+      paint(Overlayer.highlight, { color: SPEECH_COLOUR });
+      return;
+    }
     const group = at(annotation.value);
     const a = group[0];
     if (!a) return;
@@ -175,6 +181,65 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
     if (ids?.length && doc)
       for (const h of handlers['annotation-click']) h(ids, onScreen(range, doc));
   });
+
+  // Reading aloud: the sentence being spoken, highlighted.
+  let spoken: string | null = null;
+  const unmarkSpoken = () => {
+    if (spoken) void draw({ value: spoken }, true);
+    spoken = null;
+  };
+  const showSpoken = (range: Range) => {
+    const [content] = view.renderer.getContents();
+    if (!content) return;
+    unmarkSpoken();
+    spoken = view.getCFI(content.index, range);
+    void draw({ value: spoken });
+    // Turn to its page, unless it is on the one shown.
+    const shown = view.lastLocation?.range;
+    let onPage = false;
+    try {
+      onPage =
+        !!shown &&
+        range.compareBoundaryPoints(Range.START_TO_START, shown) >= 0 &&
+        range.compareBoundaryPoints(Range.START_TO_END, shown) <= 0;
+    } catch {
+      // In another chapter than the page shown.
+    }
+    if (!onPage) view.renderer.scrollToAnchor(range).catch(emitError);
+  };
+  const speechReady = async () => {
+    await view.initTTS('sentence', showSpoken);
+    return view.tts!;
+  };
+  /** Turns to the next (or previous) chapter; false if there is none. */
+  const toSection = async (step: 1 | -1) => {
+    const before = view.renderer.getContents()[0]?.index;
+    await (step === 1 ? view.renderer.nextSection() : view.renderer.prevSection()).catch(() => {});
+    const after = view.renderer.getContents()[0]?.index;
+    return after !== undefined && after !== before;
+  };
+  /**
+   * The first block with words from `first`: on through the chapter with
+   * `step`, then into the next chapters (from their start).
+   */
+  const speakableFrom = async (
+    first: string | undefined,
+    step: 'next' | 'prev',
+  ): Promise<SpeechBlock | null> => {
+    let ssml = first;
+    // Chapters of images only, front matter: skip, but not forever.
+    for (let tries = 0; tries < 200; tries++) {
+      if (ssml !== undefined) {
+        const block = parseSsml(ssml);
+        if (block.segments.length) return block;
+        ssml = (await speechReady())[step]();
+        continue;
+      }
+      if (!(await toSection(step === 'next' ? 1 : -1))) return null;
+      ssml = (await speechReady()).start();
+    }
+    return null;
+  };
 
   // The chapter whose text was last selected, to clear it.
   let selectedIn: Document | null = null;
@@ -348,6 +413,39 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
         if (run !== searchRun) view.clearSearch();
         finished();
       }
+    },
+    speech: {
+      async start() {
+        if (!opened) return null;
+        const tts = await speechReady();
+        const shown = view.lastLocation?.range;
+        let ssml: string | undefined;
+        try {
+          ssml = shown ? tts.from(shown) : tts.start();
+        } catch {
+          // The page's start isn't in a block (a chapter's end): its first.
+          ssml = tts.start();
+        }
+        return speakableFrom(ssml, 'next');
+      },
+      async resume() {
+        if (!opened) return null;
+        return speakableFrom((await speechReady()).resume(), 'next');
+      },
+      async next() {
+        if (!opened) return null;
+        return speakableFrom((await speechReady()).next(), 'next');
+      },
+      async prev() {
+        if (!opened) return null;
+        return speakableFrom((await speechReady()).prev(), 'prev');
+      },
+      mark(name) {
+        view.tts?.setMark(name);
+      },
+      stop() {
+        unmarkSpoken();
+      },
     },
     clearSearch() {
       searchRun++;

@@ -21,6 +21,7 @@ export const SETTING_LIMITS = {
   fontScale: { min: 60, max: 250, step: 10 },
   lineHeight: { min: 1, max: 2.4, step: 0.1 },
   marginPct: { min: 0, max: 20, step: 2 },
+  speechRate: { min: 0.5, max: 2, step: 0.25 },
 } as const;
 
 export interface ReaderSettings {
@@ -32,6 +33,8 @@ export interface ReaderSettings {
   lineHeight: number;
   /** Page margin as a percentage of the viewport width. */
   marginPct: number;
+  /** Reading aloud: 1 is the voice's normal speed. */
+  speechRate: number;
 }
 
 export const defaultReaderSettings: ReaderSettings = {
@@ -41,6 +44,7 @@ export const defaultReaderSettings: ReaderSettings = {
   fontScale: 100,
   lineHeight: 1.5,
   marginPct: 6,
+  speechRate: 1,
 };
 
 /**
@@ -66,6 +70,7 @@ export function normalizeSettings(value: unknown): ReaderSettings {
     fontScale: num('fontScale'),
     lineHeight: num('lineHeight'),
     marginPct: num('marginPct'),
+    speechRate: num('speechRate'),
   };
 }
 
@@ -131,12 +136,32 @@ export interface ReaderController {
    */
   search(query: string, options?: SearchOptions): AsyncGenerator<SearchUpdate>;
   clearSearch(): void;
+  /**
+   * Reading aloud, a block (paragraph, heading) at a time, in sentences. Each
+   * call gives the block to speak, or null at the end of the book. The app
+   * speaks the segments and calls `mark` as each starts, which highlights the
+   * sentence and turns to its page.
+   */
+  speech: {
+    /** From the start of the page shown. */
+    start(): Promise<SpeechBlock | null>;
+    /** The block it stopped in, from the sentence last marked. */
+    resume(): Promise<SpeechBlock | null>;
+    /** The next block, into the next chapter at the end of this one. */
+    next(): Promise<SpeechBlock | null>;
+    /** The block before, or the start of the chapter before. */
+    prev(): Promise<SpeechBlock | null>;
+    mark(name: string): void;
+    /** Removes the highlight. */
+    stop(): void;
+  };
   on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]): () => void;
   destroy(): void;
 }
 
 import type { ReaderAnnotation, TextSelection } from './annotations.ts';
 import type { SearchOptions, SearchUpdate } from './search.ts';
+import type { SpeechBlock } from './speech.ts';
 
 export {
   cfiStart,
@@ -150,6 +175,13 @@ export {
   type TextSelection,
 } from './annotations.ts';
 export { createReader } from './reader.ts';
+export {
+  parseSsml,
+  SPEECH_COLOUR,
+  speakable,
+  type SpeechBlock,
+  type SpeechSegment,
+} from './speech.ts';
 export {
   SEARCH_COLOUR,
   type SearchMatch,

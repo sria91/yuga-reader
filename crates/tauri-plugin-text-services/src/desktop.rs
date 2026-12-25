@@ -8,6 +8,12 @@ use crate::Result;
 
 pub struct TextServices<R: Runtime>(PhantomData<fn() -> R>);
 
+impl<R: Runtime> Clone for TextServices<R> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
 impl<R: Runtime> TextServices<R> {
     pub fn new() -> Self {
         Self(PhantomData)
@@ -26,6 +32,17 @@ impl<R: Runtime> TextServices<R> {
     #[cfg(not(target_os = "macos"))]
     pub fn look_up(&self, _text: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// The webview reads aloud here (the Web Speech API).
+    pub fn speak(&self, _text: &str, _lang: Option<&str>, _rate: f64) -> Result<bool> {
+        Err(crate::Error::Platform(
+            "Reading aloud uses the webview's speech here".into(),
+        ))
+    }
+
+    pub fn stop_speaking(&self) -> Result<()> {
+        Ok(())
     }
 
     /// macOS's translator is for its own apps' views only.
