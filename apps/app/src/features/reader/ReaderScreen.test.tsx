@@ -1,6 +1,6 @@
 import { act, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReaderController, ReaderEvents, RelocateEvent } from '@yuga/reader';
+import type { ReaderAnnotation, ReaderController, ReaderEvents, RelocateEvent } from '@yuga/reader';
 import { defaultReaderSettings } from '@yuga/reader';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLibrary } from '../../library/library.ts';
@@ -17,6 +17,10 @@ const fake = vi.hoisted(() => ({
   /** Every call to applySettings and open, in order, to check sequencing. */
   calls: [] as string[],
   applied: [] as Record<string, unknown>[],
+  /** What the reader was last given to draw. */
+  drawn: [] as ReaderAnnotation[],
+  selectionCleared: 0,
+  handlers: {} as Partial<ReaderEvents>,
 }));
 
 vi.mock('@yuga/reader', async (importOriginal) => ({
@@ -41,7 +45,10 @@ vi.mock('@yuga/reader', async (importOriginal) => ({
       fake.calls.push('applySettings');
       fake.applied.push({ ...s });
     },
+    setAnnotations: (list) => void (fake.drawn = list),
+    clearSelection: () => void fake.selectionCleared++,
     on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]) {
+      fake.handlers[event] = handler;
       if (event === 'relocate') fake.relocate = handler as (e: RelocateEvent) => void;
       if (event === 'external-link') fake.externalLink = handler as (url: string) => void;
       return () => {};
@@ -80,6 +87,9 @@ describe('ReaderScreen', () => {
     fake.destroyed = 0;
     fake.calls = [];
     fake.applied = [];
+    fake.drawn = [];
+    fake.selectionCleared = 0;
+    fake.handlers = {};
   });
   afterEach(() => vi.useRealTimers());
 
@@ -239,5 +249,159 @@ describe('ReaderScreen', () => {
     act(() => fake.externalLink!('https://example.com/'));
     await userEvent.click(screen.getByRole('button', { name: 'Open link' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not open it: no browser');
+  });
+});
+
+const RECT = { left: 100, top: 200, width: 80, height: 20 };
+const HIGHLIGHT_CFI = 'epubcfi(/6/4!/4/10,/1:0,/1:22)';
+
+async function openReader() {
+  const env = await setup();
+  await renderWithProviders(<ReaderScreen bookId={env.bookId} onClose={() => {}} />, env.platform);
+  await vi.waitFor(() => expect(fake.opened).toHaveLength(1));
+  await screen.findByRole('button', { name: 'Notes' });
+  return env;
+}
+
+const select = (text: string, cfi = HIGHLIGHT_CFI) =>
+  act(() => fake.handlers.selection!({ cfi: cfi as never, text, rect: RECT }));
+
+describe('annotations in the reader', () => {
+  beforeEach(() => {
+    fake.opened = [];
+    fake.relocate = null;
+    fake.drawn = [];
+    fake.selectionCleared = 0;
+    fake.handlers = {};
+  });
+
+  it('highlights selected text in the colour chosen, and lists it', async () => {
+    const user = userEvent.setup();
+    const { library, bookId } = await openReader();
+    select('handsome, clever, and rich');
+    const toolbar = screen.getByRole('toolbar', { name: 'Selected text' });
+    await user.click(within(toolbar).getByRole('button', { name: 'Green highlight' }));
+
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(1));
+    expect(fake.drawn[0]).toMatchObject({ cfi: HIGHLIGHT_CFI, style: 'green' });
+    expect(screen.queryByRole('toolbar')).toBeNull();
+    expect(fake.selectionCleared).toBeGreaterThan(0);
+    const [saved] = await library.annotations.list(bookId);
+    expect(saved).toMatchObject({ kind: 'highlight', text: 'handsome, clever, and rich' });
+
+    await user.click(screen.getByRole('button', { name: 'Notes' }));
+    const panel = screen.getByRole('region', { name: 'Notes and highlights' });
+    await user.click(within(panel).getByRole('button', { name: /^handsome, clever/ }));
+    expect(fake.goTo).toEqual([HIGHLIGHT_CFI]);
+  });
+
+  it('adds a note to selected text, highlighting it', async () => {
+    const user = userEvent.setup();
+    const { library, bookId } = await openReader();
+    select('Emma Woodhouse');
+    await user.click(screen.getByRole('button', { name: 'Note' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add a note' });
+    expect(within(dialog).getByText('Emma Woodhouse')).toBeInTheDocument();
+    await user.type(within(dialog).getByRole('textbox', { name: 'Note' }), 'The heroine');
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const [saved] = await library.annotations.list(bookId);
+    expect(saved).toMatchObject({ style: 'yellow', note: 'The heroine' });
+    await user.click(screen.getByRole('button', { name: 'Notes' }));
+    expect(screen.getByText('The heroine')).toBeInTheDocument();
+  });
+
+  it('restyles, annotates and deletes a tapped highlight', async () => {
+    const user = userEvent.setup();
+    const { library, bookId } = await openReader();
+    select('Emma Woodhouse');
+    await user.click(screen.getByRole('button', { name: 'Yellow highlight' }));
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(1));
+    const id = fake.drawn[0]!.id;
+
+    act(() => fake.handlers['annotation-click']!(id, RECT));
+    let toolbar = screen.getByRole('toolbar', { name: 'Highlight' });
+    expect(within(toolbar).getByRole('button', { name: 'Yellow highlight' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await user.click(within(toolbar).getByRole('button', { name: 'Underline' }));
+    await vi.waitFor(() => expect(fake.drawn[0]?.style).toBe('underline'));
+
+    act(() => fake.handlers['annotation-click']!(id, RECT));
+    await user.click(screen.getByRole('button', { name: 'Note' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add a note' });
+    await user.type(within(dialog).getByRole('textbox'), 'Handsome, clever and rich');
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await vi.waitFor(async () =>
+      expect((await library.annotations.get(id))?.note).toBe('Handsome, clever and rich'),
+    );
+
+    act(() => fake.handlers['annotation-click']!(id, RECT));
+    toolbar = screen.getByRole('toolbar', { name: 'Highlight' });
+    await user.click(within(toolbar).getByRole('button', { name: 'Delete' }));
+    await vi.waitFor(() => expect(fake.drawn).toEqual([]));
+    expect(await library.annotations.list(bookId)).toEqual([]);
+  });
+
+  it('bookmarks the page shown, and unbookmarks it', async () => {
+    const user = userEvent.setup();
+    const { library, bookId } = await openReader();
+    act(() =>
+      fake.relocate!({
+        cfi: 'epubcfi(/6/4!/4,/2/1:0,/8/1:20)' as never,
+        fraction: 0.1,
+        text: 'Chapter One. Emma Woodhouse',
+      }),
+    );
+    const bookmark = screen.getByRole('button', { name: 'Bookmark this page' });
+    expect(bookmark).toHaveAttribute('aria-pressed', 'false');
+    await user.click(bookmark);
+    await vi.waitFor(() => expect(bookmark).toHaveAttribute('aria-pressed', 'true'));
+    const [saved] = await library.annotations.list(bookId);
+    expect(saved).toMatchObject({
+      kind: 'bookmark',
+      cfi: 'epubcfi(/6/4!/4/2/1:0)',
+      text: 'Chapter One. Emma Woodhouse',
+    });
+    // Bookmarks are listed, never drawn.
+    expect(fake.drawn).toEqual([]);
+
+    await user.click(bookmark);
+    await vi.waitFor(() => expect(bookmark).toHaveAttribute('aria-pressed', 'false'));
+    expect(await library.annotations.list(bookId)).toEqual([]);
+  });
+
+  it('keeps the CFI the reader re-anchored a highlight at', async () => {
+    const user = userEvent.setup();
+    const { library, bookId } = await openReader();
+    select('Emma Woodhouse');
+    await user.click(screen.getByRole('button', { name: 'Pink highlight' }));
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(1));
+    const moved = 'epubcfi(/6/4!/4/12,/1:3,/1:17)';
+    act(() => fake.handlers['annotation-moved']!(fake.drawn[0]!.id, moved as never));
+    await vi.waitFor(async () =>
+      expect((await library.annotations.list(bookId))[0]?.cfi).toBe(moved),
+    );
+  });
+
+  it('draws the book’s highlights when it opens', async () => {
+    const env = await setup();
+    await env.library.annotations.addHighlight(env.bookId, {
+      cfi: HIGHLIGHT_CFI,
+      text: 'Emma',
+      style: 'blue',
+    });
+    await env.library.annotations.addBookmark(env.bookId, {
+      cfi: 'epubcfi(/6/4!/4/2/1:0)',
+      text: 'Page',
+    });
+    await renderWithProviders(
+      <ReaderScreen bookId={env.bookId} onClose={() => {}} />,
+      env.platform,
+    );
+    await vi.waitFor(() => expect(fake.opened).toHaveLength(1));
+    expect(fake.drawn.map((a) => [a.text, a.style])).toEqual([['Emma', 'blue']]);
   });
 });

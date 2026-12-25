@@ -2,7 +2,20 @@
 // vendored module's declaration has to be referenced from here.
 // eslint-disable-next-line @typescript-eslint/triple-slash-reference
 /// <reference path="./vendor.d.ts" />
-import type { FoliateLocation, FoliateTocItem, FoliateView } from './foliate.d.ts';
+import { Overlayer } from '../vendor/foliate-js/overlayer.js';
+import {
+  findQuote,
+  HIGHLIGHT_COLOURS,
+  normalizeText,
+  type ReaderAnnotation,
+  type TextSelection,
+} from './annotations.ts';
+import type {
+  FoliateAnnotation,
+  FoliateLocation,
+  FoliateTocItem,
+  FoliateView,
+} from './foliate.d.ts';
 import {
   defaultReaderSettings,
   type Cfi,
@@ -29,7 +42,14 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
   view.style.height = '100%';
   container.append(view);
 
-  const handlers: Handlers = { relocate: new Set(), error: new Set(), 'external-link': new Set() };
+  const handlers: Handlers = {
+    relocate: new Set(),
+    error: new Set(),
+    'external-link': new Set(),
+    selection: new Set(),
+    'annotation-click': new Set(),
+    'annotation-moved': new Set(),
+  };
   let settings: ReaderSettings = { ...defaultReaderSettings };
   let opened = false;
 
@@ -45,16 +65,133 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
     const tocItem = loc.tocItem?.href
       ? { label: loc.tocItem.label ?? '', href: loc.tocItem.href }
       : undefined;
+    const text = loc.range ? normalizeText(loc.range.toString()).slice(0, 120) : '';
     for (const h of handlers.relocate)
-      h({ cfi: loc.cfi as Cfi, fraction: loc.fraction ?? 0, ...(tocItem && { tocItem }) });
+      h({
+        cfi: loc.cfi as Cfi,
+        fraction: loc.fraction ?? 0,
+        ...(tocItem && { tocItem }),
+        ...(text && { text }),
+      });
   });
+
+  // The book's highlights, by id and by CFI (foliate-js keys them by CFI).
+  const annotations = new Map<string, ReaderAnnotation>();
+  const idAt = new Map<string, string>();
+  // Moved once already this session: drawn where they are, never chased again.
+  const moved = new Set<string>();
+  const sectionOf = (cfi: string) => view.resolveNavigation(cfi)?.index;
+  const draw = (annotation: FoliateAnnotation, remove = false) =>
+    (remove ? view.deleteAnnotation(annotation) : view.addAnnotation(annotation)).catch(emitError);
+
+  // A chapter has loaded: draw its highlights.
+  view.addEventListener('create-overlay', (e) => {
+    const { index } = (e as CustomEvent<{ index: number }>).detail;
+    for (const a of annotations.values())
+      if (sectionOf(a.cfi) === index) void draw({ value: a.cfi });
+  });
+
+  view.addEventListener('draw-annotation', (e) => {
+    const {
+      draw: paint,
+      annotation,
+      doc,
+      range,
+    } = (
+      e as CustomEvent<{
+        draw: (func: unknown, options: unknown) => void;
+        annotation: FoliateAnnotation;
+        doc?: Document;
+        range?: Range;
+      }>
+    ).detail;
+    const id = idAt.get(annotation.value);
+    const a = id && annotations.get(id);
+    if (!a) return;
+    // The CFI finds other text than was highlighted: look for the quote.
+    if (
+      doc &&
+      range &&
+      !moved.has(a.id) &&
+      normalizeText(range.toString()) !== normalizeText(a.text)
+    ) {
+      const found = findQuote(doc, a.text);
+      const index = sectionOf(a.cfi);
+      if (found && index !== undefined) {
+        moved.add(a.id);
+        const cfi = view.getCFI(index, found) as Cfi;
+        idAt.delete(a.cfi);
+        annotations.set(a.id, { ...a, cfi });
+        idAt.set(cfi, a.id);
+        void draw({ value: cfi });
+        for (const h of handlers['annotation-moved']) h(a.id, cfi);
+        return;
+      }
+    }
+    const underline = a.style === 'underline';
+    paint(underline ? Overlayer.underline : Overlayer.highlight, {
+      color: HIGHLIGHT_COLOURS[a.style],
+      ...(underline && { width: 2 }),
+    });
+  });
+
+  // Where a range in a chapter is, relative to the container.
+  const onScreen = (range: Range, doc: Document): TextSelection['rect'] => {
+    const r = range.getBoundingClientRect();
+    const frame = doc.defaultView?.frameElement?.getBoundingClientRect();
+    const box = container.getBoundingClientRect();
+    return {
+      left: r.left + (frame?.left ?? 0) - box.left,
+      top: r.top + (frame?.top ?? 0) - box.top,
+      width: r.width,
+      height: r.height,
+    };
+  };
+
+  view.addEventListener('show-annotation', (e) => {
+    const { value, range } = (e as CustomEvent<{ value: string; range: Range }>).detail;
+    const id = idAt.get(value);
+    const doc = range.startContainer.ownerDocument;
+    if (id && doc) for (const h of handlers['annotation-click']) h(id, onScreen(range, doc));
+  });
+
+  // The chapter whose text was last selected, to clear it.
+  let selectedIn: Document | null = null;
 
   // Keys pressed after clicking into the book go to its iframe, never reaching
   // the app's shortcuts. Re-dispatch them on the app's window; if the app
   // handles one (preventDefault), cancel the original too.
   const host = container.ownerDocument.defaultView ?? window;
   view.addEventListener('load', (e) => {
-    const { doc } = (e as CustomEvent<{ doc: Document }>).detail;
+    const { doc, index } = (e as CustomEvent<{ doc: Document; index: number }>).detail;
+    // Reports the selection once it settles: on release, or as handles are
+    // dragged on a touch screen.
+    let settling: ReturnType<typeof setTimeout> | undefined;
+    const reportSelection = () => {
+      clearTimeout(settling);
+      const selection = doc.getSelection();
+      const range =
+        selection && !selection.isCollapsed && selection.rangeCount
+          ? selection.getRangeAt(0)
+          : null;
+      const text = range ? normalizeText(range.toString()) : '';
+      if (!range || !text) {
+        if (selectedIn === doc) {
+          selectedIn = null;
+          for (const h of handlers.selection) h(null);
+        }
+        return;
+      }
+      selectedIn = doc;
+      const cfi = view.getCFI(index, range) as Cfi;
+      for (const h of handlers.selection) h({ cfi, text, rect: onScreen(range, doc) });
+    };
+    doc.addEventListener('pointerup', () => setTimeout(reportSelection));
+    doc.addEventListener('keyup', reportSelection);
+    doc.addEventListener('selectionchange', () => {
+      clearTimeout(settling);
+      settling = setTimeout(reportSelection, 400);
+    });
     doc.addEventListener('keydown', (event) => {
       if (isEditable(event.target)) return;
       const forwarded = new KeyboardEvent('keydown', {
@@ -131,6 +268,25 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
     applySettings(partial) {
       settings = { ...settings, ...partial };
       applyToRenderer();
+    },
+    setAnnotations(list) {
+      const before = [...annotations.values()];
+      annotations.clear();
+      idAt.clear();
+      for (const a of list) {
+        annotations.set(a.id, a);
+        idAt.set(a.cfi, a.id);
+      }
+      if (!opened) return;
+      for (const a of before) void draw({ value: a.cfi }, true);
+      for (const a of list) void draw({ value: a.cfi });
+    },
+    clearSelection() {
+      selectedIn?.getSelection()?.removeAllRanges();
+      if (selectedIn) {
+        selectedIn = null;
+        for (const h of handlers.selection) h(null);
+      }
     },
     on(event, handler) {
       (handlers[event] as Set<typeof handler>).add(handler);

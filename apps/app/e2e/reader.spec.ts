@@ -251,3 +251,61 @@ test('reading settings apply to the book and persist', async ({ page }, testInfo
   await expect(page.getByRole('radio', { name: 'Dark' })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'Scroll' })).toBeChecked();
 });
+
+test('highlights selected text, which stays drawn at its text after a reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await importAndOpen(
+    page,
+    testInfo,
+    'core/synthetic-epub3.epub',
+    'The Synthetic Voyage',
+  );
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const paragraph = book.locator('p', { hasText: 'Paragraph 1 of chapter one' });
+
+  // Select the paragraph's text, as dragging across it would.
+  await paragraph.evaluate((p) => {
+    const range = p.ownerDocument.createRange();
+    range.selectNodeContents(p);
+    const selection = p.ownerDocument.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    p.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+  });
+  const toolbar = page.getByRole('toolbar', { name: 'Selected text' });
+  await toolbar.getByRole('button', { name: 'Blue highlight' }).click();
+  await expect(toolbar).toBeHidden();
+
+  // A click on the text finds the highlight drawn over it.
+  const tapHighlight = async () => {
+    const frame = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+    await frame
+      .locator('p', { hasText: 'Paragraph 1 of chapter one' })
+      .click({ position: { x: 12, y: 6 } });
+    return page.getByRole('toolbar', { name: 'Highlight' });
+  };
+  let highlight = await tapHighlight();
+  await expect(highlight.getByRole('button', { name: 'Blue highlight' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Notes' }).click();
+  const panel = page.getByRole('region', { name: 'Notes and highlights' });
+  await expect(panel.getByRole('button', { name: /^Paragraph 1 of chapter one/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.reload();
+  await folder.regainAccess();
+  await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
+  highlight = await tapHighlight();
+  await expect(highlight.getByRole('button', { name: 'Blue highlight' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await highlight.getByRole('button', { name: 'Delete' }).click();
+  await page.getByRole('button', { name: 'Notes' }).click();
+  await expect(page.getByText(/Nothing yet/)).toBeVisible();
+});

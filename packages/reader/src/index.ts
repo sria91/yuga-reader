@@ -81,6 +81,8 @@ export interface RelocateEvent {
   fraction: number;
   /** The TOC entry the current position falls under. */
   tocItem?: Pick<TocItem, 'label' | 'href'>;
+  /** How the page begins, up to 120 characters: a bookmark's label. */
+  text?: string;
 }
 
 export interface ReaderEvents {
@@ -92,6 +94,15 @@ export interface ReaderEvents {
    * normalised (see `safeExternalUrl`). The reader never opens it itself.
    */
   'external-link': (url: string) => void;
+  /** Text was selected in the book, or the selection was cleared (null). */
+  selection: (selection: TextSelection | null) => void;
+  /** A highlight was tapped: its id, and where it is on screen (as a selection's `rect`). */
+  'annotation-click': (id: string, rect: TextSelection['rect']) => void;
+  /**
+   * A highlight's CFI no longer found its text, which the reader found again
+   * elsewhere in the chapter: its new CFI, to keep.
+   */
+  'annotation-moved': (id: string, cfi: Cfi) => void;
 }
 
 export interface ReaderController {
@@ -106,10 +117,27 @@ export interface ReaderController {
   goTo(target: Cfi | string): Promise<void>;
   goToFraction(fraction: number): Promise<void>;
   applySettings(settings: Partial<ReaderSettings>): void;
+  /** The book's highlights, replacing any shown before; drawn as their chapters load. */
+  setAnnotations(annotations: ReaderAnnotation[]): void;
+  /** Clears the book's text selection. */
+  clearSelection(): void;
   on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]): () => void;
   destroy(): void;
 }
 
+import type { ReaderAnnotation, TextSelection } from './annotations.ts';
+
+export {
+  cfiStart,
+  cfiWithin,
+  compareCfi,
+  HIGHLIGHT_COLOURS,
+  HIGHLIGHT_STYLES,
+  normalizeText,
+  type HighlightStyle,
+  type ReaderAnnotation,
+  type TextSelection,
+} from './annotations.ts';
 export { createReader } from './reader.ts';
 export { safeExternalUrl } from './links.ts';
 export { BOOK_CSP, sanitizeDocument } from './sanitize.ts';

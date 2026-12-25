@@ -1,16 +1,22 @@
 import {
+  cfiStart,
+  cfiWithin,
   createReader,
   defaultReaderSettings,
   normalizeSettings,
   THEMES,
+  type HighlightStyle,
   type ReaderController,
   type ReaderSettings,
   type RelocateEvent,
+  type TextSelection,
   type TocItem,
 } from '@yuga/reader';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import type { Annotation } from '../../library/annotations.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
+import { AnnotationsPanel, BookmarkIcon, HighlightToolbar, NoteDialog } from './Annotations.tsx';
 import { LinkDialog } from './LinkDialog.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
@@ -18,6 +24,23 @@ import { TocPanel } from './TocPanel.tsx';
 const SAVE_DELAY_MS = 500;
 
 type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
+
+/** The reader draws highlights; bookmarks are only listed. */
+const highlightsOf = (list: Annotation[]) =>
+  list.flatMap((a) =>
+    a.kind === 'highlight' && a.style
+      ? [{ id: a.id, cfi: a.cfi, text: a.text, style: a.style }]
+      : [],
+  );
+
+/** Whether a bookmark is on the page `page` (a range CFI) shows. */
+function onPage(bookmark: Annotation, page: RelocateEvent['cfi']): boolean {
+  try {
+    return cfiWithin(bookmark.cfi, page);
+  } catch {
+    return false;
+  }
+}
 
 export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () => void }) {
   const library = useLibrary();
@@ -28,7 +51,23 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const [title, setTitle] = useState('');
   const [toc, setToc] = useState<TocItem[]>([]);
   const [location, setLocation] = useState<RelocateEvent | null>(null);
-  const [panel, setPanel] = useState<'toc' | 'settings' | null>(null);
+  const [panel, setPanel] = useState<'toc' | 'settings' | 'notes' | null>(null);
+  const [annotations, setAnnotationList] = useState<Annotation[]>([]);
+  const annotationsRef = useRef<Annotation[]>([]);
+  // Text selected in the book, or a highlight tapped: the toolbar is for it.
+  const [selection, setSelection] = useState<TextSelection | null>(null);
+  const [tapped, setTapped] = useState<{
+    annotation: Annotation;
+    rect: TextSelection['rect'];
+  } | null>(null);
+  const [noteFor, setNoteFor] = useState<{
+    quote: string;
+    note: string;
+    save: (note: string) => Promise<void>;
+  } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const main = useRef<HTMLElement>(null);
+  const [bounds, setBounds] = useState({ width: 0, height: 0 });
   const [settings, setSettings] = useState<ReaderSettings>(defaultReaderSettings);
   const [link, setLink] = useState<string | null>(null);
   const settingsSave = useRef<{
@@ -44,6 +83,75 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     s.pending = undefined;
     void library.saveReaderSettings(value).catch((e) => console.error(e));
   };
+
+  const showAnnotations = (list: Annotation[]) => {
+    annotationsRef.current = list;
+    setAnnotationList(list);
+    controller.current?.setAnnotations(highlightsOf(list));
+  };
+
+  /** Runs an annotation change, then shows the book's annotations as saved. */
+  const annotate = (change: () => Promise<unknown>) => {
+    setProblem(null);
+    return change()
+      .then(() => library.annotations.list(bookId))
+      .then(showAnnotations)
+      .catch((e: unknown) => {
+        setProblem(e instanceof Error ? e.message : String(e));
+        throw e;
+      });
+  };
+
+  const closeToolbar = () => {
+    controller.current?.clearSelection();
+    setSelection(null);
+    setTapped(null);
+  };
+
+  const copy = (text: string) => {
+    void navigator.clipboard?.writeText(text).catch(() => setProblem('Could not copy the text.'));
+    closeToolbar();
+  };
+
+  const highlightSelection = (style: HighlightStyle, note?: string) => {
+    const s = selection;
+    if (!s) return Promise.resolve();
+    closeToolbar();
+    return annotate(() =>
+      library.annotations.addHighlight(bookId, {
+        cfi: s.cfi,
+        text: s.text,
+        style,
+        note: note ?? null,
+      }),
+    );
+  };
+
+  const pageBookmark = location
+    ? annotations.find((a) => a.kind === 'bookmark' && onPage(a, location.cfi))
+    : undefined;
+
+  const toggleBookmark = () => {
+    if (!location) return;
+    void annotate(() =>
+      pageBookmark
+        ? library.annotations.remove(pageBookmark.id)
+        : library.annotations.addBookmark(bookId, {
+            cfi: cfiStart(location.cfi),
+            text: location.text ?? '',
+          }),
+    ).catch(() => {});
+  };
+
+  useEffect(() => {
+    const el = main.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setBounds({ width: entry.contentRect.width, height: entry.contentRect.height });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const changeSettings = (patch: Partial<ReaderSettings>) => {
     const next = normalizeSettings({ ...settings, ...patch });
@@ -73,11 +181,12 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     window.addEventListener('pagehide', flush);
 
     (async () => {
-      const [book, state, bytes, saved] = await Promise.all([
+      const [book, state, bytes, saved, list] = await Promise.all([
         library.getBook(bookId),
         library.getReadingState(bookId),
         library.readBookBytes(bookId),
         library.getReaderSettings(),
+        library.annotations.list(bookId),
       ]);
       if (cancelled || !container.current) return;
       setTitle(book?.title ?? '');
@@ -87,12 +196,37 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       controller.current = reader;
       reader.on('relocate', (e) => {
         setLocation(e);
+        // The toolbar's text has left the screen.
+        setSelection(null);
+        setTapped(null);
         pending = e;
         clearTimeout(timer);
         timer = setTimeout(flush, SAVE_DELAY_MS);
       });
       reader.on('error', (e) => console.warn('Reader:', e.message));
       reader.on('external-link', setLink);
+      reader.on('selection', (s) => {
+        setSelection(s);
+        if (s) setTapped(null);
+      });
+      reader.on('annotation-click', (id, rect) => {
+        const annotation = annotationsRef.current.find((a) => a.id === id);
+        if (annotation) setTapped({ annotation, rect });
+      });
+      // The reader found a highlight's text elsewhere: keep where.
+      reader.on('annotation-moved', (id, cfi) => {
+        void library.annotations
+          .update(id, { cfi })
+          .then(() => library.annotations.list(bookId))
+          .then((saved) => {
+            annotationsRef.current = saved;
+            setAnnotationList(saved);
+          })
+          .catch((e) => console.error(e));
+      });
+      annotationsRef.current = list;
+      setAnnotationList(list);
+      reader.setAnnotations(highlightsOf(list));
       // Before open, so the first page renders with the reader's settings.
       reader.applySettings(saved);
       const opened = await reader.open(
@@ -122,7 +256,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (panel || link || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (panel || link || noteFor || e.altKey || e.ctrlKey || e.metaKey) return;
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
         void controller.current?.next();
@@ -133,7 +267,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [panel, link]);
+  }, [panel, link, noteFor]);
 
   const percent = location ? Math.round(location.fraction * 100) : null;
   // Chrome follows the reading theme; hovers and borders derive from the text colour.
@@ -171,6 +305,25 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         <button
           type="button"
           className={buttonClass}
+          disabled={!location}
+          aria-label="Bookmark this page"
+          aria-pressed={Boolean(pageBookmark)}
+          onClick={toggleBookmark}
+        >
+          <BookmarkIcon filled={Boolean(pageBookmark)} />
+        </button>
+        <button
+          type="button"
+          className={buttonClass}
+          disabled={status.kind !== 'ready'}
+          aria-expanded={panel === 'notes'}
+          onClick={() => setPanel((p) => (p === 'notes' ? null : 'notes'))}
+        >
+          Notes
+        </button>
+        <button
+          type="button"
+          className={buttonClass}
           aria-label="Reading settings"
           aria-expanded={panel === 'settings'}
           onClick={() => setPanel((p) => (p === 'settings' ? null : 'settings'))}
@@ -179,7 +332,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         </button>
       </header>
 
-      <main className="relative min-h-0 flex-1">
+      <main ref={main} className="relative min-h-0 flex-1">
         <div ref={container} className="absolute inset-0" data-testid="reader-view" />
         {status.kind === 'loading' && (
           <p className="absolute inset-0 flex items-center justify-center text-sm opacity-70">
@@ -215,6 +368,79 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         )}
         {link && (
           <LinkDialog url={link} onOpen={platform.openExternal} onClose={() => setLink(null)} />
+        )}
+        {panel === 'notes' && (
+          <AnnotationsPanel
+            annotations={annotations}
+            onSelect={(a) => {
+              setPanel(null);
+              void controller.current?.goTo(a.cfi);
+            }}
+            onDelete={(a) => void annotate(() => library.annotations.remove(a.id)).catch(() => {})}
+            onClose={() => setPanel(null)}
+          />
+        )}
+        {selection && !noteFor && (
+          <HighlightToolbar
+            rect={selection.rect}
+            bounds={bounds}
+            current={null}
+            onStyle={(style) => void highlightSelection(style).catch(() => {})}
+            onNote={() => {
+              const s = selection;
+              setNoteFor({
+                quote: s.text,
+                note: '',
+                save: (note) => highlightSelection('yellow', note),
+              });
+            }}
+            onCopy={() => copy(selection.text)}
+            onClose={closeToolbar}
+          />
+        )}
+        {tapped && !selection && !noteFor && (
+          <HighlightToolbar
+            rect={tapped.rect}
+            bounds={bounds}
+            current={tapped.annotation.style}
+            onStyle={(style) => {
+              const { id } = tapped.annotation;
+              setTapped(null);
+              void annotate(() => library.annotations.update(id, { style })).catch(() => {});
+            }}
+            onNote={() => {
+              const { id, text, note } = tapped.annotation;
+              setTapped(null);
+              setNoteFor({
+                quote: text,
+                note: note ?? '',
+                save: (n) => annotate(() => library.annotations.update(id, { note: n })),
+              });
+            }}
+            onCopy={() => copy(tapped.annotation.text)}
+            onDelete={() => {
+              const { id } = tapped.annotation;
+              setTapped(null);
+              void annotate(() => library.annotations.remove(id)).catch(() => {});
+            }}
+            onClose={() => setTapped(null)}
+          />
+        )}
+        {noteFor && (
+          <NoteDialog
+            quote={noteFor.quote}
+            note={noteFor.note}
+            onSave={noteFor.save}
+            onClose={() => setNoteFor(null)}
+          />
+        )}
+        {problem && (
+          <p
+            role="alert"
+            className="absolute inset-x-4 bottom-3 z-20 rounded-md bg-red-700 px-3 py-2 text-sm text-white shadow"
+          >
+            {problem}
+          </p>
         )}
       </main>
 

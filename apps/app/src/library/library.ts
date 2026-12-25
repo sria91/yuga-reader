@@ -13,6 +13,7 @@ import type {
   SkippedFile,
   SourceFile,
 } from '../platform/types.ts';
+import { createAnnotations, type Annotations } from './annotations.ts';
 import { collectionFilter, createCollections, type Collections } from './collections.ts';
 import { uuidv7 } from './ids.ts';
 
@@ -206,11 +207,14 @@ export interface Library {
   ): Promise<CalibreImportSummary>;
   /** Manual and smart collections, and putting books in manual ones. */
   collections: Collections;
+  /** Highlights, notes and bookmarks in books. */
+  annotations: Annotations;
 }
 
 export function createLibrary(platform: PlatformAdapter): Library {
   const { core, db, storage, source } = platform;
   const collections = createCollections(db);
+  const annotations = createAnnotations(db);
 
   /** A global setting's parsed value; undefined if unset or unreadable. */
   async function getSetting(key: string): Promise<unknown> {
@@ -854,6 +858,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
     importCalibre,
 
     collections,
+    annotations,
 
     async listTags() {
       const rows = await db.select<{ name: string }>('SELECT name FROM tags');

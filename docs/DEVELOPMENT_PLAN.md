@@ -132,7 +132,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 
 ### Phase 3 — Annotations and reading features (weeks 10–12)
 
-- Highlights (colours), notes, bookmarks; annotation side panel; jump to annotation.
+- Highlights (four colours and an underline) with notes, bookmarks; annotation side panel; jump to annotation (ADR-0007).
 - In-book full-text search.
 - Dictionary/lookup and translate hooks (system services where available).
 - Text-to-speech (Web Speech API; native plugin on mobile if quality requires).

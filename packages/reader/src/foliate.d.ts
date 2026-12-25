@@ -10,6 +10,13 @@ export interface FoliateLocation {
   cfi: string;
   fraction: number;
   tocItem?: { label?: string; href?: string } | null;
+  /** What is on screen. */
+  range?: Range | null;
+}
+
+/** An annotation as foliate-js keys it: by its CFI. */
+export interface FoliateAnnotation {
+  value: string;
 }
 
 export interface FoliateDataEvent {
@@ -41,4 +48,10 @@ export interface FoliateView extends HTMLElement {
   next(): Promise<void>;
   prev(): Promise<void>;
   close(): void;
+  /** Draws an annotation if its section is loaded (through `draw-annotation`). */
+  addAnnotation(annotation: FoliateAnnotation): Promise<unknown>;
+  deleteAnnotation(annotation: FoliateAnnotation): Promise<unknown>;
+  getCFI(index: number, range: Range): string;
+  /** Undefined (and logged) for a target that doesn't resolve. */
+  resolveNavigation(target: string): { index: number } | undefined;
 }
