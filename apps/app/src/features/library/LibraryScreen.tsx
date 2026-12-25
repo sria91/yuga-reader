@@ -19,6 +19,8 @@ import type {
 import type { Collection } from '../../library/collections.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
+import type { SyncResult } from '../../sync/engine.ts';
+import { useSync } from '../../sync/useSync.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { BookGrid } from './BookGrid.tsx';
 import { useCollections } from '../../library/useCollections.ts';
@@ -42,6 +44,7 @@ import {
   SelectIcon,
   SortIcon,
   StatsIcon,
+  SyncIcon,
   StopIcon,
 } from './LibraryIcons.tsx';
 
@@ -155,7 +158,23 @@ export function LibraryScreen({
     void library.saveLibraryView(next);
   };
 
-  useEffect(scanOnStart, [scanOnStart]);
+  const sync = useSync(folder?.access === 'granted');
+  const { nudge: nudgeSync, available: canSync } = sync;
+  useEffect(() => scanOnStart(canSync ? nudgeSync : undefined), [scanOnStart, canSync, nudgeSync]);
+  const [synced, setSynced] = useState<{ text: string; problem?: true } | null>(null);
+  const syncNow = async () => {
+    setSynced(null);
+    const result = await sync.syncNow();
+    const error = sync.state.status === 'idle' ? sync.state.error : undefined;
+    setSynced(
+      result
+        ? { text: syncSummary(result) }
+        : {
+            text: `Could not sync: ${error ?? 'the library folder can’t be read.'}`,
+            problem: true,
+          },
+    );
+  };
   const scanning = scan.status === 'scanning';
   // The scan's toast, until closed or gone by: a result is shown once, not
   // again on coming back from a book.
@@ -273,6 +292,9 @@ export function LibraryScreen({
               label="More"
               buttonClassName={`${toolButtonClass} aria-expanded:bg-stone-100 dark:aria-expanded:bg-stone-800`}
               items={[
+                ...(canSync
+                  ? [{ label: 'Sync now', icon: <SyncIcon />, onSelect: () => void syncNow() }]
+                  : []),
                 ...(onShowStats
                   ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: onShowStats }]
                   : []),
@@ -440,6 +462,11 @@ export function LibraryScreen({
             autoHideMs={calibreNeedsReading(calibreSummary) ? undefined : TOAST_MS}
           >
             <CalibreImportSummaryView summary={calibreSummary} />
+          </Toast>
+        )}
+        {synced && (
+          <Toast onClose={() => setSynced(null)} autoHideMs={synced.problem ? undefined : TOAST_MS}>
+            <p className="py-1 text-sm">{synced.text}</p>
           </Toast>
         )}
         {exported && (
@@ -717,4 +744,13 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
       )}
     </div>
   );
+}
+
+/** What a round of sync did, for its toast. */
+function syncSummary({ sent, received }: SyncResult): string {
+  const changes = (n: number) => (n === 1 ? '1 change' : `${n} changes`);
+  if (!sent && !received) return 'Synced: everything was up to date.';
+  return `Synced: ${[sent && `${changes(sent)} sent`, received && `${changes(received)} received`]
+    .filter(Boolean)
+    .join(', ')}.`;
 }

@@ -12,6 +12,10 @@
 //! any case; hidden files and folders skipped; symlinks never followed; files
 //! over [`MAX_BOOK_BYTES`] and folders named `*.epub` reported as skipped.
 //!
+//! `sync_list`, `sync_read`, `sync_write` and `sync_remove` are the library folder's
+//! `.yuga-sync` folder, where devices swap their changes (docs/adr/0012-sync.md):
+//! the only place the app writes in the library folder.
+//!
 //! On desktop, `watch` reports changes in the folder as they happen, and
 //! `calibre_books` reads the details of Calibre libraries in it ([`calibre`]).
 //! Mirrors `LibrarySource` in apps/app/src/platform/types.ts.
@@ -28,6 +32,8 @@ mod desktop;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[cfg_attr(target_os = "ios", allow(unsafe_code))] // ios_plugin_binding! (mobile.rs)
 mod mobile;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod sync_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod walk;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -166,19 +172,80 @@ async fn list<R: Runtime>(
     })
 }
 
-/// Sends a message on `changed` whenever something in the folder may have
-/// changed, until the app quits; follows the folder when another is picked.
-/// Resolves to false where the platform can't watch (iOS, Android): the app
-/// rescans when it comes back to the foreground instead.
+/// What changed in the folder: books (rescan), or sync files (sync).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Changed {
+    Books,
+    Sync,
+}
+
+/// Sends `books` on `changed` whenever a book in the folder may have changed,
+/// and `sync` when another device's sync files may have, until the app quits;
+/// follows the folder when another is picked. Resolves to false where the
+/// platform can't watch (iOS, Android): the app rescans and syncs when it
+/// comes back to the foreground instead.
 #[tauri::command]
 async fn watch<R: Runtime>(
     _app: AppHandle<R>,
     state: State<'_, LibraryFolder<R>>,
-    changed: Channel<()>,
+    changed: Channel<Changed>,
 ) -> Result<bool> {
-    state.watch(move || {
-        let _ = changed.send(());
-    })
+    let sync = changed.clone();
+    state.watch(
+        move || {
+            let _ = changed.send(Changed::Books);
+        },
+        move || {
+            let _ = sync.send(Changed::Sync);
+        },
+    )
+}
+
+/// A sync file, relative to `.yuga-sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFile {
+    pub path: String,
+    pub size: u64,
+}
+
+/// The sync files in the library folder; none before the first sync.
+#[tauri::command]
+async fn sync_list<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+) -> Result<Vec<SyncFile>> {
+    state.sync_list()
+}
+
+#[tauri::command]
+async fn sync_read<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    path: String,
+) -> Result<String> {
+    state.sync_read(&path)
+}
+
+/// Removes one of this device's sync files, replaced by a later one.
+#[tauri::command]
+async fn sync_remove<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    path: String,
+) -> Result<()> {
+    state.sync_remove(&path)
+}
+
+/// Writes a sync file whole (its folder made as needed).
+#[tauri::command]
+async fn sync_write<R: Runtime>(
+    _app: AppHandle<R>,
+    state: State<'_, LibraryFolder<R>>,
+    path: String,
+    text: String,
+) -> Result<()> {
+    state.sync_write(&path, &text)
 }
 
 #[tauri::command]
@@ -222,7 +289,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             read,
             watch,
             calibre_libraries,
-            calibre_books
+            calibre_books,
+            sync_list,
+            sync_read,
+            sync_write,
+            sync_remove
         ])
         .setup(|app, api| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

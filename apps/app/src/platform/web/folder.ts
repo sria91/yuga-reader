@@ -8,6 +8,9 @@
  *   memory for this visit only. The folder's name is remembered so the app
  *   can ask for it again by name.
  *
+ * Only the first can write, so only it syncs: in the folder's `.yuga-sync`,
+ * as desktop does (ADR-0012). It asks for read-write access for that.
+ *
  * Both follow the listing rules in `LibrarySource`. The browser never exposes
  * symlinks to either, so there are none to skip.
  */
@@ -18,17 +21,21 @@ import type {
   LibrarySource,
   SkippedFile,
   SourceFile,
+  SyncFiles,
 } from '../types.ts';
 import { MAX_BOOK_BYTES } from '../types.ts';
 
 // Not yet in TypeScript's DOM library.
-type PermissionMode = { mode: 'read' };
+/** Read-write: the app writes its sync files in the folder (ADR-0012), never the books. */
+const READ_WRITE = { mode: 'readwrite' } as const;
+type PermissionMode = typeof READ_WRITE;
 interface DirectoryHandle {
   kind: 'directory';
   name: string;
   values(): AsyncIterable<DirectoryHandle | FileHandle>;
-  getDirectoryHandle(name: string): Promise<DirectoryHandle>;
-  getFileHandle(name: string): Promise<FileHandle>;
+  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryHandle>;
+  getFileHandle(name: string, options?: { create?: boolean }): Promise<FileHandle>;
+  removeEntry?(name: string): Promise<void>;
   queryPermission?(mode: PermissionMode): Promise<PermissionState>;
   requestPermission?(mode: PermissionMode): Promise<PermissionState>;
 }
@@ -36,14 +43,37 @@ interface FileHandle {
   kind: 'file';
   name: string;
   getFile(): Promise<File>;
+  createWritable?(): Promise<{ write(data: string): Promise<void>; close(): Promise<void> }>;
 }
 /** Chromium's FileSystemObserver, not yet in TypeScript's DOM types. */
 interface FileSystemObserverLike {
   observe(handle: DirectoryHandle, options: { recursive: boolean }): Promise<void>;
   disconnect(): void;
 }
-type FileSystemObserverClass = new (callback: () => void) => FileSystemObserverLike;
-type DirectoryPicker = (options: { id?: string; mode?: 'read' }) => Promise<DirectoryHandle>;
+/** What changed, relative to the observed folder; not every Chromium fills it in. */
+type ObserverRecord = { relativePathComponents?: readonly string[] };
+type FileSystemObserverClass = new (
+  callback: (records: readonly ObserverRecord[]) => void,
+) => FileSystemObserverLike;
+type DirectoryPicker = (options: {
+  id?: string;
+  mode?: 'read' | 'readwrite';
+}) => Promise<DirectoryHandle>;
+
+/** The folder of sync files in the library folder, as on desktop (sync_files.rs). */
+const SYNC_DIR = '.yuga-sync';
+const MAX_SYNC_FILE_BYTES = 64 * 1024 * 1024;
+/** A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`. */
+const plainName = (name: string) =>
+  name.length > 0 && name.length <= 128 && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(name);
+/** A sync file's path, `<file>.json` or `<folder>/<file>.json`, as its parts. */
+function syncParts(path: string): string[] {
+  const parts = path.split('/');
+  if (parts.length > 2 || !parts.every(plainName) || !parts.at(-1)!.endsWith('.json'))
+    throw new Error(`Not a sync file: ${path}`);
+  return parts;
+}
+const notFound = (e: unknown) => e instanceof DOMException && e.name === 'NotFoundError';
 
 const isEpubName = (name: string) => name.length > 5 && name.toLowerCase().endsWith('.epub');
 const tooLarge = 'Larger than 512 MiB';
@@ -65,6 +95,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
 
   // Chromium can watch a picked folder (FileSystemObserver); other browsers can't.
   let onChange: (() => void) | null = null;
+  let onSync: (() => void) | null = null;
   let observer: FileSystemObserverLike | null = null;
   /** (Re)starts watching the chosen folder; resolves to whether it is watched. */
   async function observe(): Promise<boolean> {
@@ -74,8 +105,14 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
       .FileSystemObserver;
     const handle = await root();
     if (!Observer || !onChange || !handle || !(await permitted(handle))) return false;
-    const notify = onChange;
-    const next = new Observer(() => notify());
+    const books = onChange;
+    const sync = onSync;
+    const next = new Observer((records) => {
+      // Sync files are hidden from scans: a change only among them needs no rescan.
+      const inSync = (r: ObserverRecord) => r.relativePathComponents?.[0] === SYNC_DIR;
+      if (records.length === 0 || !records.every(inSync)) books();
+      if (sync && records.some((r) => inSync(r) || !r.relativePathComponents)) sync();
+    });
     try {
       await next.observe(handle, { recursive: true });
     } catch {
@@ -87,18 +124,83 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
 
   // Browsers without the permission methods grant a picked handle for good.
   async function permitted(handle: DirectoryHandle): Promise<boolean> {
-    return ((await handle.queryPermission?.({ mode: 'read' })) ?? 'granted') === 'granted';
+    return ((await handle.queryPermission?.(READ_WRITE)) ?? 'granted') === 'granted';
   }
 
   async function granted(): Promise<DirectoryHandle> {
     const handle = await root();
     if (!handle) throw new Error('No library folder is chosen');
-    if (!(await permitted(handle))) throw new Error('No permission to read the library folder');
+    if (!(await permitted(handle))) throw new Error('No permission to use the library folder');
     return handle;
   }
 
+  /** `.yuga-sync`, or null when there is none yet and `create` is false. */
+  async function syncDir(create: boolean): Promise<DirectoryHandle | null> {
+    const handle = await granted();
+    try {
+      return await handle.getDirectoryHandle(SYNC_DIR, { create });
+    } catch (e) {
+      if (!create && notFound(e)) return null;
+      throw e;
+    }
+  }
+
+  const syncFiles: SyncFiles = {
+    async list() {
+      const base = await syncDir(false);
+      if (!base) return [];
+      const files: { path: string; size: number }[] = [];
+      const walk = async (dir: DirectoryHandle, rel: string) => {
+        for await (const entry of dir.values()) {
+          if (!plainName(entry.name)) continue; // hidden, such as a write in progress
+          const path = rel ? `${rel}/${entry.name}` : entry.name;
+          if (entry.kind === 'directory') {
+            if (!rel) await walk(entry, path);
+          } else if (entry.name.endsWith('.json')) {
+            files.push({ path, size: (await entry.getFile()).size });
+          }
+        }
+      };
+      await walk(base, '');
+      return files;
+    },
+    async read(path) {
+      const parts = syncParts(path);
+      let dir = await syncDir(false);
+      if (!dir) throw new Error(`No sync file ${path}`);
+      for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+      const file = await (await dir.getFileHandle(parts.at(-1)!)).getFile();
+      if (file.size > MAX_SYNC_FILE_BYTES) throw new Error(`Sync file too large: ${path}`);
+      return file.text();
+    },
+    async write(path, text) {
+      const parts = syncParts(path);
+      let dir = (await syncDir(true))!;
+      for (const part of parts.slice(0, -1))
+        dir = await dir.getDirectoryHandle(part, { create: true });
+      const file = await dir.getFileHandle(parts.at(-1)!, { create: true });
+      if (!file.createWritable) throw new Error('This browser cannot write to the folder');
+      // Chromium writes to a hidden swap file and moves it into place on close.
+      const out = await file.createWritable();
+      await out.write(text);
+      await out.close();
+    },
+    async remove(path) {
+      const parts = syncParts(path);
+      let dir = await syncDir(false);
+      if (!dir) return;
+      try {
+        for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+        await dir.removeEntry?.(parts.at(-1)!);
+      } catch (e) {
+        if (!notFound(e)) throw e;
+      }
+    },
+  };
+
   return {
     remembersAccess: true,
+    syncFiles,
     async folder() {
       const handle = await root();
       return handle ? { name: handle.name } : null;
@@ -106,7 +208,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     async pick() {
       let handle: DirectoryHandle;
       try {
-        handle = await showDirectoryPicker({ id: 'yuga-library', mode: 'read' });
+        handle = await showDirectoryPicker({ id: 'yuga-library', ...READ_WRITE });
       } catch (e) {
         if (e instanceof DOMException && e.name === 'AbortError') return null;
         throw e;
@@ -125,12 +227,13 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     async reconnect() {
       const handle = await root();
       if (!handle) return false;
-      const ok = ((await handle.requestPermission?.({ mode: 'read' })) ?? 'granted') === 'granted';
+      const ok = ((await handle.requestPermission?.(READ_WRITE)) ?? 'granted') === 'granted';
       if (ok && onChange && !observer) await observe();
       return ok;
     },
-    watch(listener) {
+    watch(listener, sync) {
       onChange = listener;
+      onSync = sync ?? null;
       return observe().catch(() => false);
     },
     async list(onProgress) {

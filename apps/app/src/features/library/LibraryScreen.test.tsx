@@ -9,6 +9,9 @@ import {
 } from '../../test/fakePlatform.ts';
 import { renderWithProviders } from '../../test/render.tsx';
 import { createLibrary } from '../../library/library.ts';
+import { syncOnce } from '../../sync/engine.ts';
+import { folderTransport } from '../../sync/folderTransport.ts';
+import { memoryCloudFolder } from '../../test/memoryCloudFolder.ts';
 import { LibraryScreen } from './LibraryScreen.tsx';
 
 const EMMA = {
@@ -914,5 +917,44 @@ describe('exporting every book’s annotations', () => {
     await user.click(screen.getByRole('menuitem', { name: /as JSON/ }));
     expect(await screen.findByText(/No highlights, notes or bookmarks/)).toBeInTheDocument();
     expect(platform.exported).toEqual([]);
+  });
+});
+
+describe('sync', () => {
+  it('brings in another device’s changes on its own, and syncs on request', async () => {
+    const cloud = memoryCloudFolder();
+    // Another device, with the same book, renames it and syncs.
+    const other = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    const otherFiles = cloud.device();
+    const otherLibrary = createLibrary(other);
+    await otherLibrary.scan();
+    const [book] = await otherLibrary.listBooks();
+    await otherLibrary.updateBook(book!.id, {
+      ...(await otherLibrary.getBookDetails(book!.id))!,
+      title: 'Emma (annotated)',
+    });
+    await syncOnce(otherLibrary.sync, folderTransport(otherFiles, await otherLibrary.sync.node()));
+
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    Object.assign(platform.source, { syncFiles: cloud.device() });
+    cloud.deliver();
+    const user = userEvent.setup();
+    await renderWithProviders(<LibraryScreen />, platform);
+    expect(
+      await screen.findByRole('button', { name: /^Emma \(annotated\)/ }, { timeout: 5000 }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Sync now' }));
+    expect(await screen.findByText('Synced: everything was up to date.')).toBeInTheDocument();
+  });
+
+  it('offers no sync where the platform can’t write the folder', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    const user = userEvent.setup();
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    expect(screen.queryByRole('menuitem', { name: 'Sync now' })).not.toBeInTheDocument();
   });
 });

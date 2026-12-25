@@ -1,5 +1,5 @@
 "$schema" = "schemas/schema.json"
 
 [default]
-description = "Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them."
-permissions = ["allow-folder", "allow-pick", "allow-access", "allow-list", "allow-read", "allow-watch", "allow-calibre-libraries", "allow-calibre-books"]
+description = "Choose the library folder, list the books in it, read them, watch for changes, read Calibre's details for them, and read and write the sync files in its .yuga-sync folder."
+permissions = ["allow-folder", "allow-pick", "allow-access", "allow-list", "allow-read", "allow-watch", "allow-calibre-libraries", "allow-calibre-books", "allow-sync-list", "allow-sync-read", "allow-sync-write", "allow-sync-remove"]
