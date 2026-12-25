@@ -4,7 +4,7 @@
         <!-- Lends the app's exports (its cache's exports/ folder, nothing else)
              to the app the reader shares one with. -->
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="dev.yuga.export.ExportFileProvider"
             android:authorities="${applicationId}.yuga.exports"
             android:exported="false"
             android:grantUriPermissions="true">
