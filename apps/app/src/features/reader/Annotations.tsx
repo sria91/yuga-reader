@@ -6,7 +6,8 @@ import {
 } from '@yuga/reader';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { Annotation } from '../../library/annotations.ts';
-import { byPassage } from './passages.ts';
+import { byPassage } from '../../library/passages.ts';
+import { Menu } from '../../components/Menu.tsx';
 import { toolbarPosition } from './toolbarPosition.ts';
 import { usePanel } from './usePanel.ts';
 
@@ -265,12 +266,14 @@ export function AnnotationsPanel({
   annotations,
   onSelect,
   onDelete,
+  onExport,
   onClose,
 }: {
   annotations: Annotation[];
   onSelect: (annotation: Annotation) => void;
   /** A bookmark, or a passage's highlights. */
   onDelete: (group: Annotation[]) => void;
+  onExport: (how: 'markdown' | 'json' | 'copy') => void;
   onClose: () => void;
 }) {
   const panel = usePanel<HTMLElement>(onClose);
@@ -289,9 +292,22 @@ export function AnnotationsPanel({
         aria-labelledby={titleId}
         className="h-full w-96 max-w-[90%] overflow-y-auto border-l border-current/15 bg-(--reader-bg) p-3 shadow-lg"
       >
-        <h2 id={titleId} className="px-2 pb-2 font-semibold">
-          Notes and highlights
-        </h2>
+        <div className="flex items-center justify-between gap-2 pb-2">
+          <h2 id={titleId} className="px-2 font-semibold">
+            Notes and highlights
+          </h2>
+          {annotations.length > 0 && (
+            <Menu
+              label="Export"
+              buttonClassName="rounded-md px-2.5 py-1.5 text-sm font-medium hover:bg-current/10 aria-expanded:bg-current/10"
+              items={[
+                { label: 'Export as Markdown…', onSelect: () => onExport('markdown') },
+                { label: 'Export as JSON…', onSelect: () => onExport('json') },
+                { label: 'Copy as Markdown', onSelect: () => onExport('copy') },
+              ]}
+            />
+          )}
+        </div>
         {annotations.length === 0 ? (
           <p className="px-2 text-sm opacity-70">
             Nothing yet. Select text to highlight it, or bookmark a page with the bookmark button.

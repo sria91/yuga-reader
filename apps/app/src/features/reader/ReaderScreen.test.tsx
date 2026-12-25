@@ -488,6 +488,29 @@ describe('annotations in the reader', () => {
     expect(screen.queryByRole('toolbar')).toBeNull();
   });
 
+  it('exports the book’s annotations, or copies them as Markdown', async () => {
+    const user = userEvent.setup();
+    const { platform } = await openReader();
+    select('handsome, clever, and rich');
+    await user.click(screen.getByRole('button', { name: 'Pink highlight' }));
+    await vi.waitFor(() => expect(fake.drawn).toHaveLength(1));
+
+    await user.click(screen.getByRole('button', { name: 'Notes' }));
+    await user.click(screen.getByRole('button', { name: 'Export' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Export as Markdown…' }));
+    await vi.waitFor(() => expect(platform.exported).toHaveLength(1));
+    expect(platform.exported[0]).toMatchObject({ name: 'Emma.md', mime: 'text/markdown' });
+    expect(platform.exported[0]!.text).toContain('> handsome, clever, and rich\n\n*Pink*');
+    expect(await screen.findByRole('status')).toHaveTextContent('Exported as Markdown');
+
+    const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    await user.click(screen.getByRole('button', { name: 'Export' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Copy as Markdown' }));
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+    expect(writeText.mock.calls[0]![0]).toMatch(/^# Emma\n/);
+  });
+
   it('draws the book’s highlights when it opens', async () => {
     const env = await setup();
     await env.library.annotations.addHighlight(env.bookId, {

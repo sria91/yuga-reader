@@ -118,3 +118,41 @@ describe('annotations', () => {
     expect((await annotations.list(bookId)).map((a) => a.text)).toEqual(['Emma']);
   });
 });
+
+describe('annotations to export', () => {
+  it('gives the books that have some, by title, or the one asked for; not removed ones', async () => {
+    const platform = await createFakeLibraryPlatform(
+      {
+        ...BOOKS,
+        zola: { title: 'Zola', authors: [{ name: 'Émile Zola', sortName: null, role: 'aut' }] },
+      },
+      { 'emma.epub': 'emma', 'pride.epub': 'pride', 'zola.epub': 'zola' },
+    );
+    const library = createLibrary(platform);
+    await library.scan();
+    const books = await library.listBooks();
+    const id = (title: string) => books.find((b) => b.title === title)!.id;
+    const { annotations } = library;
+    await annotations.addBookmark(id('Zola'), { cfi: at('2/1:0'), text: 'Germinal' });
+    await annotations.addHighlight(id('Emma'), {
+      cfi: at('8,/1:0,/1:4'),
+      text: 'Last',
+      style: 'pink',
+    });
+    await annotations.addHighlight(id('Emma'), {
+      cfi: at('4,/1:0,/1:5'),
+      text: 'First',
+      style: 'blue',
+    });
+
+    const all = await annotations.exportable();
+    expect(all.map((b) => [b.title, b.authors, b.annotations.map((a) => a.text)])).toEqual([
+      ['Emma', [], ['First', 'Last']],
+      ['Zola', ['Émile Zola'], ['Germinal']],
+    ]);
+    expect((await annotations.exportable(id('Zola'))).map((b) => b.title)).toEqual(['Zola']);
+
+    await library.removeBooks([id('Zola')], true);
+    expect((await annotations.exportable()).map((b) => b.title)).toEqual(['Emma']);
+  });
+});

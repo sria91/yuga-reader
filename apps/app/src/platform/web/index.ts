@@ -65,6 +65,16 @@ export function createWebAdapter(): PlatformAdapter {
       window.open(onlineTranslateUrl(text), '_blank', 'noopener,noreferrer');
     },
     speech: webSpeechEngine(),
+    async exportFile({ name, mime, data }) {
+      const url = URL.createObjectURL(new Blob([data.slice()], { type: mime }));
+      const link = Object.assign(document.createElement('a'), { href: url, download: name });
+      document.body.append(link);
+      link.click();
+      link.remove();
+      // After the download has started.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return true;
+    },
   };
 }
 

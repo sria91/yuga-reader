@@ -13,6 +13,7 @@ import {
   type Cfi,
   type HighlightStyle,
 } from '@yuga/reader';
+import type { ExportBook } from './annotationExport.ts';
 import { uuidv7 } from './ids.ts';
 
 export type AnnotationKind = 'highlight' | 'bookmark';
@@ -134,6 +135,41 @@ export function createAnnotations(db: Database) {
         [bookId],
       );
       return rows.map(fromRow).sort(inBookOrder);
+    },
+
+    /**
+     * The books that have annotations, each with its own in book order, by
+     * title: to export. Books gone from the folder count; removed ones don't.
+     */
+    async exportable(bookId?: string): Promise<ExportBook[]> {
+      const only = bookId === undefined ? '' : ' AND book_id = ?';
+      const params = bookId === undefined ? [] : [bookId];
+      const books = await db.select<{ id: string; title: string; sort_title: string }>(
+        `SELECT b.id, b.title, b.sort_title FROM books b
+         WHERE b.deleted_at IS NULL${only.replace('book_id', 'b.id')} AND EXISTS (
+           SELECT 1 FROM annotations a WHERE a.book_id = b.id AND a.deleted_at IS NULL)`,
+        params,
+      );
+      const authors = await db.select<{ book_id: string; name: string }>(
+        `SELECT ba.book_id, a.name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
+         WHERE ba.role = 'aut'${only.replace('book_id', 'ba.book_id')}
+         ORDER BY ba.book_id, ba.position`,
+        params,
+      );
+      const rows = await db.select<AnnotationRow>(
+        `SELECT ${COLUMNS} FROM annotations WHERE deleted_at IS NULL${only}`,
+        params,
+      );
+      const byBook = new Map<string, Annotation[]>();
+      for (const a of rows.map(fromRow)) byBook.set(a.bookId, [...(byBook.get(a.bookId) ?? []), a]);
+      return books
+        .sort((x, y) => x.sort_title.localeCompare(y.sort_title))
+        .map((b) => ({
+          id: b.id,
+          title: b.title,
+          authors: authors.filter((a) => a.book_id === b.id).map((a) => a.name),
+          annotations: (byBook.get(b.id) ?? []).sort(inBookOrder),
+        }));
     },
 
     async addHighlight(

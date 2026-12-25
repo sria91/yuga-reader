@@ -204,12 +204,15 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     /** Look up and Translate requests, as `lookUp: text` / `translate: text`. */
     services: string[];
     speech: ReturnType<typeof fakeSpeech>;
+    /** Files handed over by `exportFile`. */
+    exported: { name: string; mime: string; text: string }[];
   }
 > {
   const db = createMemoryDatabase();
   await migrate(db);
   const opened: string[] = [];
   const services: string[] = [];
+  const exported: { name: string; mime: string; text: string }[] = [];
   return {
     info: async () => ({ kind: 'desktop', os: 'testos', coreVersion: '0.0.0-test' }),
     core: fakeCore(books),
@@ -228,6 +231,11 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
       services.push(`translate: ${text}`);
     },
     speech: fakeSpeech(),
+    exported,
+    async exportFile({ name, mime, data }) {
+      exported.push({ name, mime, text: new TextDecoder().decode(data) });
+      return true;
+    },
   };
 }
 

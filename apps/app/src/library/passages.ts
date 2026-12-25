@@ -1,4 +1,4 @@
-import type { Annotation } from '../../library/annotations.ts';
+import type { Annotation } from './annotations.ts';
 
 /**
  * Annotations as the reader shows them: the highlights of one passage (same

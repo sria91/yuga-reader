@@ -771,3 +771,69 @@ describe('stopping', () => {
     expect(await screen.findByRole('button', { name: /^Pride \(Calibre\)/ })).toBeInTheDocument();
   });
 });
+
+describe('exporting every book’s annotations', () => {
+  const setup = async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'emma.epub': 'emma',
+      'pride.epub': 'pride',
+    });
+    const library = createLibrary(platform);
+    await library.scan();
+    const books = await library.listBooks();
+    const emma = books.find((b) => b.title === 'Emma')!;
+    await library.annotations.addHighlight(emma.id, {
+      cfi: 'epubcfi(/6/4!/4/2,/1:0,/1:4)',
+      text: 'Emma Woodhouse',
+      style: 'green',
+      note: 'The heroine.',
+    });
+    await library.annotations.addBookmark(emma.id, { cfi: 'epubcfi(/6/6!/4/2/1:0)', text: 'Two' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    return platform;
+  };
+
+  it('exports them as a zip of Markdown files', async () => {
+    const user = userEvent.setup();
+    const platform = await setup();
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Export all annotations as Markdown…' }));
+    await waitFor(() => expect(platform.exported).toHaveLength(1));
+    const [file] = platform.exported;
+    expect(file!.name).toMatch(/^Yuga Reader annotations \d{4}-\d\d-\d\d\.zip$/);
+    expect(file!.mime).toBe('application/zip');
+    expect(file!.text).toContain('Emma - Jane Austen.md');
+    expect(file!.text).toContain('> Emma Woodhouse');
+    expect(screen.getByRole('status')).toHaveTextContent('Exported 2 annotations from 1 book.');
+  });
+
+  it('exports them as one JSON file, from the keyboard', async () => {
+    const user = userEvent.setup();
+    const platform = await setup();
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    expect(screen.getByRole('menuitem', { name: /as Markdown/ })).toHaveFocus();
+    await user.keyboard('{ArrowDown}{Enter}');
+    await waitFor(() => expect(platform.exported).toHaveLength(1));
+    const json = JSON.parse(platform.exported[0]!.text);
+    expect(json.books.map((b: { title: string }) => b.title)).toEqual(['Emma']);
+    expect(json.books[0].annotations[0]).toMatchObject({
+      kind: 'highlight',
+      styles: ['green'],
+      note: 'The heroine.',
+    });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.getByRole('button', { name: 'More' })).toHaveFocus();
+  });
+
+  it('says when there is nothing to export', async () => {
+    const user = userEvent.setup();
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    await user.click(screen.getByRole('menuitem', { name: /as JSON/ }));
+    expect(await screen.findByText(/No highlights, notes or bookmarks/)).toBeInTheDocument();
+    expect(platform.exported).toEqual([]);
+  });
+});

@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { readFile } from 'node:fs/promises';
 import type { Frame, Page, TestInfo } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
 import { libraryFolder } from './libraryFolder.ts';
@@ -455,4 +456,44 @@ test('reads aloud sentence by sentence, turning pages and chapters to follow', a
   const all = await said();
   expect(all.filter((s) => s.startsWith('Paragraph'))).toHaveLength(40);
   expect(all.at(-2)).toBe('Paragraph 20 of chapter two.');
+});
+
+test('exports a book’s annotations, and every book’s, as downloads on the web', async ({
+  page,
+}, testInfo) => {
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  await book.locator('p', { hasText: 'Paragraph 1 of chapter one' }).evaluate((p) => {
+    const range = p.ownerDocument.createRange();
+    range.selectNodeContents(p);
+    const selection = p.ownerDocument.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    p.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+  });
+  await page
+    .getByRole('toolbar', { name: 'Selected text' })
+    .getByRole('button', { name: 'Green highlight' })
+    .click();
+
+  await page.getByRole('button', { name: 'Notes' }).click();
+  await page.getByRole('button', { name: 'Export' }).click();
+  let download = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: 'Export as Markdown…' }).click();
+  const markdown = await download;
+  expect(markdown.suggestedFilename()).toBe('The Synthetic Voyage - Ada Example.md');
+  const text = await readFile(await markdown.path(), 'utf8');
+  expect(text).toContain('# The Synthetic Voyage');
+  expect(text).toContain('> Paragraph 1 of chapter one.');
+  expect(text).toContain('*Green*');
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Library' }).click();
+  await page.getByRole('button', { name: 'More' }).click();
+  download = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: 'Export all annotations as JSON…' }).click();
+  const json = JSON.parse(await readFile(await (await download).path(), 'utf8'));
+  expect(json.books).toHaveLength(1);
+  expect(json.books[0].annotations[0]).toMatchObject({ kind: 'highlight', styles: ['green'] });
+  await expect(page.getByText('Exported 1 annotation from 1 book.')).toBeVisible();
 });

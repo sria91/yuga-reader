@@ -13,6 +13,7 @@ import {
   type TocItem,
 } from '@yuga/reader';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { bookFile, bookMarkdown } from '../../library/annotationExport.ts';
 import type { Annotation } from '../../library/annotations.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
@@ -84,6 +85,13 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     save: (note: string) => Promise<void>;
   } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  // A passing word that something worked ("Copied"): it goes by itself.
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 3000);
+    return () => clearTimeout(timer);
+  }, [notice]);
   const main = useRef<HTMLElement>(null);
   const [bounds, setBounds] = useState({ width: 0, height: 0 });
   const [settings, setSettings] = useState<ReaderSettings>(defaultReaderSettings);
@@ -125,6 +133,23 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     controller.current?.clearSelection();
     setSelection(null);
     setTapped(null);
+  };
+
+  /** This book's annotations, saved or shared as a file, or copied. */
+  const exportNotes = async (how: 'markdown' | 'json' | 'copy') => {
+    setProblem(null);
+    try {
+      const [book] = await library.annotations.exportable(bookId);
+      if (!book) return;
+      if (how === 'copy') {
+        await navigator.clipboard.writeText(bookMarkdown(book));
+        setNotice('Copied as Markdown');
+      } else if (await platform.exportFile(bookFile(book, how))) {
+        setNotice(`Exported as ${how === 'markdown' ? 'Markdown' : 'JSON'}`);
+      }
+    } catch (e) {
+      setProblem(`Could not export: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const copy = (text: string) => {
@@ -388,6 +413,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           color: theme.text,
           colorScheme: settings.theme === 'dark' ? 'dark' : 'light',
           '--reader-bg': theme.background,
+          '--menu-bg': theme.background,
         } as CSSProperties
       }
       className="flex h-dvh flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
@@ -504,6 +530,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
                 for (const a of group) await library.annotations.remove(a.id);
               }).catch(() => {})
             }
+            onExport={(how) => void exportNotes(how)}
             onClose={() => setPanel(null)}
           />
         )}
@@ -609,6 +636,14 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
             onRate={(speechRate) => changeSettings({ speechRate })}
             onStop={readAloud.stop}
           />
+        )}
+        {notice && !problem && (
+          <p
+            role="status"
+            className="absolute inset-x-4 bottom-3 z-20 mx-auto w-fit rounded-md bg-stone-800 px-3 py-2 text-sm text-white shadow"
+          >
+            {notice}
+          </p>
         )}
         {problem && (
           <p

@@ -21,6 +21,14 @@ import { webSpeechEngine } from './webSpeech.ts';
 const textService = (command: 'look_up' | 'translate', text: string) =>
   invoke<boolean>(`plugin:text-services|${command}`, { text });
 
+function base64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
 const androidSpeech: SpeechEngine = {
   speak: (text, { lang, rate }) =>
     invoke<boolean>('plugin:text-services|speak', { text, lang, rate }),
@@ -127,5 +135,8 @@ export function createTauriAdapter(): PlatformAdapter {
     },
     // Android's webview has no Web Speech API: its speech engine, natively.
     speech: /Android/i.test(navigator.userAgent) ? androidSpeech : webSpeechEngine(),
+    // tauri-plugin-export: base64 crosses the same way everywhere, Android too.
+    exportFile: ({ name, mime, data }) =>
+      invoke<boolean>('plugin:export|save', { name, mime, data: base64(data) }),
   };
 }

@@ -17,6 +17,8 @@ import { useCollections } from '../../library/useCollections.ts';
 import { CollectionBar, CollectionDialog } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
 import { SelectionBar } from './Selection.tsx';
+import { Menu } from '../../components/Menu.tsx';
+import { libraryFile } from '../../library/annotationExport.ts';
 import { CalibreImportDialog, CalibreImportSummaryView } from './CalibreImport.tsx';
 
 const buttonClass =
@@ -123,6 +125,29 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
   });
   const [calibreDialog, setCalibreDialog] = useState(false);
   const [calibreSummary, setCalibreSummary] = useState<CalibreImportSummary | null>(null);
+  const [exported, setExported] = useState<string | null>(null);
+
+  /** Every book's annotations, as a zip of Markdown files or one JSON file. */
+  const exportAll = async (format: 'markdown' | 'json') => {
+    setExported(null);
+    try {
+      const books = await library.annotations.exportable();
+      if (!books.length) {
+        setExported('No highlights, notes or bookmarks to export yet.');
+        return;
+      }
+      const count = books.reduce((n, b) => n + b.annotations.length, 0);
+      if (await platform.exportFile(libraryFile(books, format))) {
+        setExported(
+          `Exported ${count === 1 ? '1 annotation' : `${count} annotations`} from ${
+            books.length === 1 ? '1 book' : `${books.length} books`
+          }.`,
+        );
+      }
+    } catch (e) {
+      setExported(`Could not export: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
 
   return (
     <div className="flex min-h-dvh flex-col bg-stone-50 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-stone-900 dark:bg-stone-900 dark:text-stone-100">
@@ -168,6 +193,20 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
             >
               Change folder
             </button>
+            <Menu
+              label="More"
+              buttonClassName={`${buttonClass} aria-expanded:bg-stone-100 dark:aria-expanded:bg-stone-800`}
+              items={[
+                {
+                  label: 'Export all annotations as Markdown…',
+                  onSelect: () => void exportAll('markdown'),
+                },
+                {
+                  label: 'Export all annotations as JSON…',
+                  onSelect: () => void exportAll('json'),
+                },
+              ]}
+            />
           </div>
         )}
       </header>
@@ -190,6 +229,7 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
       <div role="status" aria-live="polite" className="px-6 empty:hidden">
         <ScanStatus scan={scan} />
         {calibreSummary && <CalibreImportSummaryView summary={calibreSummary} />}
+        {exported && <p className="py-2 text-sm">{exported}</p>}
       </div>
 
       <main className={`flex flex-1 flex-col ${selecting ? 'pb-36' : ''}`}>

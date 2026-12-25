@@ -234,6 +234,11 @@ export interface PlatformAdapter {
   translate(text: string): Promise<void>;
   /** Null where nothing can read aloud. */
   speech: SpeechEngine | null;
+  /**
+   * Hands over a file the app made: a Save dialog on desktop, a download on
+   * the web, the share sheet on iOS and Android. False if cancelled.
+   */
+  exportFile(file: { name: string; mime: string; data: Uint8Array }): Promise<boolean>;
 }
 
 const STORAGE_PATH = /^covers\/(?!\.)[A-Za-z0-9._-]+$/;
