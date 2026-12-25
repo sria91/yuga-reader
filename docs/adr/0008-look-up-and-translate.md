@@ -21,11 +21,15 @@ The book's text is the reader's own: it shouldn't leave the device unless they a
     inside Apple's own text views, so Translate goes online.
   - iOS: the system definition sheet (`UIReferenceLibraryViewController`), and its Translate
     sheet on iOS 17.4 and later.
-  - Android: Look up offers the apps that take selected text (`ACTION_PROCESS_TEXT`), from a
-    chooser. Translate goes to a translator app (`ACTION_TRANSLATE`, then Google Translate).
+  - Android: Look up offers the dictionary apps among those that take selected text
+    (`ACTION_PROCESS_TEXT`), from a chooser if there are several. Apps that take selected
+    text without defining it are left out: search, reading aloud (TalkBack's Select to Speak)
+    and translators. Translate goes to a known translator app (Google Translate, Microsoft
+    Translator, DeepL, Yandex, Papago), else to another app for `ACTION_TRANSLATE` but not
+    the Google app's, which only searches the web for the text.
 - **Else online, in the browser:** Wiktionary in the interface language for Look up, and Google
   Translate into the interface language for Translate. This covers Windows, Linux, the web,
-  macOS's Translate, and phones without a translator.
+  macOS's Translate, and Android phones without a dictionary or translator app.
 - **Only on the reader's request.** Text goes to an online service only when they choose the
   button, and the address the browser opens shows where.
 

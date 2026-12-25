@@ -59,7 +59,7 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
   const progress = await page.getByTestId('reader-progress').textContent();
 
   // Back in the library, the book shows progress.
-  await page.getByRole('button', { name: '← Library' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await expect(page.getByRole('progressbar')).toBeVisible();
 
   // Survives a full reload: the position comes from the database.
@@ -72,7 +72,7 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
 
   // Closing and resizing must not throw (foliate-js patch 0001).
   await page.setViewportSize({ width: 700, height: 600 });
-  await page.getByRole('button', { name: '← Library' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
   await page.waitForTimeout(500);
 });

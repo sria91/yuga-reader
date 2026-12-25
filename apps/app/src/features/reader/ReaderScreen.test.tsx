@@ -172,7 +172,7 @@ describe('ReaderScreen', () => {
     const { platform, bookId } = await setup();
     const onClose = vi.fn();
     await renderWithProviders(<ReaderScreen bookId={bookId} onClose={onClose} />, platform);
-    await userEvent.click(await screen.findByRole('button', { name: '← Library' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Library' }));
     expect(onClose).toHaveBeenCalled();
   });
 
@@ -460,6 +460,18 @@ describe('annotations in the reader', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Could not translate the text: No translator',
     );
+  });
+
+  it('keeps the toolbar through a relocate to the same page, not to another', async () => {
+    await openReader();
+    const page = (cfi: string) => act(() => fake.relocate!({ cfi: cfi as never, fraction: 0.1 }));
+    page('epubcfi(/6/4!/4,/2/1:0,/8/1:20)');
+    select('rich');
+    // A touch screen snaps the page into place as the long press ends.
+    page('epubcfi(/6/4!/4,/2/1:0,/8/1:20)');
+    expect(screen.getByRole('toolbar', { name: 'Selected text' })).toBeInTheDocument();
+    page('epubcfi(/6/4!/4,/10/1:0,/16/1:20)');
+    expect(screen.queryByRole('toolbar')).toBeNull();
   });
 
   it('draws the book’s highlights when it opens', async () => {

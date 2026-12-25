@@ -71,7 +71,7 @@ test('a rescan adds new books and hides removed ones, which come back at their p
   await expect(page.getByRole('article')).toHaveCount(1);
 
   const progress = await readIntoChapterTwo(page);
-  await page.getByRole('button', { name: '← Library' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
 
   await folder.put('Hostile/scripts.epub', 'hostile/scripted-content.epub');
   await folder.remove('voyage.epub');

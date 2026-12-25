@@ -6,8 +6,8 @@
 //!
 //! - macOS: Look up opens the Dictionary app (`dict://`); no translator.
 //! - iOS: the system's definition sheet, and its Translate sheet (iOS 17.4+).
-//! - Android: the apps that handle selected text (`PROCESS_TEXT`) for Look up,
-//!   and a translator app for Translate.
+//! - Android: a dictionary app among those that take selected text
+//!   (`PROCESS_TEXT`) for Look up, and a translator app for Translate.
 //! - Windows and Linux: neither.
 
 use tauri::plugin::{Builder, TauriPlugin};

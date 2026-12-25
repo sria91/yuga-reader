@@ -17,6 +17,7 @@ import type { Annotation } from '../../library/annotations.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { AnnotationsPanel, BookmarkIcon, HighlightToolbar, NoteDialog } from './Annotations.tsx';
+import { BackIcon, ContentsIcon, NotesIcon } from './HeaderIcons.tsx';
 import { LinkDialog } from './LinkDialog.tsx';
 import { SearchIcon, SearchPanel } from './SearchPanel.tsx';
 import { noSearch, type SearchState } from './searchState.ts';
@@ -28,6 +29,7 @@ const SAVE_DELAY_MS = 500;
 const LOOK_UP_MAX_CHARS = 100;
 /** As MAX_TEXT_CHARS in tauri-plugin-text-services. */
 const TRANSLATE_MAX_CHARS = 5_000;
+const touchScreen = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 const fits = (text: string, max: number) => {
   const length = text.trim().length;
   return length > 0 && length <= max;
@@ -253,6 +255,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     let cancelled = false;
     let reader: ReaderController | null = null;
     let pending: RelocateEvent | null = null;
+    let shownPage: RelocateEvent['cfi'] | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const flush = () => {
@@ -283,9 +286,14 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       controller.current = reader;
       reader.on('relocate', (e) => {
         setLocation(e);
-        // The toolbar's text has left the screen.
-        setSelection(null);
-        setTapped(null);
+        // The toolbar's text has left the screen. Only if the page changed:
+        // on a touch screen every touch ends with a relocate, to snap the
+        // page into place, also the long press that selects text.
+        if (e.cfi !== shownPage) {
+          setSelection(null);
+          setTapped(null);
+        }
+        shownPage = e.cfi;
         pending = e;
         clearTimeout(timer);
         timer = setTimeout(flush, SAVE_DELAY_MS);
@@ -366,7 +374,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   // Chrome follows the reading theme; hovers and borders derive from the text colour.
   const theme = THEMES[settings.theme];
   const buttonClass =
-    'rounded-md px-3 py-2 text-sm font-medium hover:bg-current/10 disabled:opacity-40 aria-expanded:bg-current/10';
+    'shrink-0 rounded-md px-2.5 py-2 text-sm font-medium sm:px-3 hover:bg-current/10 disabled:opacity-40 aria-expanded:bg-current/10';
 
   return (
     <div
@@ -381,9 +389,15 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       }
       className="flex h-dvh flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
     >
-      <header className="flex items-center gap-2 border-b border-current/15 px-2 py-2">
-        <button type="button" className={buttonClass} onClick={onClose}>
-          ← Library
+      {/* On phones the buttons are icons only, so the header fits on one row. */}
+      <header className="flex items-center gap-0.5 border-b border-current/15 px-1 py-2 sm:gap-2 sm:px-2">
+        <button
+          type="button"
+          className={`${buttonClass} inline-flex items-center gap-1`}
+          onClick={onClose}
+        >
+          <BackIcon className="h-4 w-4 max-sm:h-5 max-sm:w-5" />
+          <span className="sr-only sm:not-sr-only">Library</span>
         </button>
         <h1 className="min-w-0 flex-1 truncate text-center text-sm font-medium">{title}</h1>
         <button
@@ -393,7 +407,8 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           aria-expanded={panel === 'toc'}
           onClick={() => setPanel((p) => (p === 'toc' ? null : 'toc'))}
         >
-          Contents
+          <ContentsIcon className="h-5 w-5 sm:hidden" />
+          <span className="sr-only sm:not-sr-only">Contents</span>
         </button>
         <button
           type="button"
@@ -423,7 +438,8 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           aria-expanded={panel === 'notes'}
           onClick={() => setPanel((p) => (p === 'notes' ? null : 'notes'))}
         >
-          Notes
+          <NotesIcon className="h-5 w-5 sm:hidden" />
+          <span className="sr-only sm:not-sr-only">Notes</span>
         </button>
         <button
           type="button"
@@ -505,6 +521,8 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
             rect={selection.rect}
             bounds={bounds}
             current={null}
+            // Touch screens show their own menu by a selection: keep clear of it.
+            docked={touchScreen}
             onStyle={(style) => void highlightSelection(style).catch(() => {})}
             onNote={() => {
               const s = selection;

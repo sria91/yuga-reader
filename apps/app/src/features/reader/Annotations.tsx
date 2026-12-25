@@ -7,6 +7,7 @@ import {
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { Annotation } from '../../library/annotations.ts';
 import { byPassage } from './passages.ts';
+import { toolbarPosition } from './toolbarPosition.ts';
 import { usePanel } from './usePanel.ts';
 
 const STYLE_LABELS: Record<HighlightStyle, string> = {
@@ -72,6 +73,7 @@ export function HighlightToolbar({
   rect,
   bounds,
   current,
+  docked = false,
   onStyle,
   onNote,
   onCopy,
@@ -85,6 +87,8 @@ export function HighlightToolbar({
   bounds: { width: number; height: number };
   /** The passage's styles, if it is highlighted already; each one toggles. */
   current: HighlightStyle[] | null;
+  /** At the reader's bottom (or top), not by the text: see toolbarPosition. */
+  docked?: boolean;
   onStyle: (style: HighlightStyle) => void;
   onNote: () => void;
   onCopy: () => void;
@@ -112,14 +116,7 @@ export function HighlightToolbar({
     if (el && el.offsetWidth > 0) setSize({ width: el.offsetWidth, height: el.offsetHeight });
   }, [bounds.width, onDelete, onLookUp, onTranslate]);
 
-  // Above the text if there is room, else below it; never off either side.
-  const above = rect.top - size.height - 8;
-  const top = Math.max(
-    0,
-    above >= 0 ? above : Math.min(rect.top + rect.height + 8, bounds.height - size.height),
-  );
-  const centre = rect.left + rect.width / 2 - size.width / 2;
-  const left = Math.max(8, Math.min(centre, bounds.width - size.width - 8));
+  const { top, left } = toolbarPosition(rect, bounds, size, docked);
 
   return (
     <div
