@@ -22,6 +22,16 @@ export function RescanIcon({ className = size }: IconProps) {
   );
 }
 
+/** Two devices' changes going both ways. */
+export function SyncIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M4.5 9.5h13l-3.5-3.5" />
+      <path d="M19.5 14.5h-13l3.5 3.5" />
+    </svg>
+  );
+}
+
 export function StopIcon({ className = size }: IconProps) {
   return (
     <svg {...stroke} className={className}>

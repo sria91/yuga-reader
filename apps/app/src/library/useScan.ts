@@ -86,7 +86,7 @@ class Scanner {
    * happen where the platform can watch the folder, otherwise each time the
    * app comes back to the foreground. Starts once; later calls do nothing.
    */
-  watch(platform: PlatformAdapter, rescan: () => Promise<void>) {
+  watch(platform: PlatformAdapter, rescan: () => Promise<void>, onSync?: () => void) {
     if (this.watching) return;
     this.watching = true;
     const { source } = platform;
@@ -103,7 +103,7 @@ class Scanner {
       this.quiet = setTimeout(() => void scanIfReadable(), QUIET_MS);
     };
     void source
-      .watch(changed)
+      .watch(changed, onSync)
       .catch(() => false)
       .then((watched) => {
         // A snapshot of picked files (some browsers) never changes: nothing to rescan.
@@ -174,13 +174,17 @@ export function useLibraryFolder() {
 
   /**
    * The scan on app start, once per session once access is granted, and the
-   * rescans on later changes to the folder.
+   * rescans on later changes to the folder. `onSync` hears of changes to the
+   * sync files, where the folder is watched.
    */
-  const scanOnStart = useCallback(() => {
-    if (folderQuery.data?.access !== 'granted') return;
-    scanner.watch(platform, rescan);
-    if (!scanner.started) void rescan();
-  }, [scanner, platform, folderQuery.data?.access, rescan]);
+  const scanOnStart = useCallback(
+    (onSync?: () => void) => {
+      if (folderQuery.data?.access !== 'granted') return;
+      scanner.watch(platform, rescan, onSync);
+      if (!scanner.started) void rescan();
+    },
+    [scanner, platform, folderQuery.data?.access, rescan],
+  );
 
   return {
     folder: folderQuery.data,

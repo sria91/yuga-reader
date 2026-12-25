@@ -7,6 +7,10 @@ const COMMANDS: &[&str] = &[
     "watch",
     "calibre_libraries",
     "calibre_books",
+    "sync_list",
+    "sync_read",
+    "sync_write",
+    "sync_remove",
 ];
 
 fn main() {

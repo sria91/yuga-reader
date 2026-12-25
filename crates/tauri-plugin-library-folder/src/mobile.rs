@@ -77,8 +77,37 @@ impl<R: Runtime> LibraryFolder<R> {
     }
 
     /// Neither platform can watch a folder tree for others' changes reliably.
-    pub fn watch(&self, _on_change: impl Fn() + Send + Sync + 'static) -> Result<bool> {
+    pub fn watch(
+        &self,
+        _on_change: impl Fn() + Send + Sync + 'static,
+        _on_sync: impl Fn() + Send + Sync + 'static,
+    ) -> Result<bool> {
         Ok(false)
+    }
+
+    // Sync files on iOS and Android come with their own commit.
+    pub fn sync_list(&self) -> Result<Vec<crate::SyncFile>> {
+        Err(Error::Platform(
+            "Sync isn't available on this device yet.".into(),
+        ))
+    }
+
+    pub fn sync_read(&self, _path: &str) -> Result<String> {
+        Err(Error::Platform(
+            "Sync isn't available on this device yet.".into(),
+        ))
+    }
+
+    pub fn sync_write(&self, _path: &str, _text: &str) -> Result<()> {
+        Err(Error::Platform(
+            "Sync isn't available on this device yet.".into(),
+        ))
+    }
+
+    pub fn sync_remove(&self, _path: &str) -> Result<()> {
+        Err(Error::Platform(
+            "Sync isn't available on this device yet.".into(),
+        ))
     }
 
     /// Calibre libraries are a desktop affair: Calibre itself runs only there.

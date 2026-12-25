@@ -163,15 +163,36 @@ export interface LibrarySource {
    */
   inspect?(ref: string): Promise<SourceInspection>;
   /**
-   * Calls `onChange` whenever something in the folder may have changed, for as
-   * long as the app runs, following the folder when another is picked. A later
-   * call replaces the listener. Resolves to false where the platform can't
-   * watch (iOS, Android, most browsers): the app rescans on returning to the
-   * foreground instead.
+   * Calls `onChange` whenever a book in the folder may have changed, and
+   * `onSync` when the sync files may have (another device synced), for as
+   * long as the app runs, following the folder when another is picked. A
+   * later call replaces the listeners. Resolves to false where the platform
+   * can't watch (iOS, Android, most browsers): the app rescans and syncs on
+   * returning to the foreground instead.
    */
-  watch(onChange: () => void): Promise<boolean>;
+  watch(onChange: () => void, onSync?: () => void): Promise<boolean>;
+  /**
+   * The folder's `.yuga-sync` folder, where Yuga's devices swap their changes
+   * through whatever syncs the library folder (ADR-0012). Missing where the
+   * platform can't write to the folder.
+   */
+  readonly syncFiles?: SyncFiles;
   /** Calibre libraries in the folder, where the platform can read them (desktop). */
   readonly calibre?: CalibreSource;
+}
+
+/**
+ * Sync files: the only files the app writes in the library folder. Paths are
+ * relative to `.yuga-sync`: `<device>/<file>.json`, plain names only.
+ */
+export interface SyncFiles {
+  /** Every sync file; none before the first sync. */
+  list(): Promise<{ path: string; size: number }[]>;
+  read(path: string): Promise<string>;
+  /** Writes the file whole: other devices never see part of it. */
+  write(path: string, text: string): Promise<void>;
+  /** One already gone is fine. */
+  remove(path: string): Promise<void>;
 }
 
 /** One EPUB in a Calibre library, with Calibre's details; null or empty where Calibre has none. */

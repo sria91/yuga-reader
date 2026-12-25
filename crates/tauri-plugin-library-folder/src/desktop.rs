@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{Access, CalibreBook, Error, Folder, Listing, Result, calibre, walk, watch};
+use crate::{
+    Access, CalibreBook, Error, Folder, Listing, Result, SyncFile, calibre, sync_files, walk, watch,
+};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -21,6 +23,7 @@ type OnChange = Arc<dyn Fn() + Send + Sync>;
 /// Who to tell about changes, and the watcher of the current folder.
 struct Watching {
     on_change: OnChange,
+    on_sync: OnChange,
     watcher: Option<notify::RecommendedWatcher>,
 }
 
@@ -71,7 +74,7 @@ impl<R: Runtime> LibraryFolder<R> {
         save(&self.config, &Saved { path: path.clone() })?;
         let folder = folder_of(&path);
         if let Some(watching) = self.watching.lock().unwrap().as_mut() {
-            watching.watcher = start(&path, &watching.on_change);
+            watching.watcher = start(&path, &watching.on_change, &watching.on_sync);
         }
         *self.root.lock().unwrap() = Some(path);
         Ok(Some(folder))
@@ -109,26 +112,62 @@ impl<R: Runtime> LibraryFolder<R> {
         calibre::read_books(&self.root()?)
     }
 
-    /// Reports changes to `on_change`, replacing any earlier listener (a
-    /// reloaded webview asks again).
-    pub fn watch(&self, on_change: impl Fn() + Send + Sync + 'static) -> Result<bool> {
+    /// Reports changes to books to `on_change`, and to sync files to
+    /// `on_sync`, replacing any earlier listeners (a reloaded webview asks again).
+    pub fn watch(
+        &self,
+        on_change: impl Fn() + Send + Sync + 'static,
+        on_sync: impl Fn() + Send + Sync + 'static,
+    ) -> Result<bool> {
         let on_change: OnChange = Arc::new(on_change);
+        let on_sync: OnChange = Arc::new(on_sync);
         let watcher = self
             .root
             .lock()
             .unwrap()
             .as_deref()
-            .and_then(|root| start(root, &on_change));
-        *self.watching.lock().unwrap() = Some(Watching { on_change, watcher });
+            .and_then(|root| start(root, &on_change, &on_sync));
+        *self.watching.lock().unwrap() = Some(Watching {
+            on_change,
+            on_sync,
+            watcher,
+        });
         Ok(true)
+    }
+
+    pub fn sync_list(&self) -> Result<Vec<SyncFile>> {
+        Ok(sync_files::list(&self.root()?)?
+            .into_iter()
+            .map(|e| SyncFile {
+                path: e.path,
+                size: e.size,
+            })
+            .collect())
+    }
+
+    pub fn sync_read(&self, path: &str) -> Result<String> {
+        String::from_utf8(sync_files::read(&self.root()?, path)?)
+            .map_err(|_| Error::Platform(format!("Sync file {path} is not text")))
+    }
+
+    pub fn sync_write(&self, path: &str, text: &str) -> Result<()> {
+        sync_files::write(&self.root()?, path, text.as_bytes())
+    }
+
+    pub fn sync_remove(&self, path: &str) -> Result<()> {
+        sync_files::remove(&self.root()?, path)
     }
 }
 
 /// A folder that can't be watched (an unplugged drive) is still scanned on
 /// start and by hand.
-fn start(root: &Path, on_change: &OnChange) -> Option<notify::RecommendedWatcher> {
-    let on_change = on_change.clone();
-    watch::start(root, move || on_change())
+fn start(
+    root: &Path,
+    on_change: &OnChange,
+    on_sync: &OnChange,
+) -> Option<notify::RecommendedWatcher> {
+    let (on_change, on_sync) = (on_change.clone(), on_sync.clone());
+    watch::start(root, move || on_change(), move || on_sync())
         .inspect_err(|e| eprintln!("library-folder: not watching {}: {e}", root.display()))
         .ok()
 }

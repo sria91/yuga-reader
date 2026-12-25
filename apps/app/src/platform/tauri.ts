@@ -106,11 +106,22 @@ export function createTauriAdapter(): PlatformAdapter {
         cover: cover && { bytes: new Uint8Array(cover.bytes), thumbnail: cover.thumbnail },
       };
     },
-    watch(onChange) {
-      const changed = new Channel<null>();
-      changed.onmessage = () => onChange();
+    watch(onChange, onSync) {
+      const changed = new Channel<'books' | 'sync'>();
+      changed.onmessage = (what) => (what === 'sync' ? onSync?.() : onChange());
       return call<boolean>('watch', { changed });
     },
+    // iOS and Android write their folders their own way: coming with their own commit.
+    ...(/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+      ? {}
+      : {
+          syncFiles: {
+            list: () => call<{ path: string; size: number }[]>('sync_list'),
+            read: (path: string) => call<string>('sync_read', { path }),
+            write: (path: string, text: string) => call<void>('sync_write', { path, text }),
+            remove: (path: string) => call<void>('sync_remove', { path }),
+          },
+        }),
     // Empty lists on iOS and Android, where the plugin doesn't look for Calibre.
     calibre: {
       libraries: () => call<string[]>('calibre_libraries'),

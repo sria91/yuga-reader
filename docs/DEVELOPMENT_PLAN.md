@@ -84,7 +84,7 @@ Both implementations must pass the same **contract test suite** (§6.3).
 | `annotations`                     | id, book_id, type (highlight/note/bookmark), cfi_range, text, note, colour, created_at, updated_at, deleted_at                                                                                                                                                                    |
 | `settings`                        | key, value_json (global + per-book overrides)                                                                                                                                                                                                                                     |
 | `books_fts`                       | FTS5 over title, authors, series, tags, description                                                                                                                                                                                                                               |
-| `sync_log`                        | entity, entity_id, op, hlc_timestamp (phase 2)                                                                                                                                                                                                                                    |
+| `sync_fields`, `sync_dirty`       | entity, key, field, hlc, value_json, pending; triggers mark changed fields in sync_dirty (ADR-0012)                                                                                                                                                                               |
 
 Rules:
 
@@ -142,10 +142,13 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 
 **Exit:** Annotations survive book re-import (matched by content hash) and render at correct ranges across all platforms.
 
-### Phase 4 — Sync and accounts (weeks 13–16)
+### Phase 4 — Sync (weeks 13–16)
 
-- `server/`: Axum + Postgres; auth (OAuth/passkeys); S3-compatible storage for book files (opt-in).
+- ~~`server/`: Axum + Postgres; auth (OAuth/passkeys); S3-compatible storage for book files (opt-in).~~ Dropped: sync goes through the library folder the reader already syncs with a cloud drive (OneDrive, Dropbox, Google Drive, iCloud Drive), with no account or server (ADR-0012).
 - Local-first sync: change log with hybrid logical clocks; last-writer-wins per field for metadata and reading state; union merge for annotations.
+  - Done: the sync model (ADR-0012). Triggers mark each changed field; changes are stamped with an HLC and merged per field on each device; books match across devices by content hash; changes wait for books a device doesn't have. Property tests and a three-device simulation with offline spells and scrambled delivery (`apps/app/src/sync/`).
+  - Done: sync through the library folder on desktop and in Chromium. Each device writes numbered files of its own in `.yuga-sync/<device>/`, reads the others' in order and waits at gaps, and compacts its own; "Sync now" in the More menu, and syncing on start, on change, on returning and when the watcher sees another device's file.
+  - Next: iOS and Android write access to the folder.
 - Background sync on mobile (platform plugins), conflict-free progress ("furthest read wins" with user prompt on large jumps).
 - Optional: OPDS catalogue browsing, KOReader sync protocol compatibility.
 
@@ -232,8 +235,7 @@ It covers import, storage round-trip, DB CRUD, migrations from every previous sc
 
 - Property-based tests (`proptest`) of the merge function: commutativity, idempotence, convergence across random operation interleavings.
 - Multi-client simulation harness: N simulated clients, random offline periods, clock skew, duplicated/reordered/dropped messages → assert convergence.
-- Server API contract tests (OpenAPI schema + Schemathesis).
-- Load test (k6): 10k users syncing concurrently.
+- Folder simulation: devices exchanging files through a simulated cloud drive that delivers late, out of order and half-written, with compaction → assert convergence.
 
 ### 6.6 EPUB test corpus (`packages/test-corpus`)
 
@@ -323,16 +325,16 @@ Optional: a device cloud (BrowserStack/Firebase Test Lab) for wider coverage bef
 
 ## 8. Risk register
 
-| Risk                                                           | Impact            | Mitigation                                                   | Check by |
-| -------------------------------------------------------------- | ----------------- | ------------------------------------------------------------ | -------- |
-| WebView rendering differences across platforms                 | Broken layouts    | Visual regression per engine; corpus tests in CI             | Phase 1  |
-| Tauri mobile plugin gaps (file import, share, background sync) | Blocked features  | Prototype every native plugin in Phase 0–1                   | Phase 1  |
-| OPFS/wa-sqlite limits on Safari                                | Web data loss     | Persistence permission request, export/backup, storage tests | Phase 1  |
-| Annotation anchor drift after re-render                        | Lost highlights   | CFI + text-quote fallback anchoring; cross-platform tests    | Phase 3  |
-| Sync conflicts / data loss                                     | User trust        | Property tests, simulation harness, server-side history      | Phase 4  |
-| Malicious EPUBs                                                | Security incident | Sandbox, CSP, fuzzing, hostile corpus                        | Ongoing  |
-| App store review (iOS file handling, privacy labels)           | Release delay     | Early TestFlight, privacy manifest from Phase 0              | Phase 5  |
-| Large libraries degrade performance                            | Poor UX           | Virtualisation, budgets enforced nightly                     | Phase 2  |
+| Risk                                                           | Impact            | Mitigation                                                      | Check by |
+| -------------------------------------------------------------- | ----------------- | --------------------------------------------------------------- | -------- |
+| WebView rendering differences across platforms                 | Broken layouts    | Visual regression per engine; corpus tests in CI                | Phase 1  |
+| Tauri mobile plugin gaps (file import, share, background sync) | Blocked features  | Prototype every native plugin in Phase 0–1                      | Phase 1  |
+| OPFS/wa-sqlite limits on Safari                                | Web data loss     | Persistence permission request, export/backup, storage tests    | Phase 1  |
+| Annotation anchor drift after re-render                        | Lost highlights   | CFI + text-quote fallback anchoring; cross-platform tests       | Phase 3  |
+| Sync conflicts / data loss                                     | User trust        | Property tests, simulation harness, compaction keeps all values | Phase 4  |
+| Malicious EPUBs                                                | Security incident | Sandbox, CSP, fuzzing, hostile corpus                           | Ongoing  |
+| App store review (iOS file handling, privacy labels)           | Release delay     | Early TestFlight, privacy manifest from Phase 0                 | Phase 5  |
+| Large libraries degrade performance                            | Poor UX           | Virtualisation, budgets enforced nightly                        | Phase 2  |
 
 ---
 

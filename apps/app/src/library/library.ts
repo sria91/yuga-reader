@@ -17,6 +17,8 @@ import { createAnnotations, type Annotations } from './annotations.ts';
 import { createReadingStats, type ReadingStats } from './readingStats.ts';
 import { collectionFilter, createCollections, type Collections } from './collections.ts';
 import { uuidv7 } from './ids.ts';
+import { muted } from '../sync/mute.ts';
+import { createSyncStore, type SyncStore } from '../sync/store.ts';
 
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
@@ -212,6 +214,8 @@ export interface Library {
   annotations: Annotations;
   /** Reading sessions, and the statistics worked out from them. */
   stats: ReadingStats;
+  /** What sync knows of this library: changes to send, and merging other devices' (ADR-0012). */
+  sync: SyncStore;
 }
 
 export function createLibrary(platform: PlatformAdapter): Library {
@@ -219,6 +223,13 @@ export function createLibrary(platform: PlatformAdapter): Library {
   const collections = createCollections(db);
   const annotations = createAnnotations(db);
   const stats = createReadingStats(db);
+  const sync = createSyncStore(db, {
+    bookDetails: (bookId, change, language) => [
+      ...detailStatements(bookId, change, language),
+      ...refreshSearchRow(bookId),
+    ],
+    afterBookDetails: FORGET_UNUSED_NAMES,
+  });
 
   /** A global setting's parsed value; undefined if unset or unreadable. */
   async function getSetting(key: string): Promise<unknown> {
@@ -369,7 +380,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
       bookId,
       path: file.path,
       covers,
-      statements: [
+      // What a scan finds isn't the reader's change: other devices find it too.
+      statements: muted([
         releaseRef(file.ref, bookId),
         ...insertBook({
           bookId,
@@ -394,7 +406,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
               ...refreshSearchRow(bookId),
             ]
           : []),
-      ],
+      ]),
     };
   }
 
@@ -424,7 +436,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
       bookId,
       path: file.path,
       covers,
-      statements: [
+      statements: muted([
         releaseRef(file.ref, bookId),
         ...insertBook({
           bookId,
@@ -434,7 +446,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
           contentHash,
           metadata,
         }),
-      ],
+      ]),
     };
   }
 
@@ -656,11 +668,14 @@ export function createLibrary(platform: PlatformAdapter): Library {
     summary.removed = gone.filter(listed).length;
     summary.restored = rows.filter((r) => listed(r) && r.missing_at && claimed.has(r.id)).length;
     summary.unchanged = rows.filter((r) => listed(r) && !r.missing_at && claimed.has(r.id)).length;
+    // Other devices' notes, progress and edits for the books just added.
+    if (summary.added) await sync.placeWaiting();
     return summary;
   }
 
   return {
     stats,
+    sync,
 
     scan(onProgress, signal) {
       // One scan per platform at a time, however many Library objects exist.
@@ -784,16 +799,28 @@ export function createLibrary(platform: PlatformAdapter): Library {
       const status = pct >= 99.5 ? 'finished' : 'reading';
       await db.execute(
         `INSERT INTO reading_state
-           (book_id, cfi, progress_pct, status, finished_at, last_opened_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ${NOW}, ${NOW})
+           (book_id, cfi, progress_pct, status, finished_at, furthest_cfi, furthest_pct,
+            last_opened_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ${NOW}, ${NOW})
          ON CONFLICT (book_id) DO UPDATE SET
+           furthest_cfi = CASE WHEN excluded.progress_pct > reading_state.furthest_pct
+             THEN excluded.cfi ELSE reading_state.furthest_cfi END,
+           furthest_pct = max(reading_state.furthest_pct, excluded.progress_pct),
            cfi = excluded.cfi,
            progress_pct = excluded.progress_pct,
            status = CASE WHEN reading_state.status = 'finished' THEN 'finished' ELSE excluded.status END,
            finished_at = coalesce(reading_state.finished_at, excluded.finished_at),
            last_opened_at = excluded.last_opened_at,
            updated_at = excluded.updated_at`,
-        [bookId, cfi, pct, status, status === 'finished' ? new Date().toISOString() : null],
+        [
+          bookId,
+          cfi,
+          pct,
+          status,
+          status === 'finished' ? new Date().toISOString() : null,
+          cfi,
+          pct,
+        ],
       );
     },
 
@@ -944,7 +971,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
                finished_at = coalesce(reading_state.finished_at, excluded.finished_at),
                updated_at = excluded.updated_at`
           : `UPDATE reading_state SET cfi = NULL, progress_pct = 0, status = 'unread',
-               finished_at = NULL, updated_at = ${NOW} WHERE book_id IN (${books})`,
+               finished_at = NULL, furthest_cfi = NULL, furthest_pct = 0, updated_at = ${NOW}
+             WHERE book_id IN (${books})`,
         [ids],
       );
     },

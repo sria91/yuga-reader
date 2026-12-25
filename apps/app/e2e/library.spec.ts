@@ -1,8 +1,10 @@
 import AxeBuilder from '@axe-core/playwright';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { crc32, deflateSync } from 'node:zlib';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
-import { libraryFolder } from './libraryFolder.ts';
+import { corpus, libraryFolder } from './libraryFolder.ts';
 
 const VOYAGE = 'core/synthetic-epub3.epub';
 
@@ -286,6 +288,47 @@ test('picks up a book added to the folder without a rescan, where it can watch',
   await folder.put('More/b.epub', 'hostile/external-links.epub');
   await expect(page.getByRole('article')).toHaveCount(2, { timeout: 10_000 });
   await expect(page.getByRole('status')).toContainText('1 book added');
+});
+
+test('syncs with other devices through the library folder, where the browser can write', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', 'Only Chromium can write to the folder.');
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('voyage.epub', VOYAGE);
+  await folder.choose();
+  // A change of this browser's own, to send.
+  await readIntoChapterTwo(page);
+  await page.getByRole('button', { name: 'Library' }).click();
+
+  // Another device renamed the book: its changes arrive in its own sync file.
+  const hash = createHash('sha256')
+    .update(readFileSync(corpus(VOYAGE)))
+    .digest('hex');
+  const hlc = `${(Date.now() + 60_000).toString(36).padStart(9, '0')}.0000.otherdevice`;
+  const op = { entity: 'book', key: hash, field: 'title', hlc, value: 'The Renamed Voyage' };
+  await folder.put(
+    '.yuga-sync/otherdevice/00000001-00000001.json',
+    Buffer.from(JSON.stringify({ v: 1, device: 'otherdevice', ops: [op] })),
+  );
+  await page.getByRole('button', { name: 'More' }).click();
+  await page.getByRole('menuitem', { name: 'Sync now' }).click();
+  await expect(page.getByRole('button', { name: /The Renamed Voyage/ })).toBeVisible();
+  // Sync files stay out of the library.
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  // This browser's own changes went to a folder of its own.
+  const devices = await page.evaluate(async () => {
+    const books = await (await navigator.storage.getDirectory()).getDirectoryHandle('Books');
+    const sync = await books.getDirectoryHandle('.yuga-sync');
+    const names: string[] = [];
+    for await (const name of (sync as unknown as { keys(): AsyncIterable<string> }).keys())
+      names.push(name);
+    return names.sort();
+  });
+  expect(devices).toHaveLength(2);
+  expect(devices).toContain('otherdevice');
 });
 
 test('a removed book stays out of the library through reloads and rescans until restored', async ({

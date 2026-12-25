@@ -1,6 +1,6 @@
 ## Default Permission
 
-Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them.
+Choose the library folder, list the books in it, read them, watch for changes, read Calibre's details for them, and read and write the sync files in its .yuga-sync folder.
 
 #### This default permission set includes the following:
 
@@ -12,6 +12,10 @@ Choose the library folder, list the books in it, read them, watch for changes an
 - `allow-watch`
 - `allow-calibre-libraries`
 - `allow-calibre-books`
+- `allow-sync-list`
+- `allow-sync-read`
+- `allow-sync-write`
+- `allow-sync-remove`
 
 ## Permission Table
 
@@ -200,6 +204,110 @@ Enables the read command without any pre-configured scope.
 <td>
 
 Denies the read command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-sync-list`
+
+</td>
+<td>
+
+Enables the sync_list command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-list`
+
+</td>
+<td>
+
+Denies the sync_list command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-sync-read`
+
+</td>
+<td>
+
+Enables the sync_read command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-read`
+
+</td>
+<td>
+
+Denies the sync_read command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-sync-remove`
+
+</td>
+<td>
+
+Enables the sync_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-remove`
+
+</td>
+<td>
+
+Denies the sync_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-sync-write`
+
+</td>
+<td>
+
+Enables the sync_write command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-write`
+
+</td>
+<td>
+
+Denies the sync_write command without any pre-configured scope.
 
 </td>
 </tr>

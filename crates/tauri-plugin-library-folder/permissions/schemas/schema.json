@@ -379,6 +379,54 @@
           "markdownDescription": "Denies the read command without any pre-configured scope."
         },
         {
+          "description": "Enables the sync_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-list",
+          "markdownDescription": "Enables the sync_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-list",
+          "markdownDescription": "Denies the sync_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_read command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-read",
+          "markdownDescription": "Enables the sync_read command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_read command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-read",
+          "markdownDescription": "Denies the sync_read command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-remove",
+          "markdownDescription": "Enables the sync_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-remove",
+          "markdownDescription": "Denies the sync_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-write",
+          "markdownDescription": "Enables the sync_write command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-write",
+          "markdownDescription": "Denies the sync_write command without any pre-configured scope."
+        },
+        {
           "description": "Enables the watch command without any pre-configured scope.",
           "type": "string",
           "const": "allow-watch",
@@ -391,10 +439,10 @@
           "markdownDescription": "Denies the watch command without any pre-configured scope."
         },
         {
-          "description": "Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`\n- `allow-calibre-libraries`\n- `allow-calibre-books`",
+          "description": "Choose the library folder, list the books in it, read them, watch for changes, read Calibre's details for them, and read and write the sync files in its .yuga-sync folder.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`\n- `allow-calibre-libraries`\n- `allow-calibre-books`\n- `allow-sync-list`\n- `allow-sync-read`\n- `allow-sync-write`\n- `allow-sync-remove`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Choose the library folder, list the books in it, read them, watch for changes and read Calibre's details for them.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`\n- `allow-calibre-libraries`\n- `allow-calibre-books`"
+          "markdownDescription": "Choose the library folder, list the books in it, read them, watch for changes, read Calibre's details for them, and read and write the sync files in its .yuga-sync folder.\n#### This default permission set includes:\n\n- `allow-folder`\n- `allow-pick`\n- `allow-access`\n- `allow-list`\n- `allow-read`\n- `allow-watch`\n- `allow-calibre-libraries`\n- `allow-calibre-books`\n- `allow-sync-list`\n- `allow-sync-read`\n- `allow-sync-write`\n- `allow-sync-remove`"
         }
       ]
     }
