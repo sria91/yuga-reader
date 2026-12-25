@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { Collection } from '../../library/collections.ts';
 import type { BookStatusFilter } from '../../library/library.ts';
 import { useCollections } from '../../library/useCollections.ts';
@@ -35,6 +35,7 @@ export function SelectionBar({
   onSelectAll,
   onSelectNone,
   onDone,
+  onHeight,
 }: {
   selected: string[];
   shown: number;
@@ -47,7 +48,19 @@ export function SelectionBar({
   onSelectAll: () => void;
   onSelectNone: () => void;
   onDone: () => void;
+  /** Told the bar's height, and again whenever it changes. */
+  onHeight?: (px: number) => void;
 }) {
+  const bar = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = bar.current;
+    if (!el || !onHeight) return;
+    onHeight(el.offsetHeight);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => onHeight(el.offsetHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [onHeight]);
   const library = useLibrary();
   const queryClient = useQueryClient();
   const [message, setMessage] = useState('');
@@ -82,6 +95,7 @@ export function SelectionBar({
   return (
     <>
       <div
+        ref={bar}
         role="region"
         aria-label="Selected books"
         className="fixed inset-x-0 bottom-0 z-40 border-t border-stone-200 bg-stone-100/95 px-6 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-lg backdrop-blur dark:border-stone-700 dark:bg-stone-800/95"

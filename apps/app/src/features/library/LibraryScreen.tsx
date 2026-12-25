@@ -1,5 +1,13 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import type {
   BookSort,
   BookStatusFilter,
@@ -14,20 +22,25 @@ import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { BookGrid } from './BookGrid.tsx';
 import { useCollections } from '../../library/useCollections.ts';
-import { CollectionBar, CollectionDialog } from './Collections.tsx';
+import { CollectionDialog, CollectionDrawer } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
 import { SelectionBar } from './Selection.tsx';
 import { Menu } from '../../components/Menu.tsx';
+import { Toast, TOAST_MS, ToastRegion } from '../../components/Toast.tsx';
 import { libraryFile } from '../../library/annotationExport.ts';
 import { CalibreImportDialog, CalibreImportSummaryView } from './CalibreImport.tsx';
 import {
+  DrawerIcon,
   FolderIcon,
   ImportIcon,
   JsonFileIcon,
   MarkdownFileIcon,
   MoreIcon,
+  FilterIcon,
   RescanIcon,
+  SearchIcon,
   SelectIcon,
+  SortIcon,
   StatsIcon,
   StopIcon,
 } from './LibraryIcons.tsx';
@@ -78,6 +91,11 @@ export function LibraryScreen({
   const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all' || !!view?.collection;
   const { data: collections } = useCollections();
   const shownCollection = collections?.find((c) => c.id === view?.collection);
+  // Collections: beside the books on wide screens, a drawer on narrower ones.
+  const showCollections = !!view && !!books && (books.length > 0 || filtered);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  const drawerId = useId();
   /** The collection dialog: `{}` to create one, `{ collection }` to edit it. */
   const [collectionDialog, setCollectionDialog] = useState<{ collection?: Collection } | null>(
     null,
@@ -85,6 +103,8 @@ export function LibraryScreen({
 
   // Selecting: clicks select books, and the bar at the bottom acts on them.
   const [selecting, setSelecting] = useState(false);
+  /** How tall the selection bar is (it wraps on narrow screens): toasts go above it. */
+  const [selectionBarHeight, setSelectionBarHeight] = useState(0);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [anchor, setAnchor] = useState<number | null>(null);
   const [bulkDialog, setBulkDialog] = useState<'collection' | 'tags' | null>(null);
@@ -114,7 +134,8 @@ export function LibraryScreen({
     setSelected(next);
   };
   useEffect(() => {
-    if (!selecting || bulkDialog) return;
+    // With the drawer open, Escape is the drawer's: it closes it, nothing else.
+    if (!selecting || bulkDialog || drawerOpen) return;
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement | null)?.closest?.('input, textarea, select');
       if (e.key === 'Escape' && !typing) stopSelecting();
@@ -125,7 +146,7 @@ export function LibraryScreen({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selecting, bulkDialog, books]);
+  }, [selecting, bulkDialog, drawerOpen, books]);
 
   const changeView = (change: Partial<LibraryView>) => {
     if (!view) return;
@@ -136,6 +157,21 @@ export function LibraryScreen({
 
   useEffect(scanOnStart, [scanOnStart]);
   const scanning = scan.status === 'scanning';
+  // The scan's toast, until closed or gone by: a result is shown once, not
+  // again on coming back from a book.
+  const [, shownAgain] = useState(0);
+  const dismissScan = (state: ScanState) => {
+    dismissedScans.add(state);
+    shownAgain((n) => n + 1);
+  };
+  const scanToast =
+    scan.status === 'idle' || dismissedScans.has(scan)
+      ? null
+      : {
+          // Going on, gone wrong, or with files to look at: it stays until closed.
+          lasting:
+            scan.status !== 'done' || !!scan.summary.stopped || scan.summary.failed.length > 0,
+        };
 
   // Calibre libraries in the folder (desktop only): looked for again when the folder changes.
   const { data: calibreLibraries = [] } = useQuery({
@@ -145,7 +181,7 @@ export function LibraryScreen({
   });
   const [calibreDialog, setCalibreDialog] = useState(false);
   const [calibreSummary, setCalibreSummary] = useState<CalibreImportSummary | null>(null);
-  const [exported, setExported] = useState<string | null>(null);
+  const [exported, setExported] = useState<{ text: string; problem?: true } | null>(null);
 
   /** Every book's annotations, as a zip of Markdown files or one JSON file. */
   const exportAll = async (format: 'markdown' | 'json') => {
@@ -153,32 +189,49 @@ export function LibraryScreen({
     try {
       const books = await library.annotations.exportable();
       if (!books.length) {
-        setExported('No highlights, notes or bookmarks to export yet.');
+        setExported({ text: 'No highlights, notes or bookmarks to export yet.' });
         return;
       }
       const count = books.reduce((n, b) => n + b.annotations.length, 0);
       if (await platform.exportFile(libraryFile(books, format))) {
-        setExported(
-          `Exported ${count === 1 ? '1 annotation' : `${count} annotations`} from ${
+        setExported({
+          text: `Exported ${count === 1 ? '1 annotation' : `${count} annotations`} from ${
             books.length === 1 ? '1 book' : `${books.length} books`
           }.`,
-        );
+        });
       }
     } catch (e) {
-      setExported(`Could not export: ${e instanceof Error ? e.message : String(e)}`);
+      setExported({
+        text: `Could not export: ${e instanceof Error ? e.message : String(e)}`,
+        problem: true,
+      });
     }
   };
 
   return (
     <div className="flex min-h-dvh flex-col bg-stone-50 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-stone-900 dark:bg-stone-900 dark:text-stone-100">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-6 py-4 dark:border-stone-700">
-        <div className="min-w-0">
-          <h1 className="text-xl font-semibold">Library</h1>
-          {folder?.folder && (
-            <p className="truncate text-xs text-stone-500 dark:text-stone-400">
-              Folder: <span data-testid="library-folder-name">{folder.folder.name}</span>
-            </p>
+        <div className="flex min-w-0 items-center gap-3">
+          {showCollections && (
+            <button
+              type="button"
+              aria-label="Collections"
+              aria-expanded={drawerOpen}
+              aria-controls={drawerId}
+              onClick={() => setDrawerOpen(true)}
+              className="-ml-2 shrink-0 rounded-md p-2 hover:bg-stone-100 lg:hidden dark:hover:bg-stone-800"
+            >
+              <DrawerIcon />
+            </button>
           )}
+          <div className="min-w-0">
+            <h1 className="text-xl font-semibold">Library</h1>
+            {folder?.folder && (
+              <p className="truncate text-xs text-stone-500 dark:text-stone-400">
+                Folder: <span data-testid="library-folder-name">{folder.folder.name}</span>
+              </p>
+            )}
+          </div>
         </div>
         {folder?.access === 'granted' && (
           <div className="flex gap-2">
@@ -257,114 +310,151 @@ export function LibraryScreen({
         </div>
       )}
 
-      <div role="status" aria-live="polite" className="px-6 empty:hidden">
-        <ScanStatus scan={scan} />
-        {calibreSummary && <CalibreImportSummaryView summary={calibreSummary} />}
-        {exported && <p className="py-2 text-sm">{exported}</p>}
-      </div>
-
-      <main className={`flex flex-1 flex-col ${selecting ? 'pb-36' : ''}`}>
-        {view && books && (books.length > 0 || filtered) && (
-          <CollectionBar
+      <div className="flex flex-1">
+        {showCollections && (
+          <CollectionDrawer
+            id={drawerId}
+            open={drawerOpen}
             active={view.collection}
             onSelect={(collection) => changeView({ collection })}
             onEdit={(collection) => setCollectionDialog({ collection })}
             onCreate={() => setCollectionDialog({})}
+            onClose={closeDrawer}
           />
         )}
-        {view && books && (books.length > 0 || filtered) && (
-          <LibraryToolbar
-            view={view}
-            search={search}
-            count={books.length}
-            onSearch={setSearch}
-            onChange={changeView}
-            selecting={selecting}
-            onSelecting={() => (selecting ? stopSelecting() : setSelecting(true))}
-            duplicates={duplicateCount ?? 0}
-          />
-        )}
+        <main className={`flex min-w-0 flex-1 flex-col ${selecting ? 'pb-36' : ''}`}>
+          {showCollections && (
+            <h2 className="flex items-baseline gap-2 px-6 pt-4 text-lg font-semibold">
+              <span data-testid="collection-heading">{shownCollection?.name ?? 'All books'}</span>
+              <span
+                className="text-sm font-normal text-stone-500 dark:text-stone-400"
+                data-testid="book-count"
+              >
+                {count(books.length, 'book')}
+              </span>
+            </h2>
+          )}
+          {view && books && (books.length > 0 || filtered) && (
+            <LibraryToolbar
+              view={view}
+              search={search}
+              onSearch={setSearch}
+              onChange={changeView}
+              selecting={selecting}
+              onSelecting={() => (selecting ? stopSelecting() : setSelecting(true))}
+              duplicates={duplicateCount ?? 0}
+            />
+          )}
 
-        {VIEW_NOTES[status] && books && books.length > 0 && (
-          <p className="px-6 pt-3 text-sm text-stone-600 dark:text-stone-300">
-            {VIEW_NOTES[status]}
-          </p>
-        )}
-        {books && books.length > 0 ? (
-          <BookGrid
-            books={books}
-            // Removed books aren't opened or edited: restore them first.
-            onOpenBook={status === 'removed' ? undefined : onOpenBook}
-            onEditBook={status === 'removed' ? undefined : setEditing}
-            selected={selecting ? selected : undefined}
-            onSelect={select}
-          />
-        ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-            {!books || !folder ? (
-              <p className="text-lg font-medium">Loading…</p>
-            ) : folder.access === 'none' ? (
-              <>
-                <p className="text-lg font-medium">Choose your library folder</p>
-                <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
-                  Yuga reads the EPUB books in a folder and its subfolders, where they are. Nothing
-                  is copied.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void chooseFolder()}
-                  className={primaryButtonClass}
-                >
-                  Choose folder
-                </button>
-              </>
-            ) : shownCollection && !search.trim() && view?.status === 'all' ? (
-              <>
-                <p className="text-lg font-medium">
-                  {shownCollection.rule
-                    ? `No books match the rules of “${shownCollection.name}” yet`
-                    : `No books in “${shownCollection.name}” yet`}
-                </p>
-                <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
-                  {shownCollection.rule
-                    ? 'Books appear here as soon as they match.'
-                    : 'Use Edit on a book to add it to this collection.'}
-                </p>
-              </>
-            ) : filtered ? (
-              <>
-                <p className="text-lg font-medium">
-                  {(!search.trim() && EMPTY_VIEWS[status]) || 'No matching books'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearch('');
-                    changeView({ status: 'all', collection: null });
-                  }}
-                  className={buttonClass}
-                >
-                  Show all books
-                </button>
-              </>
-            ) : scanning ? (
-              <p className="text-lg font-medium">Looking for books…</p>
-            ) : (
-              <>
-                <p className="text-lg font-medium">No books found</p>
-                {folder.access === 'granted' && (
-                  <p className="text-sm text-stone-500 dark:text-stone-400">
-                    Add EPUB files to “{folder.folder?.name}”, then rescan.
+          {VIEW_NOTES[status] && books && books.length > 0 && (
+            <p className="px-6 pt-3 text-sm text-stone-600 dark:text-stone-300">
+              {VIEW_NOTES[status]}
+            </p>
+          )}
+          {books && books.length > 0 ? (
+            <BookGrid
+              books={books}
+              // Removed books aren't opened or edited: restore them first.
+              onOpenBook={status === 'removed' ? undefined : onOpenBook}
+              onEditBook={status === 'removed' ? undefined : setEditing}
+              selected={selecting ? selected : undefined}
+              onSelect={select}
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+              {!books || !folder ? (
+                <p className="text-lg font-medium">Loading…</p>
+              ) : folder.access === 'none' ? (
+                <>
+                  <p className="text-lg font-medium">Choose your library folder</p>
+                  <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
+                    Yuga reads the EPUB books in a folder and its subfolders, where they are.
+                    Nothing is copied.
                   </p>
-                )}
-              </>
-            )}
-          </div>
+                  <button
+                    type="button"
+                    onClick={() => void chooseFolder()}
+                    className={primaryButtonClass}
+                  >
+                    Choose folder
+                  </button>
+                </>
+              ) : shownCollection && !search.trim() && view?.status === 'all' ? (
+                <>
+                  <p className="text-lg font-medium">
+                    {shownCollection.rule
+                      ? `No books match the rules of “${shownCollection.name}” yet`
+                      : `No books in “${shownCollection.name}” yet`}
+                  </p>
+                  <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
+                    {shownCollection.rule
+                      ? 'Books appear here as soon as they match.'
+                      : 'Use Edit on a book to add it to this collection.'}
+                  </p>
+                </>
+              ) : filtered ? (
+                <>
+                  <p className="text-lg font-medium">
+                    {(!search.trim() && EMPTY_VIEWS[status]) || 'No matching books'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch('');
+                      changeView({ status: 'all', collection: null });
+                    }}
+                    className={buttonClass}
+                  >
+                    Show all books
+                  </button>
+                </>
+              ) : scanning ? (
+                <p className="text-lg font-medium">Looking for books…</p>
+              ) : (
+                <>
+                  <p className="text-lg font-medium">No books found</p>
+                  {folder.access === 'granted' && (
+                    <p className="text-sm text-stone-500 dark:text-stone-400">
+                      Add EPUB files to “{folder.folder?.name}”, then rescan.
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      <ToastRegion bottom={selecting ? selectionBarHeight : 0}>
+        {scanToast && (
+          <Toast
+            onClose={scan.status === 'scanning' ? undefined : () => dismissScan(scan)}
+            autoHideMs={scanToast.lasting ? undefined : TOAST_MS}
+          >
+            <ScanStatus scan={scan} />
+          </Toast>
         )}
-      </main>
+        {calibreSummary && (
+          <Toast
+            onClose={() => setCalibreSummary(null)}
+            autoHideMs={calibreNeedsReading(calibreSummary) ? undefined : TOAST_MS}
+          >
+            <CalibreImportSummaryView summary={calibreSummary} />
+          </Toast>
+        )}
+        {exported && (
+          <Toast
+            onClose={() => setExported(null)}
+            autoHideMs={exported.problem ? undefined : TOAST_MS}
+          >
+            <p className="py-1 text-sm">{exported.text}</p>
+          </Toast>
+        )}
+      </ToastRegion>
 
       {selecting && (
         <SelectionBar
+          onHeight={setSelectionBarHeight}
           selected={selectedShown}
           shown={books?.length ?? 0}
           status={status}
@@ -442,7 +532,6 @@ const fieldClass =
 function LibraryToolbar({
   view,
   search,
-  count: shown,
   onSearch,
   onChange,
   selecting,
@@ -451,7 +540,6 @@ function LibraryToolbar({
 }: {
   view: LibraryView;
   search: string;
-  count: number;
   onSearch: (search: string) => void;
   onChange: (change: Partial<LibraryView>) => void;
   selecting: boolean;
@@ -459,23 +547,30 @@ function LibraryToolbar({
   /** How many books look like duplicates, for the Show menu. */
   duplicates: number;
 }) {
+  const statusLabel =
+    view.status === 'duplicates' && duplicates
+      ? `${STATUS_LABELS.duplicates} (${duplicates.toLocaleString()})`
+      : STATUS_LABELS[view.status];
   return (
-    <div role="search" className="flex flex-wrap items-center gap-3 px-6 pt-4">
-      <input
-        type="search"
-        aria-label="Search library"
-        placeholder="Search title, author, series…"
-        value={search}
-        onChange={(e) => onSearch(e.target.value)}
-        onKeyDown={(e) => e.key === 'Escape' && onSearch('')}
-        className={`${fieldClass} min-w-0 flex-1 basis-48`}
-      />
-      <label className="flex items-center gap-2 text-sm">
-        Sort
+    <div role="search" className="flex items-center gap-2 px-6 pt-3">
+      <div className="relative min-w-0 flex-1">
+        <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-stone-500 dark:text-stone-400" />
+        <input
+          type="search"
+          aria-label="Search library"
+          placeholder="Search books"
+          value={search}
+          onChange={(e) => onSearch(e.target.value)}
+          onKeyDown={(e) => e.key === 'Escape' && onSearch('')}
+          className={`${fieldClass} w-full py-1.5 pl-8`}
+        />
+      </div>
+      <PickerButton icon={<SortIcon />} label="Sort" shown={SORT_LABELS[view.sort]}>
         <select
+          aria-label="Sort"
           value={view.sort}
           onChange={(e) => onChange({ sort: e.target.value as BookSort })}
-          className={fieldClass}
+          className={pickerClass}
         >
           {Object.entries(SORT_LABELS).map(([value, label]) => (
             <option key={value} value={value}>
@@ -483,13 +578,19 @@ function LibraryToolbar({
             </option>
           ))}
         </select>
-      </label>
-      <label className="flex items-center gap-2 text-sm">
-        Show
+      </PickerButton>
+      <PickerButton
+        icon={<FilterIcon />}
+        label="Show"
+        shown={statusLabel}
+        // Some books are hidden: say so on the icon too.
+        marked={view.status !== 'all'}
+      >
         <select
+          aria-label="Show"
           value={view.status}
           onChange={(e) => onChange({ status: e.target.value as BookStatusFilter })}
-          className={fieldClass}
+          className={pickerClass}
         >
           {(['all', 'unread', 'reading', 'finished'] as const).map((value) => (
             <option key={value} value={value}>
@@ -506,15 +607,12 @@ function LibraryToolbar({
             ))}
           </optgroup>
         </select>
-      </label>
-      <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="book-count">
-        {count(shown, 'book')}
-      </p>
+      </PickerButton>
       <button
         type="button"
         aria-pressed={selecting}
         onClick={onSelecting}
-        className={`${toolButtonClass} aria-pressed:bg-stone-100 dark:aria-pressed:bg-stone-800`}
+        className={`${toolButtonClass} shrink-0 aria-pressed:bg-stone-100 dark:aria-pressed:bg-stone-800`}
       >
         <SelectIcon />
         <span className={toolLabel}>Select</span>
@@ -522,6 +620,51 @@ function LibraryToolbar({
     </div>
   );
 }
+
+/** The system's own picker, invisible over a button showing its icon and choice. */
+const pickerClass = 'absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0';
+
+function PickerButton({
+  icon,
+  label,
+  shown,
+  marked = false,
+  children,
+}: {
+  icon: ReactNode;
+  label: string;
+  /** The current choice, beside the icon on wider screens. */
+  shown: string;
+  marked?: boolean;
+  /** The <select>, named `label`. */
+  children: ReactNode;
+}) {
+  return (
+    <div
+      title={`${label}: ${shown}`}
+      className={`${toolButtonClass} relative shrink-0 hover:bg-stone-100 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-stone-500 dark:hover:bg-stone-800`}
+    >
+      {icon}
+      <span aria-hidden="true" className={`${toolLabel} whitespace-nowrap`}>
+        {shown}
+      </span>
+      {marked && (
+        <span
+          aria-hidden="true"
+          className="absolute top-1 right-1 h-2 w-2 rounded-full bg-stone-900 dark:bg-stone-100"
+        />
+      )}
+      {children}
+    </div>
+  );
+}
+
+/** Scan results already shown, by their state; kept while the app runs. */
+const dismissedScans = new WeakSet<ScanState>();
+
+/** Whether a Calibre import's summary has more to say than that it worked. */
+const calibreNeedsReading = (s: CalibreImportSummary) =>
+  !!s.stopped || s.notInLibrary > 0 || s.failedCovers.length > 0;
 
 function ScanStatus({ scan }: { scan: ScanState }) {
   if (scan.status === 'scanning')

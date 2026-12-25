@@ -1,9 +1,16 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { Collection, RuleCondition, SmartRule } from '../../library/collections.ts';
 import { useCollections } from '../../library/useCollections.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePanel } from '../reader/usePanel.ts';
+import {
+  BooksIcon,
+  CollectionIcon,
+  PencilIcon,
+  PlusIcon,
+  SmartCollectionIcon,
+} from './LibraryIcons.tsx';
 
 const fieldClass =
   'rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm dark:border-stone-600 dark:bg-stone-800';
@@ -12,69 +19,157 @@ const buttonClass =
 const primaryButtonClass =
   'rounded-md bg-stone-900 px-4 py-2 text-sm font-medium text-stone-50 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900';
 
-/** "All books", one chip per collection, and a way to make a new one. */
-export function CollectionBar({
+/**
+ * The collections, as side navigation: "All books", each collection with a
+ * way to edit it, and a way to make a new one. Beside the books on wide
+ * screens; on narrower ones a drawer that slides in while `open`, and closes
+ * on a choice, Escape or a tap beside it.
+ */
+export function CollectionDrawer({
+  id,
+  open,
   active,
   onSelect,
   onEdit,
   onCreate,
+  onClose,
 }: {
+  id: string;
+  open: boolean;
   active: string | null;
   onSelect: (collectionId: string | null) => void;
   onEdit: (collection: Collection) => void;
   onCreate: () => void;
+  onClose: () => void;
 }) {
   const { data: collections = [] } = useCollections();
-  const chip = (selected: boolean) =>
-    `shrink-0 rounded-full border px-3 py-1 text-sm ${
-      selected
-        ? 'border-stone-900 bg-stone-900 text-stone-50 dark:border-stone-100 dark:bg-stone-100 dark:text-stone-900'
-        : 'border-stone-300 dark:border-stone-600'
-    }`;
+  const nav = useRef<HTMLElement>(null);
   const current = collections.find((c) => c.id === active);
 
+  const close = useRef(onClose);
+  useEffect(() => {
+    close.current = onClose;
+  }, [onClose]);
+
+  // Opened as a drawer: focus goes into it and stays there, Escape closes it,
+  // and on closing focus goes back to where it was (the button that opened it).
+  useEffect(() => {
+    if (!open) return;
+    const el = nav.current;
+    if (!el) return;
+    const opener = document.activeElement as HTMLElement | null;
+    el.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        close.current();
+      } else if (e.key === 'Tab') {
+        const all = Array.from(el.querySelectorAll<HTMLElement>('button'));
+        const first = all[0];
+        const last = all.at(-1);
+        const inside = el.contains(document.activeElement);
+        if (e.shiftKey && (!inside || document.activeElement === first)) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+          e.preventDefault();
+          first?.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      // Not if something else took focus since, like a dialog it opened.
+      if (
+        !document.activeElement ||
+        document.activeElement === document.body ||
+        el.contains(document.activeElement)
+      ) {
+        opener?.focus();
+      }
+    };
+  }, [open]);
+
+  const choose = (collectionId: string | null) => {
+    onSelect(collectionId);
+    onClose();
+  };
+  const item = (selected: boolean) =>
+    `flex min-w-0 items-center gap-2.5 rounded-md px-3 py-2 text-left text-sm ${
+      selected
+        ? 'bg-stone-900 font-medium text-stone-50 dark:bg-stone-100 dark:text-stone-900'
+        : 'hover:bg-stone-100 dark:hover:bg-stone-800'
+    }`;
+
   return (
-    <nav aria-label="Collections" className="flex items-center gap-2 overflow-x-auto px-6 pt-4">
-      <button
-        type="button"
-        aria-pressed={!current}
-        onClick={() => onSelect(null)}
-        className={chip(!current)}
-      >
-        All books
-      </button>
-      {collections.map((c) => (
-        <button
-          key={c.id}
-          type="button"
-          aria-pressed={c.id === active}
-          onClick={() => onSelect(c.id)}
-          className={chip(c.id === active)}
-        >
-          {c.rule && (
-            <span aria-hidden="true" className="mr-1">
-              ✦
-            </span>
-          )}
-          {c.name}
-          {/* The space outside the span: a leading space inside it is dropped from the name. */}
-          {c.rule && ' '}
-          {c.rule && <span className="sr-only">(smart)</span>}
-        </button>
-      ))}
-      <button type="button" onClick={onCreate} className="shrink-0 px-2 py-1 text-sm underline">
-        New collection
-      </button>
-      {current && (
-        <button
-          type="button"
-          onClick={() => onEdit(current)}
-          className="ml-auto shrink-0 px-2 py-1 text-sm underline"
-        >
-          Edit “{current.name}”
-        </button>
+    <>
+      {open && (
+        <div
+          data-testid="drawer-backdrop"
+          className="fixed inset-0 z-30 bg-black/30 lg:hidden"
+          onClick={onClose}
+        />
       )}
-    </nav>
+      <nav
+        ref={nav}
+        id={id}
+        aria-label="Collections"
+        className={`flex w-64 shrink-0 flex-col gap-1 overflow-y-auto border-r border-stone-200 p-3 dark:border-stone-700 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-72 max-lg:max-w-[85%] max-lg:bg-stone-50 max-lg:pt-[calc(env(safe-area-inset-top)+0.75rem)] max-lg:pb-[calc(env(safe-area-inset-bottom)+0.75rem)] max-lg:pl-[calc(env(safe-area-inset-left)+0.75rem)] max-lg:shadow-xl max-lg:transition-[translate,visibility] dark:max-lg:bg-stone-900 ${
+          open ? '' : 'max-lg:invisible max-lg:-translate-x-full'
+        }`}
+      >
+        <h2 className="px-3 pt-1 pb-2 text-xs font-semibold tracking-wide text-stone-500 uppercase dark:text-stone-400">
+          Collections
+        </h2>
+        <button
+          type="button"
+          aria-pressed={!current}
+          onClick={() => choose(null)}
+          className={item(!current)}
+        >
+          <BooksIcon />
+          All books
+        </button>
+        {collections.map((c) => (
+          <div key={c.id} className="group flex items-center gap-1">
+            <button
+              type="button"
+              aria-pressed={c.id === active}
+              onClick={() => choose(c.id)}
+              className={`${item(c.id === active)} flex-1`}
+            >
+              {c.rule ? <SmartCollectionIcon /> : <CollectionIcon />}
+              <span className="truncate">{c.name}</span>
+              {/* The space outside the span: a leading space inside it is dropped from the name. */}
+              {c.rule && ' '}
+              {c.rule && <span className="sr-only">(smart)</span>}
+            </button>
+            <button
+              type="button"
+              aria-label={`Edit “${c.name}”`}
+              onClick={() => {
+                onClose();
+                onEdit(c);
+              }}
+              className="shrink-0 rounded-md p-2 text-stone-500 hover:bg-stone-100 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100"
+            >
+              <PencilIcon />
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onCreate();
+          }}
+          className={`${item(false)} mt-1 text-stone-600 dark:text-stone-300`}
+        >
+          <PlusIcon />
+          New collection
+        </button>
+      </nav>
+    </>
   );
 }
 

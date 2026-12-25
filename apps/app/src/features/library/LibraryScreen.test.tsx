@@ -38,6 +38,22 @@ describe('LibraryScreen', () => {
     expect(screen.getByText('broken.epub: not a ZIP archive')).toBeInTheDocument();
   });
 
+  it('shows the scan’s result as a toast, which stays closed', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+    const { unmount } = await renderWithProviders(<LibraryScreen />, platform);
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('1 book added.'));
+    await userEvent.click(
+      within(screen.getByRole('status')).getByRole('button', { name: 'Dismiss' }),
+    );
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+
+    // Back from a book: the result isn't shown again.
+    unmount();
+    await renderWithProviders(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+  });
+
   it('stays on the folder prompt when the picker is cancelled', async () => {
     const platform = await createFakePlatform(EMMA);
     platform.source.pickName = null;
@@ -315,6 +331,69 @@ describe('LibraryScreen', () => {
       await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Rule 1' }), 'Tag is');
       await userEvent.click(screen.getByRole('button', { name: 'Create' }));
       expect(await screen.findByRole('alert')).toHaveTextContent('needs at least one rule');
+    });
+
+    it('opens the collections drawer, and closes it on a choice, Escape or a tap beside it', async () => {
+      await shelf();
+      await create('Favourites');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      expect(await screen.findByTestId('collection-heading')).toHaveTextContent('Favourites');
+
+      const toggle = screen.getByRole('button', { name: 'Collections' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      await userEvent.click(toggle);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      // Focus goes to the collection shown.
+      expect(screen.getByRole('button', { name: 'Favourites' })).toHaveFocus();
+      await userEvent.click(screen.getByRole('button', { name: 'All books' }));
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      await waitFor(() =>
+        expect(screen.getByTestId('collection-heading')).toHaveTextContent('All books'),
+      );
+
+      await userEvent.click(toggle);
+      await userEvent.keyboard('{Escape}');
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+      await userEvent.click(toggle);
+      await userEvent.click(screen.getByTestId('drawer-backdrop'));
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByRole('navigation', { name: 'Collections' })).toBeInTheDocument();
+    });
+
+    it('keeps focus in the open drawer, and gives it back to its button on closing', async () => {
+      await shelf();
+      await create('Favourites');
+      await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+      const toggle = await screen.findByRole('button', { name: 'Collections' });
+      await userEvent.click(toggle);
+      const nav = screen.getByRole('navigation', { name: 'Collections' });
+      const items = within(nav).getAllByRole('button');
+      expect(items.at(-1)).toHaveAccessibleName('New collection');
+
+      // Tab from the last goes round to the first, and back.
+      items.at(-1)!.focus();
+      await userEvent.tab();
+      expect(items[0]).toHaveFocus();
+      await userEvent.tab({ shift: true });
+      expect(items.at(-1)).toHaveFocus();
+
+      await userEvent.keyboard('{Escape}');
+      expect(toggle).toHaveFocus();
+    });
+
+    it('closes only the drawer on Escape while selecting books', async () => {
+      await shelf();
+      await userEvent.click(screen.getByRole('button', { name: 'Select' }));
+      expect(screen.getByRole('region', { name: 'Selected books' })).toBeInTheDocument();
+      const toggle = screen.getByRole('button', { name: 'Collections' });
+      await userEvent.click(toggle);
+      await userEvent.keyboard('{Escape}');
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByRole('region', { name: 'Selected books' })).toBeInTheDocument();
+
+      await userEvent.keyboard('{Escape}');
+      expect(screen.queryByRole('region', { name: 'Selected books' })).toBeNull();
     });
 
     it('renames and deletes a collection, going back to all books', async () => {

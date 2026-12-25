@@ -91,3 +91,76 @@ export function JsonFileIcon({ className = itemSize }: IconProps) {
     </svg>
   );
 }
+
+export function DrawerIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M4.5 6.5h15M4.5 12h15M4.5 17.5h15" />
+    </svg>
+  );
+}
+
+export function BooksIcon({ className = itemSize }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M5 4.5h3.5v15H5zM10.5 4.5H14v15h-3.5zM15.5 5.5l3.2-.8 3 13.6-3.2.8z" />
+    </svg>
+  );
+}
+
+export function CollectionIcon({ className = itemSize }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M6.5 4.5h11v15l-5.5-3.5-5.5 3.5z" />
+    </svg>
+  );
+}
+
+export function SmartCollectionIcon({ className = itemSize }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9zM18 16l.8 2.2L21 19l-2.2.8L18 22l-.8-2.2L15 19l2.2-.8z" />
+    </svg>
+  );
+}
+
+export function PlusIcon({ className = itemSize }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+export function PencilIcon({ className = itemSize }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M15.5 5.5l3 3L9 18H6v-3zM13.5 7.5l3 3" />
+    </svg>
+  );
+}
+
+export function SearchIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <circle cx="10.5" cy="10.5" r="6" />
+      <path d="m15 15 4.5 4.5" />
+    </svg>
+  );
+}
+
+export function SortIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M8 4.5v15M4.5 16 8 19.5l3.5-3.5M16 19.5v-15M12.5 8 16 4.5 19.5 8" />
+    </svg>
+  );
+}
+
+export function FilterIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M4.5 6h15M7.5 12h9M10.5 18h3" />
+    </svg>
+  );
+}
