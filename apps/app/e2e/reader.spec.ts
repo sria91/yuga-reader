@@ -481,7 +481,10 @@ test('exports a book’s annotations, and every book’s, as downloads on the we
   let download = page.waitForEvent('download');
   await page.getByRole('menuitem', { name: 'Export as Markdown…' }).click();
   const markdown = await download;
-  expect(markdown.suggestedFilename()).toBe('The Synthetic Voyage - Ada Example.md');
+  // WebKit on Linux writes the spaces of a download's name as underscores.
+  expect(markdown.suggestedFilename().replaceAll('_', ' ')).toBe(
+    'The Synthetic Voyage - Ada Example.md',
+  );
   const text = await readFile(await markdown.path(), 'utf8');
   expect(text).toContain('# The Synthetic Voyage');
   expect(text).toContain('> Paragraph 1 of chapter one.');
