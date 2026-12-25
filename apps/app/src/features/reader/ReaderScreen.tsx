@@ -15,6 +15,8 @@ import {
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { bookFile, bookMarkdown } from '../../library/annotationExport.ts';
 import type { Annotation } from '../../library/annotations.ts';
+import { uuidv7 } from '../../library/ids.ts';
+import { formatDuration, type BookStats } from '../../library/readingStats.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { AnnotationsPanel, BookmarkIcon, HighlightToolbar, NoteDialog } from './Annotations.tsx';
@@ -25,9 +27,12 @@ import { SearchIcon, SearchPanel } from './SearchPanel.tsx';
 import { noSearch, type SearchState } from './searchState.ts';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
+import { createReadingTimer, type ReadingTimer } from './readingTimer.ts';
 import { useReadAloud } from './useReadAloud.ts';
 
 const SAVE_DELAY_MS = 500;
+/** How often the reading time is saved while reading, so a crash loses little. */
+const TIME_SAVE_MS = 30_000;
 /** Longer text is a passage, not a word or phrase to look up. */
 const LOOK_UP_MAX_CHARS = 100;
 /** As MAX_TEXT_CHARS in tauri-plugin-text-services. */
@@ -97,6 +102,8 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const [settings, setSettings] = useState<ReaderSettings>(defaultReaderSettings);
   const [link, setLink] = useState<string | null>(null);
   const readAloud = useReadAloud(controller, platform.speech, settings.speechRate, setProblem);
+  const readingTimer = useRef<ReadingTimer | null>(null);
+  const [bookStats, setBookStats] = useState<BookStats | null>(null);
   const settingsSave = useRef<{
     timer?: ReturnType<typeof setTimeout>;
     pending?: ReaderSettings | undefined;
@@ -291,23 +298,56 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       if (!pending) return;
       const { cfi, fraction } = pending;
       pending = null;
-      void library.saveReadingPosition(bookId, { cfi, fraction }).catch((e) => console.error(e));
+      void library
+        .saveReadingPosition(bookId, { cfi, fraction })
+        .then(() => library.stats.book(bookId))
+        .then((stats) => !cancelled && setBookStats(stats))
+        .catch((e) => console.error(e));
     };
+
+    // Reading time: counted from the first page shown, idle spells left out.
+    const time = createReadingTimer({
+      bookId,
+      newId: uuidv7,
+      save: (session) => void library.stats.record(session).catch((e) => console.error(e)),
+    });
+    readingTimer.current = time;
+    const saveTime = setInterval(time.flush, TIME_SAVE_MS);
+    // Before the first page shows, nothing is being read.
+    const active = () => {
+      if (shownPage) time.activity();
+    };
+
     // Mobile OSes may kill a backgrounded app without warning: save when hidden.
-    const onHide = () => document.visibilityState === 'hidden' && flush();
-    document.addEventListener('visibilitychange', onHide);
-    window.addEventListener('pagehide', flush);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flush();
+        time.pause();
+      } else {
+        active();
+      }
+    };
+    const onPageHide = () => {
+      flush();
+      time.pause();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('keydown', active);
+    window.addEventListener('pointerdown', active);
 
     (async () => {
-      const [book, state, bytes, saved, list] = await Promise.all([
+      const [book, state, bytes, saved, list, stats] = await Promise.all([
         library.getBook(bookId),
         library.getReadingState(bookId),
         library.readBookBytes(bookId),
         library.getReaderSettings(),
         library.annotations.list(bookId),
+        library.stats.book(bookId),
       ]);
       if (cancelled || !container.current) return;
       setTitle(book?.title ?? '');
+      setBookStats(stats);
       setSettings(saved);
       reader = await createReader(container.current);
       if (cancelled) return reader.destroy();
@@ -322,6 +362,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           setTapped(null);
         }
         shownPage = e.cfi;
+        time.activity(e.fraction);
         pending = e;
         clearTimeout(timer);
         timer = setTimeout(flush, SAVE_DELAY_MS);
@@ -329,6 +370,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       reader.on('error', (e) => console.warn('Reader:', e.message));
       reader.on('external-link', setLink);
       reader.on('selection', (s) => {
+        active();
         setSelection(s);
         if (s) setTapped(null);
       });
@@ -368,14 +410,28 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       cancelled = true;
       flush();
       flushSettings();
-      document.removeEventListener('visibilitychange', onHide);
-      window.removeEventListener('pagehide', flush);
+      clearInterval(saveTime);
+      time.pause();
+      readingTimer.current = null;
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('keydown', active);
+      window.removeEventListener('pointerdown', active);
       reader?.destroy();
       controller.current = null;
     };
     // flushSettings only reads refs; re-running this effect for it would reopen the book.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [library, bookId]);
+
+  // Listening counts as reading: it keeps the timer going between page turns.
+  const listening = readAloud.status === 'playing';
+  useEffect(() => {
+    if (!listening) return;
+    readingTimer.current?.activity();
+    const beat = setInterval(() => readingTimer.current?.activity(), TIME_SAVE_MS);
+    return () => clearInterval(beat);
+  }, [listening]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -500,6 +556,7 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         {panel === 'toc' && (
           <TocPanel
             items={toc}
+            stats={bookStats}
             currentHref={location?.tocItem?.href}
             onSelect={(href) => {
               setPanel(null);
@@ -667,6 +724,9 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         <p className="min-w-0 flex-1 truncate text-center text-xs opacity-70" aria-live="polite">
           {location?.tocItem?.label}
           {percent !== null && <span data-testid="reader-progress"> · {percent}%</span>}
+          {bookStats?.leftS != null && (
+            <span data-testid="reader-time-left"> · {formatDuration(bookStats.leftS)} left</span>
+          )}
         </p>
         {readAloud.available && (
           <button

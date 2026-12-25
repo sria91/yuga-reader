@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 
 export interface MenuItem {
   label: string;
+  /** Shown before the label; decorative, so hidden from screen readers. */
+  icon?: ReactNode;
   onSelect: () => void;
   disabled?: boolean;
 }
@@ -9,7 +11,9 @@ export interface MenuItem {
 /**
  * A button that opens a list of actions (the ARIA menu button pattern):
  * arrow keys move between them, Escape or a click elsewhere closes it, and
- * focus goes back to the button.
+ * focus goes back to the button. A click elsewhere only closes it: a layer
+ * under the menu takes it, so it doesn't also press what it lands on (or
+ * reach a book's frame, which the page's own events don't see).
  */
 export function Menu({
   label,
@@ -39,12 +43,6 @@ export function Menu({
   useEffect(() => {
     if (!open) return;
     list.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
-    const onPointer = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (!list.current?.contains(target) && !button.current?.contains(target)) setOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointer);
-    return () => window.removeEventListener('pointerdown', onPointer);
   }, [open]);
 
   const move = (step: 1 | -1) => {
@@ -69,6 +67,14 @@ export function Menu({
       >
         {children ?? label}
       </button>
+      {open && (
+        // Closes on click, not on pointerdown: the whole tap ends here.
+        <div
+          data-testid="menu-backdrop"
+          className="fixed inset-0 z-20"
+          onClick={() => close(false)}
+        />
+      )}
       {open && (
         <ul
           ref={list}
@@ -97,12 +103,14 @@ export function Menu({
                 type="button"
                 role="menuitem"
                 disabled={item.disabled}
-                className="w-full px-3 py-2 text-left hover:bg-current/10 focus:bg-current/10 focus:outline-none disabled:opacity-40"
+                // The first item takes focus on opening; it looks chosen only by keyboard.
+                className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-current/10 focus:outline-none focus-visible:bg-current/10 disabled:opacity-40"
                 onClick={() => {
                   close();
                   item.onSelect();
                 }}
               >
+                {item.icon}
                 {item.label}
               </button>
             </li>

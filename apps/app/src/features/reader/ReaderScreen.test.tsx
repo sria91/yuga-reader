@@ -171,6 +171,39 @@ describe('ReaderScreen', () => {
     );
   });
 
+  it('counts the reading time between page turns, and shows it with the time left', async () => {
+    const { platform, library, bookId } = await setup();
+    let t = new Date(2026, 5, 1, 9).getTime();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => t);
+    try {
+      const { unmount } = await renderWithProviders(
+        <ReaderScreen bookId={bookId} onClose={() => {}} />,
+        platform,
+      );
+      await vi.waitFor(() => expect(fake.relocate).not.toBeNull());
+      relocate('epubcfi(/6/6!/4/2/1:0)', 0.1);
+      t += 4 * 60_000;
+      relocate('epubcfi(/6/8!/4/2/1:0)', 0.12);
+      t += 4 * 60_000;
+      relocate('epubcfi(/6/10!/4/2/1:0)', 0.14);
+      unmount();
+      await vi.waitFor(async () => {
+        expect(await library.stats.book(bookId)).toMatchObject({ seconds: 480, sessions: 1 });
+        expect(await library.getReadingState(bookId)).toMatchObject({ progressPct: 14 });
+      });
+
+      // 8 minutes for 4% of the book: 86% to go takes 172 minutes.
+      await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);
+      expect(await screen.findByTestId('reader-time-left')).toHaveTextContent('2 h 52 min left');
+      await userEvent.click(await screen.findByRole('button', { name: 'Contents' }));
+      expect(screen.getByTestId('book-stats')).toHaveTextContent(
+        'Read for 8 min in 1 session · about 2 h 52 min left',
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('navigates from the table of contents', async () => {
     const { platform, bookId } = await setup();
     await renderWithProviders(<ReaderScreen bookId={bookId} onClose={() => {}} />, platform);

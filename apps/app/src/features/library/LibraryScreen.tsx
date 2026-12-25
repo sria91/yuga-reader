@@ -20,13 +20,33 @@ import { SelectionBar } from './Selection.tsx';
 import { Menu } from '../../components/Menu.tsx';
 import { libraryFile } from '../../library/annotationExport.ts';
 import { CalibreImportDialog, CalibreImportSummaryView } from './CalibreImport.tsx';
+import {
+  FolderIcon,
+  ImportIcon,
+  JsonFileIcon,
+  MarkdownFileIcon,
+  MoreIcon,
+  RescanIcon,
+  SelectIcon,
+  StatsIcon,
+  StopIcon,
+} from './LibraryIcons.tsx';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
+/** A toolbar button: an icon and its label, the icon alone on phones. */
+const toolButtonClass = `${buttonClass} inline-flex items-center gap-1.5 max-sm:px-2.5 enabled:hover:bg-stone-100 dark:enabled:hover:bg-stone-800`;
+const toolLabel = 'max-sm:sr-only';
 const primaryButtonClass =
   'rounded-md bg-stone-900 px-4 py-2 text-sm font-medium text-stone-50 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900';
 
-export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) => void }) {
+export function LibraryScreen({
+  onOpenBook,
+  onShowStats,
+}: {
+  onOpenBook?: (bookId: string) => void;
+  onShowStats?: () => void;
+}) {
   const platform = usePlatform();
   const library = useLibrary();
   const { folder, remembersAccess, scan, rescan, stopScan, chooseFolder, reconnect, scanOnStart } =
@@ -168,18 +188,20 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
               onClick={() =>
                 scanning ? stopScan() : void (remembersAccess ? rescan() : reconnect())
               }
-              className={buttonClass}
+              className={toolButtonClass}
             >
-              {scanning ? 'Stop scan' : 'Rescan'}
+              {scanning ? <StopIcon /> : <RescanIcon />}
+              <span className={toolLabel}>{scanning ? 'Stop scan' : 'Rescan'}</span>
             </button>
             {calibreLibraries.length > 0 && (
               <button
                 type="button"
                 disabled={scanning}
                 onClick={() => setCalibreDialog(true)}
-                className={buttonClass}
+                className={toolButtonClass}
               >
-                Import from Calibre
+                <ImportIcon />
+                <span className={toolLabel}>Import from Calibre</span>
               </button>
             )}
             <button
@@ -189,24 +211,33 @@ export function LibraryScreen({ onOpenBook }: { onOpenBook?: (bookId: string) =>
                 setCalibreSummary(null);
                 void chooseFolder();
               }}
-              className={buttonClass}
+              className={toolButtonClass}
             >
-              Change folder
+              <FolderIcon />
+              <span className={toolLabel}>Change folder</span>
             </button>
             <Menu
               label="More"
-              buttonClassName={`${buttonClass} aria-expanded:bg-stone-100 dark:aria-expanded:bg-stone-800`}
+              buttonClassName={`${toolButtonClass} aria-expanded:bg-stone-100 dark:aria-expanded:bg-stone-800`}
               items={[
+                ...(onShowStats
+                  ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: onShowStats }]
+                  : []),
                 {
                   label: 'Export all annotations as Markdown…',
+                  icon: <MarkdownFileIcon />,
                   onSelect: () => void exportAll('markdown'),
                 },
                 {
                   label: 'Export all annotations as JSON…',
+                  icon: <JsonFileIcon />,
                   onSelect: () => void exportAll('json'),
                 },
               ]}
-            />
+            >
+              <MoreIcon />
+              <span className={toolLabel}>More</span>
+            </Menu>
           </div>
         )}
       </header>
@@ -479,8 +510,14 @@ function LibraryToolbar({
       <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="book-count">
         {count(shown, 'book')}
       </p>
-      <button type="button" aria-pressed={selecting} onClick={onSelecting} className={buttonClass}>
-        Select
+      <button
+        type="button"
+        aria-pressed={selecting}
+        onClick={onSelecting}
+        className={`${toolButtonClass} aria-pressed:bg-stone-100 dark:aria-pressed:bg-stone-800`}
+      >
+        <SelectIcon />
+        <span className={toolLabel}>Select</span>
       </button>
     </div>
   );
