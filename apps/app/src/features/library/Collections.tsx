@@ -51,15 +51,43 @@ export function CollectionDrawer({
     close.current = onClose;
   }, [onClose]);
 
-  // Opened as a drawer: focus goes into it, and Escape closes it.
+  // Opened as a drawer: focus goes into it and stays there, Escape closes it,
+  // and on closing focus goes back to where it was (the button that opened it).
   useEffect(() => {
     if (!open) return;
-    nav.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
+    const el = nav.current;
+    if (!el) return;
+    const opener = document.activeElement as HTMLElement | null;
+    el.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close.current();
+      if (e.key === 'Escape') {
+        close.current();
+      } else if (e.key === 'Tab') {
+        const all = Array.from(el.querySelectorAll<HTMLElement>('button'));
+        const first = all[0];
+        const last = all.at(-1);
+        const inside = el.contains(document.activeElement);
+        if (e.shiftKey && (!inside || document.activeElement === first)) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+          e.preventDefault();
+          first?.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      // Not if something else took focus since, like a dialog it opened.
+      if (
+        !document.activeElement ||
+        document.activeElement === document.body ||
+        el.contains(document.activeElement)
+      ) {
+        opener?.focus();
+      }
+    };
   }, [open]);
 
   const choose = (collectionId: string | null) => {

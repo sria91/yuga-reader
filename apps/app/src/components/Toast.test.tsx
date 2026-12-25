@@ -29,6 +29,25 @@ describe('Toast', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it('waits while focus is in it, even when the pointer leaves', () => {
+    const onClose = vi.fn();
+    render(
+      <Toast onClose={onClose} autoHideMs={5000}>
+        3 books added.
+      </Toast>,
+    );
+    const toast = screen.getByText('3 books added.').parentElement!;
+    fireEvent.pointerEnter(toast);
+    act(() => screen.getByRole('button', { name: 'Dismiss' }).focus());
+    fireEvent.pointerLeave(toast);
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => screen.getByRole('button', { name: 'Dismiss' }).blur());
+    act(() => vi.advanceTimersByTime(5000));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it('stays until closed without a time, and has no close button without onClose', () => {
     const onClose = vi.fn();
     const { rerender } = render(<Toast onClose={onClose}>2 couldn’t be read</Toast>);

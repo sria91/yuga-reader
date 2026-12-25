@@ -103,6 +103,8 @@ export function LibraryScreen({
 
   // Selecting: clicks select books, and the bar at the bottom acts on them.
   const [selecting, setSelecting] = useState(false);
+  /** How tall the selection bar is (it wraps on narrow screens): toasts go above it. */
+  const [selectionBarHeight, setSelectionBarHeight] = useState(0);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [anchor, setAnchor] = useState<number | null>(null);
   const [bulkDialog, setBulkDialog] = useState<'collection' | 'tags' | null>(null);
@@ -132,7 +134,8 @@ export function LibraryScreen({
     setSelected(next);
   };
   useEffect(() => {
-    if (!selecting || bulkDialog) return;
+    // With the drawer open, Escape is the drawer's: it closes it, nothing else.
+    if (!selecting || bulkDialog || drawerOpen) return;
     const onKey = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement | null)?.closest?.('input, textarea, select');
       if (e.key === 'Escape' && !typing) stopSelecting();
@@ -143,7 +146,7 @@ export function LibraryScreen({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selecting, bulkDialog, books]);
+  }, [selecting, bulkDialog, drawerOpen, books]);
 
   const changeView = (change: Partial<LibraryView>) => {
     if (!view) return;
@@ -422,7 +425,7 @@ export function LibraryScreen({
         </main>
       </div>
 
-      <ToastRegion offsetClass={selecting ? 'bottom-40' : 'bottom-4'}>
+      <ToastRegion bottom={selecting ? selectionBarHeight : 0}>
         {scanToast && (
           <Toast
             onClose={scan.status === 'scanning' ? undefined : () => dismissScan(scan)}
@@ -451,6 +454,7 @@ export function LibraryScreen({
 
       {selecting && (
         <SelectionBar
+          onHeight={setSelectionBarHeight}
           selected={selectedShown}
           shown={books?.length ?? 0}
           status={status}

@@ -4,22 +4,17 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 export const TOAST_MS = 5000;
 
 /**
- * Where toasts appear: along the bottom of the screen, above `offsetClass`'s
- * space. One live region, there from the start, so screen readers announce
- * each toast as it comes.
+ * Where toasts appear: along the bottom of the screen, `bottom` pixels up
+ * (above a bar there). One live region, there from the start, so screen
+ * readers announce each toast as it comes.
  */
-export function ToastRegion({
-  children,
-  offsetClass = 'bottom-4',
-}: {
-  children: ReactNode;
-  offsetClass?: string;
-}) {
+export function ToastRegion({ children, bottom = 0 }: { children: ReactNode; bottom?: number }) {
   return (
     <div
       role="status"
       aria-live="polite"
-      className={`pointer-events-none fixed inset-x-0 z-30 flex flex-col items-center gap-2 px-4 pb-[env(safe-area-inset-bottom)] ${offsetClass}`}
+      style={{ bottom }}
+      className="pointer-events-none fixed inset-x-0 z-30 flex flex-col items-center gap-2 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
     >
       {children}
     </div>
@@ -44,7 +39,10 @@ export function Toast({
   useEffect(() => {
     close.current = onClose;
   }, [onClose]);
-  const [held, setHeld] = useState(false);
+  // Held while the pointer is on it or focus is in it: either one keeps it.
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const held = hovered || focused;
 
   useEffect(() => {
     if (!autoHideMs || held) return;
@@ -55,10 +53,13 @@ export function Toast({
   return (
     <div
       className="pointer-events-auto flex w-full max-w-lg items-start gap-2 rounded-lg border border-stone-200 bg-white py-1 pr-1 pl-4 text-stone-900 shadow-lg dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100"
-      onPointerEnter={() => setHeld(true)}
-      onPointerLeave={() => setHeld(false)}
-      onFocus={() => setHeld(true)}
-      onBlur={() => setHeld(false)}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      // Focus moving between its own controls doesn't let it go.
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false);
+      }}
     >
       <div className="max-h-60 min-w-0 flex-1 overflow-y-auto py-1">{children}</div>
       {onClose && (
