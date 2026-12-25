@@ -1,0 +1,35 @@
+[package]
+name = "tauri-plugin-export"
+description = "Hands a file Yuga Reader made (an annotations export) to the reader: a Save dialog on desktop, the share sheet on iOS and Android."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+links = "tauri-plugin-export"
+
+[dependencies]
+base64 = "0.23.1"
+serde = { version = "1.0.230", features = ["derive"] }
+tauri = { version = "2.13.1", default-features = false }
+thiserror = "2.0.21"
+
+# Registering the Swift plugin needs the wry runtime.
+[target.'cfg(target_os = "ios")'.dependencies]
+tauri = { version = "2.13.1", default-features = false, features = ["wry"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-dialog = "2"
+
+[build-dependencies]
+tauri-plugin = { version = "2.8.1", features = ["build"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Not `lints.workspace`: that forbids unsafe code outright, and the iOS plugin
+# binding is an `extern` block. Denied here, allowed in `mod mobile` on iOS.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

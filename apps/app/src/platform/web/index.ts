@@ -1,6 +1,8 @@
 import type { Database, Row, SqlValue } from '@yuga/db';
 import type { BookStorage, CoreApi, PlatformAdapter } from '../types.ts';
 import { createWebLibrarySource } from './folder.ts';
+import { onlineLookUpUrl, onlineTranslateUrl } from '../textServices.ts';
+import { webSpeechEngine } from '../webSpeech.ts';
 import type { WorkerReply, WorkerRequest } from './protocol.ts';
 
 /**
@@ -55,6 +57,23 @@ export function createWebAdapter(): PlatformAdapter {
     async openExternal(url) {
       // noopener: the page gets no handle back to the app.
       window.open(url, '_blank', 'noopener,noreferrer');
+    },
+    async lookUp(text) {
+      window.open(onlineLookUpUrl(text), '_blank', 'noopener,noreferrer');
+    },
+    async translate(text) {
+      window.open(onlineTranslateUrl(text), '_blank', 'noopener,noreferrer');
+    },
+    speech: webSpeechEngine(),
+    async exportFile({ name, mime, data }) {
+      const url = URL.createObjectURL(new Blob([data.slice()], { type: mime }));
+      const link = Object.assign(document.createElement('a'), { href: url, download: name });
+      document.body.append(link);
+      link.click();
+      link.remove();
+      // After the download has started.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return true;
     },
   };
 }

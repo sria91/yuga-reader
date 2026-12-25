@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Lends the app's exports (its cache's exports/ folder, nothing else)
+             to the app the reader shares one with. -->
+        <provider
+            android:name="dev.yuga.export.ExportFileProvider"
+            android:authorities="${applicationId}.yuga.exports"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/yuga_export_paths" />
+        </provider>
+    </application>
+</manifest>

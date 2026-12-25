@@ -38,8 +38,11 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_library_folder::init())
+        .plugin(tauri_plugin_text_services::init())
+        .plugin(tauri_plugin_export::init())
         .register_asynchronous_uri_scheme_protocol(book_protocol::SCHEME, book_protocol::handle);
-    // The library folder picker on desktop (only its Rust API: no webview permissions).
+    // The library folder picker and the export Save dialog on desktop (only their
+    // Rust API: no webview permissions).
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
     builder

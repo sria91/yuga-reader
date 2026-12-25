@@ -165,16 +165,54 @@ export function memorySource() {
   return state;
 }
 
+/**
+ * A speech engine that speaks until told: `finish()` ends the utterance as
+ * spoken; `stop()` (the app's) ends it as stopped.
+ */
+export function fakeSpeech() {
+  let pending: ((finished: boolean) => void) | null = null;
+  const end = (finished: boolean) => {
+    const p = pending;
+    pending = null;
+    p?.(finished);
+  };
+  const state = {
+    spoken: [] as { text: string; lang: string | null; rate: number }[],
+    stopped: 0,
+    get speaking() {
+      return pending !== null;
+    },
+    finish: () => end(true),
+    speak(text: string, options: { lang: string | null; rate: number }) {
+      end(false);
+      state.spoken.push({ text, ...options });
+      return new Promise<boolean>((resolve) => (pending = resolve));
+    },
+    stop() {
+      state.stopped++;
+      end(false);
+    },
+  };
+  return state;
+}
+
 export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] = {}): Promise<
   PlatformAdapter & {
     storage: ReturnType<typeof memoryStorage>;
     source: ReturnType<typeof memorySource>;
     opened: string[];
+    /** Look up and Translate requests, as `lookUp: text` / `translate: text`. */
+    services: string[];
+    speech: ReturnType<typeof fakeSpeech>;
+    /** Files handed over by `exportFile`. */
+    exported: { name: string; mime: string; text: string }[];
   }
 > {
   const db = createMemoryDatabase();
   await migrate(db);
   const opened: string[] = [];
+  const services: string[] = [];
+  const exported: { name: string; mime: string; text: string }[] = [];
   return {
     info: async () => ({ kind: 'desktop', os: 'testos', coreVersion: '0.0.0-test' }),
     core: fakeCore(books),
@@ -184,6 +222,19 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     opened,
     async openExternal(url) {
       opened.push(url);
+    },
+    services,
+    async lookUp(text) {
+      services.push(`lookUp: ${text}`);
+    },
+    async translate(text) {
+      services.push(`translate: ${text}`);
+    },
+    speech: fakeSpeech(),
+    exported,
+    async exportFile({ name, mime, data }) {
+      exported.push({ name, mime, text: new TextDecoder().decode(data) });
+      return true;
     },
   };
 }

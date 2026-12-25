@@ -1,0 +1,10 @@
+# Files `tauri dev` must not rebuild the app for: build output of this plugin's
+# mobile projects. Without this, building for Android (Gradle writes under
+# android/) while `tauri ios dev` runs makes iOS rebuild and relaunch the app
+# over and over. `tauri dev` reads this file, not .gitignore.
+/.tauri
+/android/.tauri
+/android/build
+/android/.gradle
+/ios/.build
+/ios/.swiftpm

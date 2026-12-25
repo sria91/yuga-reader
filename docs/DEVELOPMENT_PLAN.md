@@ -79,7 +79,8 @@ Both implementations must pass the same **contract test suite** (§6.3).
 | `series`, `book_series`           | name, index                                                                                                                                                                                                                                                                       |
 | `tags`, `book_tags`               | name, colour                                                                                                                                                                                                                                                                      |
 | `collections`, `collection_books` | name, is_smart, rule_json                                                                                                                                                                                                                                                         |
-| `reading_state`                   | book_id, cfi, progress_pct, last_opened_at, status (unread/reading/finished), time_read_s                                                                                                                                                                                         |
+| `reading_state`                   | book_id, cfi, progress_pct, last_opened_at, status (unread/reading/finished), finished_at, time_read_s                                                                                                                                                                            |
+| `reading_sessions`                | id, book_id, day (local date), started_at, ended_at, active_s, start_pct, end_pct (ADR-0011)                                                                                                                                                                                      |
 | `annotations`                     | id, book_id, type (highlight/note/bookmark), cfi_range, text, note, colour, created_at, updated_at, deleted_at                                                                                                                                                                    |
 | `settings`                        | key, value_json (global + per-book overrides)                                                                                                                                                                                                                                     |
 | `books_fts`                       | FTS5 over title, authors, series, tags, description                                                                                                                                                                                                                               |
@@ -132,11 +133,12 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 
 ### Phase 3 — Annotations and reading features (weeks 10–12)
 
-- Highlights (colours), notes, bookmarks; annotation side panel; jump to annotation.
-- In-book full-text search.
-- Dictionary/lookup and translate hooks (system services where available).
-- Text-to-speech (Web Speech API; native plugin on mobile if quality requires).
-- Export annotations (Markdown, JSON); reading statistics.
+- Highlights (four colours and an underline) with notes, bookmarks; annotation side panel; jump to annotation (ADR-0007).
+- In-book full-text search (⌘/Ctrl+F): matches outlined in the book and listed by chapter, searched in chapters as displayed (sanitised), so results land on the shown text.
+- Look up and Translate on selected text: the system's dictionary and translator where there is one, else online ones (ADR-0008).
+- Text-to-speech: reads aloud a sentence at a time, highlighting each and following it through pages and chapters; the webview's speech, or Android's engine natively (ADR-0009).
+- Export annotations (Markdown, JSON), per book or the whole library (ADR-0010).
+- Reading statistics from sessions of active reading time: today, week, year, streak, the last 30 days and books finished; per book the time spent and the time left (ADR-0011).
 
 **Exit:** Annotations survive book re-import (matched by content hash) and render at correct ranges across all platforms.
 

@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { readFile } from 'node:fs/promises';
 import type { Frame, Page, TestInfo } from '@playwright/test';
 import { expect, test } from './fixtures.ts';
 import { libraryFolder } from './libraryFolder.ts';
@@ -59,7 +60,7 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
   const progress = await page.getByTestId('reader-progress').textContent();
 
   // Back in the library, the book shows progress.
-  await page.getByRole('button', { name: '← Library' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await expect(page.getByRole('progressbar')).toBeVisible();
 
   // Survives a full reload: the position comes from the database.
@@ -72,7 +73,7 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
 
   // Closing and resizing must not throw (foliate-js patch 0001).
   await page.setViewportSize({ width: 700, height: 600 });
-  await page.getByRole('button', { name: '← Library' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await expect(page.getByRole('heading', { name: 'Library' })).toBeVisible();
   await page.waitForTimeout(500);
 });
@@ -250,4 +251,252 @@ test('reading settings apply to the book and persist', async ({ page }, testInfo
   await page.getByRole('button', { name: 'Reading settings' }).click();
   await expect(page.getByRole('radio', { name: 'Dark' })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'Scroll' })).toBeChecked();
+});
+
+test('highlights selected text, which stays drawn at its text after a reload', async ({
+  page,
+}, testInfo) => {
+  const folder = await importAndOpen(
+    page,
+    testInfo,
+    'core/synthetic-epub3.epub',
+    'The Synthetic Voyage',
+  );
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const paragraph = book.locator('p', { hasText: 'Paragraph 1 of chapter one' });
+
+  // Select the paragraph's text, as dragging across it would.
+  await paragraph.evaluate((p) => {
+    const range = p.ownerDocument.createRange();
+    range.selectNodeContents(p);
+    const selection = p.ownerDocument.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    p.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+  });
+  const toolbar = page.getByRole('toolbar', { name: 'Selected text' });
+  await toolbar.getByRole('button', { name: 'Blue highlight' }).click();
+  await expect(toolbar).toBeHidden();
+
+  // A click on the text finds the highlight drawn over it.
+  const tapHighlight = async () => {
+    const frame = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+    await frame
+      .locator('p', { hasText: 'Paragraph 1 of chapter one' })
+      .click({ position: { x: 12, y: 6 } });
+    return page.getByRole('toolbar', { name: 'Highlight' });
+  };
+  let highlight = await tapHighlight();
+  await expect(highlight.getByRole('button', { name: 'Blue highlight' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  // An underline too: both drawn at the passage, which a tap finds as one.
+  await highlight.getByRole('button', { name: 'Underline' }).click();
+  await expect(highlight).toBeHidden();
+  const layered = async () => {
+    const bar = await tapHighlight();
+    for (const name of ['Blue highlight', 'Underline'])
+      await expect(bar.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+    await expect(bar.getByRole('button', { name: 'Yellow highlight' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    return bar;
+  };
+  await layered();
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Notes' }).click();
+  const panel = page.getByRole('region', { name: 'Notes and highlights' });
+  await expect(panel.getByRole('button', { name: /^Paragraph 1 of chapter one/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.reload();
+  await folder.regainAccess();
+  await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
+  highlight = await layered();
+  await highlight.getByRole('button', { name: 'Delete' }).click();
+  await page.getByRole('button', { name: 'Notes' }).click();
+  await expect(page.getByText(/Nothing yet/)).toBeVisible();
+});
+
+test('searches the book and goes to a match', async ({ page }, testInfo) => {
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'chapter one');
+  await page.keyboard.press('ControlOrMeta+f');
+  const input = page.getByRole('searchbox', { name: 'Search this book' });
+  await input.fill('Paragraph 2 of chapter two');
+  await input.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('1 result');
+  const results = page.getByRole('region', { name: 'Search' });
+  await expect(results.getByRole('heading', { name: 'Chapter Two' })).toBeVisible();
+  await results.getByRole('button', { name: /Paragraph 2 of chapter two/ }).click();
+  await expect(input).toBeHidden();
+  await expect(footer(page)).toContainText('Chapter Two');
+  await bookFrameWith(page, 'Paragraph 2 of chapter two');
+});
+
+test('search reads chapters as they are shown, without their scripts', async ({
+  page,
+}, testInfo) => {
+  await importAndOpen(page, testInfo, 'hostile/scripted-content.epub', 'Hostile Scripts');
+  await bookFrameWith(page, 'Hostile Chapter');
+  await page.getByRole('button', { name: 'Search in book' }).click();
+  const input = page.getByRole('searchbox', { name: 'Search this book' });
+  await input.fill('External site');
+  await input.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('1 result');
+  // Not the script's text: the displayed chapter has no scripts.
+  await input.fill('localStorage');
+  await input.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('No results for “localStorage”');
+  expect(await page.title()).not.toContain('PWNED');
+});
+
+test('looks up and translates selected text online on the web', async ({
+  page,
+  context,
+}, testInfo) => {
+  // Never reach the real sites: only the address matters.
+  await context.route(/wiktionary\.org|translate\.google\.com/, (route) =>
+    route.fulfill({ body: 'stub', contentType: 'text/plain' }),
+  );
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const selectWord = () =>
+    book.locator('p', { hasText: 'Paragraph 1 of chapter one' }).evaluate((p) => {
+      const text = p.firstChild!;
+      const range = p.ownerDocument.createRange();
+      range.setStart(text, 0);
+      range.setEnd(text, 'Paragraph'.length);
+      const selection = p.ownerDocument.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      p.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    });
+  const toolbar = page.getByRole('toolbar', { name: 'Selected text' });
+
+  await selectWord();
+  let popup = context.waitForEvent('page');
+  await toolbar.getByRole('button', { name: 'Look up' }).click();
+  const lookUp = new URL((await popup).url());
+  expect(lookUp.hostname).toMatch(/^[a-z]{2,3}\.wiktionary\.org$/);
+  expect(lookUp.searchParams.get('search')).toBe('Paragraph');
+  await expect(toolbar).toBeHidden();
+
+  await selectWord();
+  popup = context.waitForEvent('page');
+  await toolbar.getByRole('button', { name: 'Translate' }).click();
+  const translate = new URL((await popup).url());
+  expect(translate.hostname).toBe('translate.google.com');
+  expect(translate.searchParams.get('text')).toBe('Paragraph');
+});
+
+test('reads aloud sentence by sentence, turning pages and chapters to follow', async ({
+  page,
+}, testInfo) => {
+  // A voice that says each sentence at once, keeping what it said.
+  await page.addInitScript(() => {
+    type Utterance = { text: string; onend?: () => void; onerror?: (e: { error: string }) => void };
+    const said: string[] = [];
+    let speaking: Utterance | null = null;
+    Object.assign(window, {
+      __said: said,
+      SpeechSynthesisUtterance: class {
+        lang = '';
+        rate = 1;
+        voice = null;
+        onend?: () => void;
+        onerror?: (e: { error: string }) => void;
+        constructor(public text: string) {}
+      },
+    });
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [],
+        speak(u: Utterance) {
+          said.push(u.text);
+          speaking = u;
+          setTimeout(() => {
+            if (speaking !== u) return;
+            speaking = null;
+            u.onend?.();
+          }, 5);
+        },
+        cancel() {
+          const u = speaking;
+          speaking = null;
+          u?.onerror?.({ error: 'canceled' });
+        },
+      },
+    });
+  });
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  const said = () => page.evaluate(() => (window as unknown as { __said: string[] }).__said);
+
+  await page.getByRole('button', { name: 'Read aloud' }).click();
+  await expect
+    .poll(async () => (await said()).slice(0, 3))
+    .toEqual([
+      'Chapter One',
+      'Paragraph 1 of chapter one.',
+      'The ship sailed on through calm and synthetic seas.',
+    ]);
+  // On through the pages and into the next chapter, which it turns to.
+  await expect
+    .poll(async () => (await said()).includes('Paragraph 1 of chapter two.'), {
+      timeout: 20_000,
+    })
+    .toBe(true);
+  await expect(footer(page)).toContainText('Chapter Two');
+  // To the end of the book, where it stops.
+  await expect(page.getByRole('toolbar', { name: 'Read aloud' })).toBeHidden({ timeout: 20_000 });
+  const all = await said();
+  expect(all.filter((s) => s.startsWith('Paragraph'))).toHaveLength(40);
+  expect(all.at(-2)).toBe('Paragraph 20 of chapter two.');
+});
+
+test('exports a book’s annotations, and every book’s, as downloads on the web', async ({
+  page,
+}, testInfo) => {
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  const book = await bookFrameWith(page, 'Paragraph 1 of chapter one');
+  await book.locator('p', { hasText: 'Paragraph 1 of chapter one' }).evaluate((p) => {
+    const range = p.ownerDocument.createRange();
+    range.selectNodeContents(p);
+    const selection = p.ownerDocument.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    p.ownerDocument.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+  });
+  await page
+    .getByRole('toolbar', { name: 'Selected text' })
+    .getByRole('button', { name: 'Green highlight' })
+    .click();
+
+  await page.getByRole('button', { name: 'Notes' }).click();
+  await page.getByRole('button', { name: 'Export' }).click();
+  let download = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: 'Export as Markdown…' }).click();
+  const markdown = await download;
+  // WebKit on Linux writes the spaces of a download's name as underscores.
+  expect(markdown.suggestedFilename().replaceAll('_', ' ')).toBe(
+    'The Synthetic Voyage - Ada Example.md',
+  );
+  const text = await readFile(await markdown.path(), 'utf8');
+  expect(text).toContain('# The Synthetic Voyage');
+  expect(text).toContain('> Paragraph 1 of chapter one.');
+  expect(text).toContain('*Green*');
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Library' }).click();
+  await page.getByRole('button', { name: 'More' }).click();
+  download = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: 'Export all annotations as JSON…' }).click();
+  const json = JSON.parse(await readFile(await (await download).path(), 'utf8'));
+  expect(json.books).toHaveLength(1);
+  expect(json.books[0].annotations[0]).toMatchObject({ kind: 'highlight', styles: ['green'] });
+  await expect(page.getByText('Exported 1 annotation from 1 book.')).toBeVisible();
 });

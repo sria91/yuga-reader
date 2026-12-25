@@ -12,7 +12,28 @@ import type {
   LibrarySource,
   PlatformAdapter,
   PlatformInfo,
+  SpeechEngine,
 } from './types.ts';
+import { onlineLookUpUrl, onlineTranslateUrl } from './textServices.ts';
+import { webSpeechEngine } from './webSpeech.ts';
+
+/** Whether the system took the text (tauri-plugin-text-services). */
+const textService = (command: 'look_up' | 'translate', text: string) =>
+  invoke<boolean>(`plugin:text-services|${command}`, { text });
+
+function base64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+const androidSpeech: SpeechEngine = {
+  speak: (text, { lang, rate }) =>
+    invoke<boolean>('plugin:text-services|speak', { text, lang, rate }),
+  stop: () => void invoke('plugin:text-services|stop_speaking').catch(() => {}),
+};
 
 /** `library_inspect`'s result: JSON, so the cover's bytes come as numbers. */
 interface NativeInspection extends BookInspection {
@@ -105,5 +126,17 @@ export function createTauriAdapter(): PlatformAdapter {
     source,
     // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.
     openExternal: (url) => openUrl(url),
+    // The system's own where there is one; else online, in the browser.
+    lookUp: async (text) => {
+      if (!(await textService('look_up', text))) await openUrl(onlineLookUpUrl(text));
+    },
+    translate: async (text) => {
+      if (!(await textService('translate', text))) await openUrl(onlineTranslateUrl(text));
+    },
+    // Android's webview has no Web Speech API: its speech engine, natively.
+    speech: /Android/i.test(navigator.userAgent) ? androidSpeech : webSpeechEngine(),
+    // tauri-plugin-export: base64 crosses the same way everywhere, Android too.
+    exportFile: ({ name, mime, data }) =>
+      invoke<boolean>('plugin:export|save', { name, mime, data: base64(data) }),
   };
 }

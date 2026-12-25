@@ -13,6 +13,8 @@ import type {
   SkippedFile,
   SourceFile,
 } from '../platform/types.ts';
+import { createAnnotations, type Annotations } from './annotations.ts';
+import { createReadingStats, type ReadingStats } from './readingStats.ts';
 import { collectionFilter, createCollections, type Collections } from './collections.ts';
 import { uuidv7 } from './ids.ts';
 
@@ -206,11 +208,17 @@ export interface Library {
   ): Promise<CalibreImportSummary>;
   /** Manual and smart collections, and putting books in manual ones. */
   collections: Collections;
+  /** Highlights, notes and bookmarks in books. */
+  annotations: Annotations;
+  /** Reading sessions, and the statistics worked out from them. */
+  stats: ReadingStats;
 }
 
 export function createLibrary(platform: PlatformAdapter): Library {
   const { core, db, storage, source } = platform;
   const collections = createCollections(db);
+  const annotations = createAnnotations(db);
+  const stats = createReadingStats(db);
 
   /** A global setting's parsed value; undefined if unset or unreadable. */
   async function getSetting(key: string): Promise<unknown> {
@@ -652,6 +660,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
   }
 
   return {
+    stats,
+
     scan(onProgress, signal) {
       // One scan per platform at a time, however many Library objects exist.
       let running = runningScans.get(platform);
@@ -771,16 +781,19 @@ export function createLibrary(platform: PlatformAdapter): Library {
     async saveReadingPosition(bookId, { cfi, fraction }) {
       const pct = Math.round(Math.min(Math.max(fraction, 0), 1) * 10000) / 100;
       // A book counts as finished once the reader reaches its last 0.5%.
+      const status = pct >= 99.5 ? 'finished' : 'reading';
       await db.execute(
-        `INSERT INTO reading_state (book_id, cfi, progress_pct, status, last_opened_at, updated_at)
-         VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        `INSERT INTO reading_state
+           (book_id, cfi, progress_pct, status, finished_at, last_opened_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ${NOW}, ${NOW})
          ON CONFLICT (book_id) DO UPDATE SET
            cfi = excluded.cfi,
            progress_pct = excluded.progress_pct,
            status = CASE WHEN reading_state.status = 'finished' THEN 'finished' ELSE excluded.status END,
+           finished_at = coalesce(reading_state.finished_at, excluded.finished_at),
            last_opened_at = excluded.last_opened_at,
            updated_at = excluded.updated_at`,
-        [bookId, cfi, pct, pct >= 99.5 ? 'finished' : 'reading'],
+        [bookId, cfi, pct, status, status === 'finished' ? new Date().toISOString() : null],
       );
     },
 
@@ -854,6 +867,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
     importCalibre,
 
     collections,
+    annotations,
 
     async listTags() {
       const rows = await db.select<{ name: string }>('SELECT name FROM tags');
@@ -923,12 +937,14 @@ export function createLibrary(platform: PlatformAdapter): Library {
                      WHERE b.deleted_at IS NULL AND b.missing_at IS NULL`;
       await db.execute(
         status === 'finished'
-          ? `INSERT INTO reading_state (book_id, progress_pct, status, updated_at)
-             SELECT id, 100, 'finished', ${NOW} FROM (${books}) WHERE true
+          ? `INSERT INTO reading_state (book_id, progress_pct, status, finished_at, updated_at)
+             SELECT id, 100, 'finished', ${NOW}, ${NOW} FROM (${books}) WHERE true
              ON CONFLICT (book_id) DO UPDATE SET
-               status = 'finished', updated_at = excluded.updated_at`
+               status = 'finished',
+               finished_at = coalesce(reading_state.finished_at, excluded.finished_at),
+               updated_at = excluded.updated_at`
           : `UPDATE reading_state SET cfi = NULL, progress_pct = 0, status = 'unread',
-               updated_at = ${NOW} WHERE book_id IN (${books})`,
+               finished_at = NULL, updated_at = ${NOW} WHERE book_id IN (${books})`,
         [ids],
       );
     },
