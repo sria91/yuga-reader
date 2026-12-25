@@ -18,6 +18,8 @@ import { useLibrary } from '../../library/useLibrary.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import { AnnotationsPanel, BookmarkIcon, HighlightToolbar, NoteDialog } from './Annotations.tsx';
 import { LinkDialog } from './LinkDialog.tsx';
+import { SearchIcon, SearchPanel } from './SearchPanel.tsx';
+import { noSearch, type SearchState } from './searchState.ts';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
 
@@ -51,7 +53,10 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const [title, setTitle] = useState('');
   const [toc, setToc] = useState<TocItem[]>([]);
   const [location, setLocation] = useState<RelocateEvent | null>(null);
-  const [panel, setPanel] = useState<'toc' | 'settings' | 'notes' | null>(null);
+  const [panel, setPanel] = useState<'toc' | 'settings' | 'notes' | 'search' | null>(null);
+  const [search, setSearch] = useState<SearchState>(noSearch);
+  // Bumped by each search and by clearing, so an older run stops updating.
+  const searchRun = useRef(0);
   const [annotations, setAnnotationList] = useState<Annotation[]>([]);
   const annotationsRef = useRef<Annotation[]>([]);
   // Text selected in the book, or a highlight tapped: the toolbar is for it.
@@ -125,6 +130,35 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         note: note ?? null,
       }),
     );
+  };
+
+  const runSearch = async (query: string) => {
+    const reader = controller.current;
+    if (!reader) return;
+    const run = ++searchRun.current;
+    setSearch({ query, progress: 0, groups: [], count: 0 });
+    try {
+      for await (const update of reader.search(query)) {
+        if (run !== searchRun.current) return;
+        if (update.kind === 'progress') {
+          setSearch((s) => ({ ...s, progress: update.fraction }));
+        } else {
+          setSearch((s) => ({
+            ...s,
+            groups: [...s.groups, { chapter: update.chapter, matches: update.matches }],
+            count: s.count + update.matches.length,
+          }));
+        }
+      }
+    } finally {
+      if (run === searchRun.current) setSearch((s) => ({ ...s, progress: null }));
+    }
+  };
+
+  const clearSearch = () => {
+    searchRun.current++;
+    controller.current?.clearSearch();
+    setSearch(noSearch);
   };
 
   const pageBookmark = location
@@ -256,6 +290,12 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+        if (link || noteFor || !controller.current) return;
+        e.preventDefault();
+        setPanel('search');
+        return;
+      }
       if (panel || link || noteFor || e.altKey || e.ctrlKey || e.metaKey) return;
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
@@ -311,6 +351,17 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
           onClick={toggleBookmark}
         >
           <BookmarkIcon filled={Boolean(pageBookmark)} />
+        </button>
+        <button
+          type="button"
+          className={buttonClass}
+          disabled={status.kind !== 'ready'}
+          aria-label="Search in book"
+          aria-keyshortcuts="Meta+F Control+F"
+          aria-expanded={panel === 'search'}
+          onClick={() => setPanel((p) => (p === 'search' ? null : 'search'))}
+        >
+          <SearchIcon />
         </button>
         <button
           type="button"
@@ -377,6 +428,18 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
               void controller.current?.goTo(a.cfi);
             }}
             onDelete={(a) => void annotate(() => library.annotations.remove(a.id)).catch(() => {})}
+            onClose={() => setPanel(null)}
+          />
+        )}
+        {panel === 'search' && (
+          <SearchPanel
+            search={search}
+            onSearch={(query) => void runSearch(query)}
+            onSelect={(match) => {
+              setPanel(null);
+              void controller.current?.goTo(match.cfi);
+            }}
+            onClear={clearSearch}
             onClose={() => setPanel(null)}
           />
         )}

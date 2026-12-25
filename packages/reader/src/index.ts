@@ -121,11 +121,18 @@ export interface ReaderController {
   setAnnotations(annotations: ReaderAnnotation[]): void;
   /** Clears the book's text selection. */
   clearSelection(): void;
+  /**
+   * Searches the book, outlining each match as it is found. Starting another
+   * search stops this one; so does `clearSearch`, which also removes the marks.
+   */
+  search(query: string, options?: SearchOptions): AsyncGenerator<SearchUpdate>;
+  clearSearch(): void;
   on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]): () => void;
   destroy(): void;
 }
 
 import type { ReaderAnnotation, TextSelection } from './annotations.ts';
+import type { SearchOptions, SearchUpdate } from './search.ts';
 
 export {
   cfiStart,
@@ -139,6 +146,12 @@ export {
   type TextSelection,
 } from './annotations.ts';
 export { createReader } from './reader.ts';
+export {
+  SEARCH_COLOUR,
+  type SearchMatch,
+  type SearchOptions,
+  type SearchUpdate,
+} from './search.ts';
 export { safeExternalUrl } from './links.ts';
 export { BOOK_CSP, sanitizeDocument } from './sanitize.ts';
 export { THEMES } from './styles.ts';

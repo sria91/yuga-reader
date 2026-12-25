@@ -26,6 +26,7 @@ import {
 } from './index.ts';
 import { safeExternalUrl } from './links.ts';
 import { isSanitizedType, sanitizeDocument } from './sanitize.ts';
+import { SEARCH_COLOUR, sanitizedDocumentLoader, type SearchUpdate } from './search.ts';
 import { readerCss, rendererAttributes, THEMES } from './styles.ts';
 
 type Handlers = { [K in keyof ReaderEvents]: Set<ReaderEvents[K]> };
@@ -158,6 +159,10 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
   // The chapter whose text was last selected, to clear it.
   let selectedIn: Document | null = null;
 
+  // One search at a time: a newer one, or clearing, ends the one before.
+  let searchRun = 0;
+  let searching: Promise<void> = Promise.resolve();
+
   // Keys pressed after clicking into the book go to its iframe, never reaching
   // the app's shortcuts. Re-dispatch them on the app's window; if the app
   // handles one (preventDefault), cancel the original too.
@@ -233,6 +238,13 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       const file = new File([bytes], 'book.epub', { type: 'application/epub+zip' });
       await view.open(file);
       opened = true;
+      // Search parses chapters itself: as they are shown, so its CFIs fit.
+      const epub = view.book;
+      if (epub.loadText && epub.loadDocument) {
+        epub.loadDocument = sanitizedDocumentLoader({
+          loadText: epub.loadText.bind(epub),
+        });
+      }
 
       view.book.transformTarget?.addEventListener('data', (event) => {
         const { detail } = event as unknown as { detail: { type: unknown; data: unknown } };
@@ -280,6 +292,46 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       if (!opened) return;
       for (const a of before) void draw({ value: a.cfi }, true);
       for (const a of list) void draw({ value: a.cfi });
+    },
+    async *search(query, options) {
+      const run = ++searchRun;
+      // The one before stops at its next chapter; then its marks can go.
+      await searching;
+      if (run !== searchRun || !opened || !query.trim()) return;
+      let finished!: () => void;
+      searching = new Promise((resolve) => (finished = resolve));
+      try {
+        for await (const found of view.search({
+          query,
+          matchCase: options?.matchCase ?? false,
+          matchWholeWords: options?.wholeWords ?? false,
+          draw: Overlayer.outline,
+          drawOptions: { color: SEARCH_COLOUR, width: 2 },
+        })) {
+          if (run !== searchRun) return;
+          if (found === 'done') return;
+          const update: SearchUpdate =
+            'progress' in found
+              ? { kind: 'progress', fraction: found.progress }
+              : {
+                  kind: 'matches',
+                  chapter: found.label.trim() || 'Untitled',
+                  matches: found.subitems.map((m) => ({ cfi: m.cfi as Cfi, excerpt: m.excerpt })),
+                };
+          yield update;
+        }
+      } catch (e) {
+        emitError(e);
+      } finally {
+        // Stopped by clearing or a newer search: the chapter it was on may
+        // have been outlined after the marks were cleared.
+        if (run !== searchRun) view.clearSearch();
+        finished();
+      }
+    },
+    clearSearch() {
+      searchRun++;
+      if (opened) view.clearSearch();
     },
     clearSelection() {
       selectedIn?.getSelection()?.removeAllRanges();

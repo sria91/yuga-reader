@@ -1,6 +1,12 @@
 import { act, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReaderAnnotation, ReaderController, ReaderEvents, RelocateEvent } from '@yuga/reader';
+import type {
+  ReaderAnnotation,
+  ReaderController,
+  ReaderEvents,
+  RelocateEvent,
+  SearchUpdate,
+} from '@yuga/reader';
 import { defaultReaderSettings } from '@yuga/reader';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLibrary } from '../../library/library.ts';
@@ -21,6 +27,10 @@ const fake = vi.hoisted(() => ({
   drawn: [] as ReaderAnnotation[],
   selectionCleared: 0,
   handlers: {} as Partial<ReaderEvents>,
+  /** What the next search yields, and the searches asked for. */
+  searchUpdates: [] as SearchUpdate[],
+  searched: [] as string[],
+  searchCleared: 0,
 }));
 
 vi.mock('@yuga/reader', async (importOriginal) => ({
@@ -47,6 +57,11 @@ vi.mock('@yuga/reader', async (importOriginal) => ({
     },
     setAnnotations: (list) => void (fake.drawn = list),
     clearSelection: () => void fake.selectionCleared++,
+    async *search(query) {
+      fake.searched.push(query);
+      yield* fake.searchUpdates;
+    },
+    clearSearch: () => void fake.searchCleared++,
     on<K extends keyof ReaderEvents>(event: K, handler: ReaderEvents[K]) {
       fake.handlers[event] = handler;
       if (event === 'relocate') fake.relocate = handler as (e: RelocateEvent) => void;
@@ -403,5 +418,92 @@ describe('annotations in the reader', () => {
     );
     await vi.waitFor(() => expect(fake.opened).toHaveLength(1));
     expect(fake.drawn.map((a) => [a.text, a.style])).toEqual([['Emma', 'blue']]);
+  });
+});
+
+const match = (cfi: string, pre: string, word: string, post: string) => ({
+  cfi: cfi as never,
+  excerpt: { pre, match: word, post },
+});
+
+describe('search in the reader', () => {
+  beforeEach(() => {
+    fake.opened = [];
+    fake.goTo = [];
+    fake.handlers = {};
+    fake.searched = [];
+    fake.searchCleared = 0;
+    fake.searchUpdates = [
+      { kind: 'progress', fraction: 0.5 },
+      {
+        kind: 'matches',
+        chapter: 'Chapter One',
+        matches: [
+          match('epubcfi(/6/4!/4/2,/1:0,/1:4)', 'Miss ', 'Emma', ' Woodhouse'),
+          match('epubcfi(/6/4!/4/6,/1:3,/1:7)', 'and ', 'Emma', ' smiled'),
+        ],
+      },
+      {
+        kind: 'matches',
+        chapter: 'Chapter Two',
+        matches: [match('epubcfi(/6/6!/4/2,/1:0,/1:4)', '', 'Emma', ' was')],
+      },
+      { kind: 'progress', fraction: 1 },
+    ];
+  });
+
+  const openSearch = async (user: ReturnType<typeof userEvent.setup>) => {
+    const button = await screen.findByRole('button', { name: 'Search in book' });
+    await vi.waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    return screen.getByRole('searchbox', { name: 'Search this book' });
+  };
+
+  it('lists matches by chapter, and goes to the one chosen keeping the marks', async () => {
+    const user = userEvent.setup();
+    await openReader();
+    const input = await openSearch(user);
+    expect(input).toHaveFocus();
+    await user.type(input, 'Emma{Enter}');
+
+    expect(fake.searched).toEqual(['Emma']);
+    expect(await screen.findByRole('status')).toHaveTextContent('3 results');
+    expect(screen.getByRole('heading', { name: 'Chapter One' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Chapter Two' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'and Emma smiled' }));
+    expect(fake.goTo).toEqual(['epubcfi(/6/4!/4/6,/1:3,/1:7)']);
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    expect(fake.searchCleared).toBe(0);
+
+    // The results are still there when it opens again.
+    await openSearch(user);
+    expect(screen.getByRole('searchbox')).toHaveValue('Emma');
+    expect(screen.getByRole('status')).toHaveTextContent('3 results');
+  });
+
+  it('says when nothing matches, and clears', async () => {
+    const user = userEvent.setup();
+    fake.searchUpdates = [{ kind: 'progress', fraction: 1 }];
+    await openReader();
+    await user.type(await openSearch(user), 'Zebra{Enter}');
+    expect(await screen.findByRole('status')).toHaveTextContent('No results for “Zebra”');
+    await user.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(fake.searchCleared).toBe(1);
+    expect(screen.getByRole('searchbox')).toHaveValue('');
+    expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull();
+  });
+
+  it('opens with ⌘F or Ctrl+F and closes with Escape', async () => {
+    const user = userEvent.setup();
+    await openReader();
+    await vi.waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Search in book' })).toBeEnabled(),
+    );
+    await user.keyboard('{Control>}f{/Control}');
+    expect(screen.getByRole('searchbox', { name: 'Search this book' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    await user.keyboard('{Meta>}f{/Meta}');
+    expect(screen.getByRole('searchbox')).toBeInTheDocument();
   });
 });

@@ -309,3 +309,36 @@ test('highlights selected text, which stays drawn at its text after a reload', a
   await page.getByRole('button', { name: 'Notes' }).click();
   await expect(page.getByText(/Nothing yet/)).toBeVisible();
 });
+
+test('searches the book and goes to a match', async ({ page }, testInfo) => {
+  await importAndOpen(page, testInfo, 'core/synthetic-epub3.epub', 'The Synthetic Voyage');
+  await bookFrameWith(page, 'chapter one');
+  await page.keyboard.press('ControlOrMeta+f');
+  const input = page.getByRole('searchbox', { name: 'Search this book' });
+  await input.fill('Paragraph 2 of chapter two');
+  await input.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('1 result');
+  const results = page.getByRole('region', { name: 'Search' });
+  await expect(results.getByRole('heading', { name: 'Chapter Two' })).toBeVisible();
+  await results.getByRole('button', { name: /Paragraph 2 of chapter two/ }).click();
+  await expect(input).toBeHidden();
+  await expect(footer(page)).toContainText('Chapter Two');
+  await bookFrameWith(page, 'Paragraph 2 of chapter two');
+});
+
+test('search reads chapters as they are shown, without their scripts', async ({
+  page,
+}, testInfo) => {
+  await importAndOpen(page, testInfo, 'hostile/scripted-content.epub', 'Hostile Scripts');
+  await bookFrameWith(page, 'Hostile Chapter');
+  await page.getByRole('button', { name: 'Search in book' }).click();
+  const input = page.getByRole('searchbox', { name: 'Search this book' });
+  await input.fill('External site');
+  await input.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('1 result');
+  // Not the script's text: the displayed chapter has no scripts.
+  await input.fill('localStorage');
+  await input.press('Enter');
+  await expect(page.getByRole('status')).toHaveText('No results for “localStorage”');
+  expect(await page.title()).not.toContain('PWNED');
+});

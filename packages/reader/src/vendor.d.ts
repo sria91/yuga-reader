@@ -10,5 +10,5 @@ declare module '*/vendor/foliate-js/epubcfi.js' {
 
 declare module '*/vendor/foliate-js/overlayer.js' {
   type Draw = (rects: DOMRectList, options?: { color?: string; width?: number }) => SVGElement;
-  export const Overlayer: { highlight: Draw; underline: Draw };
+  export const Overlayer: { highlight: Draw; underline: Draw; outline: Draw };
 }

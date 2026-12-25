@@ -25,6 +25,9 @@ export interface FoliateDataEvent {
 
 export interface FoliateBook {
   toc?: FoliateTocItem[];
+  /** EPUBs: a chapter's raw text, and how foliate-js parses a chapter (search uses it). */
+  loadText?(href: string): Promise<string>;
+  loadDocument?(item: { href: string; mediaType: string }): Promise<Document>;
   metadata?: { title?: unknown; language?: string };
   rendition?: { layout?: string };
   transformTarget?: EventTarget;
@@ -54,4 +57,21 @@ export interface FoliateView extends HTMLElement {
   getCFI(index: number, range: Range): string;
   /** Undefined (and logged) for a target that doesn't resolve. */
   resolveNavigation(target: string): { index: number } | undefined;
+  /** Draws each match with `draw` as it goes; ends with 'done'. */
+  search(options: {
+    query: string;
+    matchCase?: boolean;
+    matchWholeWords?: boolean;
+    matchDiacritics?: boolean;
+    draw?: unknown;
+    drawOptions?: unknown;
+  }): AsyncGenerator<
+    | { progress: number }
+    | {
+        label: string;
+        subitems: { cfi: string; excerpt: { pre: string; match: string; post: string } }[];
+      }
+    | 'done'
+  >;
+  clearSearch(): void;
 }
