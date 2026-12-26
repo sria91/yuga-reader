@@ -14,12 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
-
-/// The folder, in the library folder. Hidden, so scans and file managers pass it by.
-pub const SYNC_DIR: &str = ".yuga-sync";
-
-/// Sync files are small: a device's changes since it last wrote.
-pub const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub use crate::{MAX_SYNC_FILE_BYTES, SYNC_DIR};
+use crate::{check_sync_path, plain_name as plain};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncEntry {
@@ -28,27 +24,11 @@ pub struct SyncEntry {
     pub size: u64,
 }
 
-/// A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`.
-fn plain(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 /// `.yuga-sync/<path>`, if `path` is a sync file's: `<file>.json` or `<folder>/<file>.json`.
 pub fn resolve(root: &Path, path: &str) -> Result<PathBuf> {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.is_empty() || parts.len() > 2 || !parts.iter().all(|p| plain(p)) {
-        return Err(Error::OutsideFolder(path.to_string()));
-    }
-    if !parts.last().is_some_and(|f| f.ends_with(".json")) {
-        return Err(Error::OutsideFolder(path.to_string()));
-    }
+    check_sync_path(path)?;
     let mut full = root.join(SYNC_DIR);
-    full.extend(parts);
+    full.extend(path.split('/'));
     Ok(full)
 }
 

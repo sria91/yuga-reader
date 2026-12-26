@@ -22,6 +22,14 @@ import java.util.concurrent.Executors
 
 /** Larger files are skipped rather than read into memory (MAX_BOOK_BYTES in lib.rs). */
 private const val MAX_BOOK_BYTES = 512L * 1024 * 1024
+/** The folder of sync files in the library folder, and their limit (lib.rs, ADR-0012). */
+private const val SYNC_DIR = ".yuga-sync"
+private const val MAX_SYNC_FILE_BYTES = 64L * 1024 * 1024
+/** No type the provider would add an extension for: names stay as given. */
+private const val SYNC_MIME = "application/octet-stream"
+private val PLAIN_NAME = Regex("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
+private const val NEEDS_WRITE =
+  "To sync on this device, choose the library folder again (Change folder) and allow Yuga to change it."
 private const val PREFS = "yuga.library-folder"
 private const val TREE = "tree"
 private const val NAME = "name"
@@ -31,10 +39,31 @@ class ReadArgs {
   lateinit var ref: String
 }
 
+@InvokeArg
+class SyncPathArgs {
+  lateinit var path: String
+}
+
+@InvokeArg
+class SyncWriteArgs {
+  lateinit var path: String
+  lateinit var text: String
+}
+
+/** A sync file's path, `<file>.json` or `<folder>/<file>.json`, as its parts (check_sync_path in lib.rs). */
+private fun syncParts(path: String): List<String> {
+  val parts = path.split("/")
+  require(parts.size <= 2 && parts.all { PLAIN_NAME.matches(it) } && parts.last().endsWith(".json")) {
+    "Not a sync file: $path"
+  }
+  return parts
+}
+
 /**
  * The library folder through the Storage Access Framework: a tree URI the
- * user picks, with read permission persisted across restarts. Refs are
- * document ids; the provider refuses documents outside the granted tree.
+ * user picks, with read and write permission persisted across restarts. Refs
+ * are document ids; the provider refuses documents outside the granted tree.
+ * The only writes are sync files, in the folder's `.yuga-sync` (ADR-0012).
  */
 @TauriPlugin
 class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
@@ -59,6 +88,10 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   private fun hasPermission(tree: Uri) =
     resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
 
+  /** Folders picked before sync, or from a provider that won't allow it, are read-only. */
+  private fun canWrite(tree: Uri) =
+    resolver.persistedUriPermissions.any { it.uri == tree && it.isWritePermission }
+
   @Command
   fun folder(invoke: Invoke) = invoke.resolve(folderResult())
 
@@ -76,7 +109,10 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun pick(invoke: Invoke) {
     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+      addFlags(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+          Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+      )
       tree()?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, it) }
     }
     startActivityForResult(invoke, intent, "picked")
@@ -89,10 +125,24 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
       return invoke.resolve(JSObject().put("folder", JSONObject.NULL))
     }
     try {
-      resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+      // Write is for sync; a provider that grants only read still lets the books be read.
+      if (result.data?.flags?.and(Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+        try {
+          resolver.takePersistableUriPermission(uri, readWrite)
+        } catch (e: SecurityException) {
+          resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      } else {
+        resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
       // Only one folder: let go of the previous one.
-      tree()?.takeIf { it != uri && hasPermission(it) }?.let {
-        resolver.releasePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      tree()?.takeIf { it != uri }?.let { old ->
+        resolver.persistedUriPermissions.filter { it.uri == old }.forEach { grant ->
+          val modes = (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+            (if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+          resolver.releasePersistableUriPermission(old, modes)
+        }
       }
       val rootId = DocumentsContract.getTreeDocumentId(uri)
       val name = displayName(DocumentsContract.buildDocumentUriUsingTree(uri, rootId)) ?: "Folder"
@@ -204,6 +254,169 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
         out.delete()
         invoke.reject(e.message ?: "The file could not be read")
       }
+    }
+  }
+
+  // --- Sync files ---------------------------------------------------------------
+
+  /** Runs `body` on the worker with the folder, which must be writable. */
+  private fun withSyncTree(invoke: Invoke, body: (Uri) -> Unit) {
+    val tree = tree() ?: return invoke.reject("No library folder is chosen")
+    if (!canWrite(tree)) return invoke.reject(NEEDS_WRITE)
+    worker.execute {
+      try {
+        body(tree)
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "The sync files could not be used")
+      }
+    }
+  }
+
+  private class Child(val id: String, val dir: Boolean, val size: Long)
+
+  /** The documents in a folder, by name. */
+  private fun children(tree: Uri, dirId: String): Map<String, Child> {
+    val columns = arrayOf(
+      Document.COLUMN_DOCUMENT_ID,
+      Document.COLUMN_DISPLAY_NAME,
+      Document.COLUMN_MIME_TYPE,
+      Document.COLUMN_SIZE,
+    )
+    val found = mutableMapOf<String, Child>()
+    resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId), columns, null, null, null)
+      ?.use {
+        while (it.moveToNext()) {
+          val id = it.getString(0) ?: continue
+          val name = it.getString(1) ?: continue
+          found[name] = Child(id, it.getString(2) == Document.MIME_TYPE_DIR, if (it.isNull(3)) 0L else it.getLong(3))
+        }
+      }
+    return found
+  }
+
+  /** The folder `name` in `parentId`, made if `create`; null if there is none. */
+  private fun folderIn(tree: Uri, parentId: String, name: String, create: Boolean): String? {
+    children(tree, parentId)[name]?.let { return if (it.dir) it.id else throw IllegalStateException("$name is not a folder") }
+    if (!create) return null
+    val parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId)
+    val made = DocumentsContract.createDocument(resolver, parent, Document.MIME_TYPE_DIR, name)
+      ?: throw IllegalStateException("Could not make the folder $name")
+    return DocumentsContract.getDocumentId(made)
+  }
+
+  /** The folder a sync file is in (`.yuga-sync`, or a device's folder in it); null if there is none. */
+  private fun syncFolder(tree: Uri, parts: List<String>, create: Boolean): String? {
+    var dir = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, create) ?: return null
+    for (part in parts.dropLast(1)) dir = folderIn(tree, dir, part, create) ?: return null
+    return dir
+  }
+
+  @Command
+  fun syncList(invoke: Invoke) = withSyncTree(invoke) { tree ->
+    val files = JSArray()
+    val base = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, false)
+    if (base != null) {
+      val entries = mutableListOf<Pair<String, Long>>()
+      for ((name, child) in children(tree, base)) {
+        // Hidden names are writes in progress.
+        if (!PLAIN_NAME.matches(name)) continue
+        if (child.dir) {
+          for ((file, inner) in children(tree, child.id)) {
+            if (!inner.dir && PLAIN_NAME.matches(file) && file.endsWith(".json")) entries.add("$name/$file" to inner.size)
+          }
+        } else if (name.endsWith(".json")) {
+          entries.add(name to child.size)
+        }
+      }
+      entries.sortedBy { it.first }.forEach { (path, size) -> files.put(JSObject().put("path", path).put("size", size)) }
+    }
+    invoke.resolve(JSObject().put("files", files))
+  }
+
+  @Command
+  fun syncRead(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncPathArgs::class.java)
+    withSyncTree(invoke) { tree ->
+      val parts = syncParts(args.path)
+      val dir = syncFolder(tree, parts, false) ?: throw IllegalStateException("No sync file ${args.path}")
+      val file = children(tree, dir)[parts.last()]?.takeIf { !it.dir }
+        ?: throw IllegalStateException("No sync file ${args.path}")
+      if (file.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: ${args.path}")
+      val doc = DocumentsContract.buildDocumentUriUsingTree(tree, file.id)
+      val bytes = (resolver.openInputStream(doc) ?: throw IllegalStateException("Could not open ${args.path}"))
+        .use { input ->
+          val out = java.io.ByteArrayOutputStream()
+          val buffer = ByteArray(64 * 1024)
+          while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            if (out.size() + n > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: ${args.path}")
+            out.write(buffer, 0, n)
+          }
+          out.toByteArray()
+        }
+      invoke.resolve(JSObject().put("text", String(bytes, Charsets.UTF_8)))
+    }
+  }
+
+  /**
+   * Writes the file whole: under a hidden name first, then renamed, so other
+   * devices never see part of it. A provider that can't rename gets the file
+   * written in place; readers wait for a file that doesn't parse yet.
+   */
+  @Command
+  fun syncWrite(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncWriteArgs::class.java)
+    withSyncTree(invoke) { tree ->
+      val parts = syncParts(args.path)
+      val name = parts.last()
+      val bytes = args.text.toByteArray(Charsets.UTF_8)
+      if (bytes.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: ${args.path}")
+      val dirId = syncFolder(tree, parts, true)!!
+      val dir = DocumentsContract.buildDocumentUriUsingTree(tree, dirId)
+      val existing = children(tree, dirId)
+      fun put(doc: Uri) {
+        (resolver.openOutputStream(doc, "wt") ?: throw IllegalStateException("Could not write ${args.path}"))
+          .use { it.write(bytes) }
+      }
+      existing[name]?.takeIf { !it.dir }?.let { file ->
+        put(DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
+        return@withSyncTree invoke.resolve()
+      }
+      val partialName = ".$name.partial"
+      existing[partialName]?.let {
+        DocumentsContract.deleteDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, it.id))
+      }
+      val partial = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, partialName)
+        ?: throw IllegalStateException("Could not write ${args.path}")
+      put(partial)
+      val renamed = try {
+        DocumentsContract.renameDocument(resolver, partial, name)
+      } catch (e: Exception) {
+        null
+      }
+      if (renamed == null) {
+        DocumentsContract.deleteDocument(resolver, partial)
+        val file = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, name)
+          ?: throw IllegalStateException("Could not write ${args.path}")
+        put(file)
+      }
+      invoke.resolve()
+    }
+  }
+
+  /** Removes a sync file; one already gone is fine. */
+  @Command
+  fun syncRemove(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncPathArgs::class.java)
+    withSyncTree(invoke) { tree ->
+      val parts = syncParts(args.path)
+      val dir = syncFolder(tree, parts, false)
+      val file = dir?.let { children(tree, it)[parts.last()] }?.takeIf { !it.dir }
+      if (file != null) {
+        DocumentsContract.deleteDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
+      }
+      invoke.resolve()
     }
   }
 }

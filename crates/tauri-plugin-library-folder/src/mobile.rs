@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Runtime};
 
-use crate::{Access, CalibreBook, Error, Folder, Listing, MAX_BOOK_BYTES, Result};
+use crate::{
+    Access, CalibreBook, Error, Folder, Listing, MAX_BOOK_BYTES, MAX_SYNC_FILE_BYTES, Result,
+    check_sync_path,
+};
 
 // The Swift entry point, declared as an `extern` fn: the reason this module
 // allows unsafe code on iOS (see `mod mobile` in lib.rs).
@@ -51,6 +54,27 @@ struct CopiedTo {
     path: PathBuf,
 }
 
+#[derive(Deserialize)]
+struct SyncListing {
+    files: Vec<crate::SyncFile>,
+}
+
+#[derive(Serialize)]
+struct SyncPath<'a> {
+    path: &'a str,
+}
+
+#[derive(Serialize)]
+struct SyncWrite<'a> {
+    path: &'a str,
+    text: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SyncText {
+    text: String,
+}
+
 impl<R: Runtime> LibraryFolder<R> {
     fn call<T: DeserializeOwned>(&self, command: &str, args: impl Serialize) -> Result<T> {
         self.0
@@ -85,29 +109,33 @@ impl<R: Runtime> LibraryFolder<R> {
         Ok(false)
     }
 
-    // Sync files on iOS and Android come with their own commit.
+    /// The native side keeps to `.yuga-sync` too; the path is checked here first.
     pub fn sync_list(&self) -> Result<Vec<crate::SyncFile>> {
-        Err(Error::Platform(
-            "Sync isn't available on this device yet.".into(),
-        ))
+        Ok(self.call::<SyncListing>("syncList", ())?.files)
     }
 
-    pub fn sync_read(&self, _path: &str) -> Result<String> {
-        Err(Error::Platform(
-            "Sync isn't available on this device yet.".into(),
-        ))
+    pub fn sync_read(&self, path: &str) -> Result<String> {
+        check_sync_path(path)?;
+        let read: SyncText = self.call("syncRead", SyncPath { path })?;
+        if read.text.len() as u64 > MAX_SYNC_FILE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(read.text)
     }
 
-    pub fn sync_write(&self, _path: &str, _text: &str) -> Result<()> {
-        Err(Error::Platform(
-            "Sync isn't available on this device yet.".into(),
-        ))
+    pub fn sync_write(&self, path: &str, text: &str) -> Result<()> {
+        check_sync_path(path)?;
+        if text.len() as u64 > MAX_SYNC_FILE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        self.call::<serde::de::IgnoredAny>("syncWrite", SyncWrite { path, text })?;
+        Ok(())
     }
 
-    pub fn sync_remove(&self, _path: &str) -> Result<()> {
-        Err(Error::Platform(
-            "Sync isn't available on this device yet.".into(),
-        ))
+    pub fn sync_remove(&self, path: &str) -> Result<()> {
+        check_sync_path(path)?;
+        self.call::<serde::de::IgnoredAny>("syncRemove", SyncPath { path })?;
+        Ok(())
     }
 
     /// Calibre libraries are a desktop affair: Calibre itself runs only there.
