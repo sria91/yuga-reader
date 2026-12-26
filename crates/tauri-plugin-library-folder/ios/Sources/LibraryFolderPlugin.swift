@@ -341,9 +341,10 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     withSyncDir(invoke) { base -> SyncListing in
       let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
       let fm = FileManager.default
-      guard let top = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: keys) else {
-        return SyncListing(files: [])
-      }
+      // No sync files yet is an empty list; a folder that can't be listed is an error, or the
+      // device would start its numbering over and write over its own files.
+      guard fm.fileExists(atPath: base.path) else { return SyncListing(files: []) }
+      let top = try fm.contentsOfDirectory(at: base, includingPropertiesForKeys: keys)
       var files: [SyncFileInfo] = []
       /// A file, or an iCloud placeholder (".name.icloud") to bring down for the next sync.
       func visit(_ url: URL, _ prefix: String) {
@@ -355,19 +356,18 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
           }
           return
         }
-        guard isPlainName(name), name.hasSuffix(".json"),
-          let values = try? url.resourceValues(forKeys: Set(keys)),
-          values.isRegularFile == true, values.isSymbolicLink != true
-        else { return }
-        files.append(SyncFileInfo(path: prefix + name, size: Int64(values.fileSize ?? 0)))
+        guard isPlainName(name), name.hasSuffix(".json") else { return }
+        // Listed even when its details can't be read: a file left out could be written over.
+        let values = try? url.resourceValues(forKeys: Set(keys))
+        if values?.isDirectory == true || values?.isSymbolicLink == true { return }
+        files.append(SyncFileInfo(path: prefix + name, size: Int64(values?.fileSize ?? 0)))
       }
       for url in top {
         let name = url.lastPathComponent
         let values = try? url.resourceValues(forKeys: Set(keys))
         if values?.isDirectory == true {
-          guard isPlainName(name), values?.isSymbolicLink != true,
-            let inner = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: keys)
-          else { continue }
+          guard isPlainName(name), values?.isSymbolicLink != true else { continue }
+          let inner = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: keys)
           for file in inner { visit(file, name + "/") }
         } else {
           visit(url, "")
@@ -392,12 +392,21 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
             throw syncError("No sync file \(args.path)")
           }
           if (values.fileSize ?? 0) > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
-          return try Data(contentsOf: at)
+          // Read at most the limit, whatever size the provider reported.
+          let handle = try FileHandle(forReadingFrom: at)
+          defer { try? handle.close() }
+          let data = try handle.read(upToCount: maxSyncFileBytes + 1) ?? Data()
+          if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
+          return data
         }
       }
       if let coordinationError { throw coordinationError }
       let data = try result.get()
-      return SyncText(text: String(decoding: data, as: UTF8.self))
+      // Strict: a file with broken text is left unread, like one still downloading.
+      guard let text = String(data: data, encoding: .utf8) else {
+        throw syncError("Sync file is not text yet: \(args.path)")
+      }
+      return SyncText(text: text)
     }
   }
 

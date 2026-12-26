@@ -22,6 +22,12 @@ export type SyncState =
 
 /** How often to look for changes to send. */
 export const SYNC_EVERY_MS = 60_000;
+/**
+ * And this often regardless, for other devices' changes where the folder
+ * can't be watched (iOS, Android, most browsers), or a file a cloud drive was
+ * still bringing down last time.
+ */
+export const SYNC_LOOK_EVERY_MS = 5 * 60_000;
 /** How long to let another device's files settle before reading them. */
 export const SYNC_QUIET_MS = 1_000;
 
@@ -106,9 +112,13 @@ export class Syncer {
     if (this.started) return;
     this.started = true;
     void this.sync();
+    let quiet = 0;
     setInterval(() => {
+      const look = (quiet += SYNC_EVERY_MS) >= SYNC_LOOK_EVERY_MS;
       void this.library.sync.hasChanges().then((changed) => {
-        if (changed) void this.sync();
+        if (!changed && !look) return;
+        quiet = 0;
+        void this.sync();
       });
     }, SYNC_EVERY_MS);
     if (typeof document !== 'undefined')

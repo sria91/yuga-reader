@@ -283,15 +283,23 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
       Document.COLUMN_SIZE,
     )
     val found = mutableMapOf<String, Child>()
-    resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId), columns, null, null, null)
-      ?.use {
-        while (it.moveToNext()) {
-          val id = it.getString(0) ?: continue
-          val name = it.getString(1) ?: continue
-          found[name] = Child(id, it.getString(2) == Document.MIME_TYPE_DIR, if (it.isNull(3)) 0L else it.getLong(3))
-        }
+    // A folder that can't be listed is an error, never empty: a device that saw none of its own
+    // files would start its numbering over and write over them.
+    val cursor = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId), columns, null, null, null)
+      ?: throw IllegalStateException("Could not list the sync files")
+    cursor.use {
+      while (it.moveToNext()) {
+        val id = it.getString(0) ?: continue
+        val name = it.getString(1) ?: continue
+        found[name] = Child(id, it.getString(2) == Document.MIME_TYPE_DIR, if (it.isNull(3)) 0L else it.getLong(3))
       }
+    }
     return found
+  }
+
+  /** Deletes a document; a provider that says no is an error, not a success. */
+  private fun delete(doc: Uri) {
+    if (!DocumentsContract.deleteDocument(resolver, doc)) throw IllegalStateException("Could not remove a sync file")
   }
 
   /** The folder `name` in `parentId`, made if `create`; null if there is none. */
@@ -355,7 +363,17 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
           }
           out.toByteArray()
         }
-      invoke.resolve(JSObject().put("text", String(bytes, Charsets.UTF_8)))
+      // Strict: a file with broken text is left unread, like one still downloading.
+      val text = try {
+        Charsets.UTF_8.newDecoder()
+          .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+          .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+          .decode(java.nio.ByteBuffer.wrap(bytes))
+          .toString()
+      } catch (e: java.nio.charset.CharacterCodingException) {
+        throw IllegalStateException("Sync file is not text yet: ${args.path}")
+      }
+      invoke.resolve(JSObject().put("text", text))
     }
   }
 
@@ -375,31 +393,39 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
       val dirId = syncFolder(tree, parts, true)!!
       val dir = DocumentsContract.buildDocumentUriUsingTree(tree, dirId)
       val existing = children(tree, dirId)
+      fun doc(child: Child) = DocumentsContract.buildDocumentUriUsingTree(tree, child.id)
       fun put(doc: Uri) {
         (resolver.openOutputStream(doc, "wt") ?: throw IllegalStateException("Could not write ${args.path}"))
           .use { it.write(bytes) }
       }
-      existing[name]?.takeIf { !it.dir }?.let { file ->
-        put(DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
-        return@withSyncTree invoke.resolve()
-      }
       val partialName = ".$name.partial"
-      existing[partialName]?.let {
-        DocumentsContract.deleteDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, it.id))
-      }
+      existing[partialName]?.let { delete(doc(it)) }
       val partial = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, partialName)
         ?: throw IllegalStateException("Could not write ${args.path}")
-      put(partial)
+      try {
+        put(partial)
+      } catch (e: Exception) {
+        runCatching { delete(partial) }
+        throw e
+      }
+      // Complete: now it takes the name. A file missing for a moment is waited for; part of one is not.
+      existing[name]?.takeIf { !it.dir }?.let { delete(doc(it)) }
       val renamed = try {
         DocumentsContract.renameDocument(resolver, partial, name)
       } catch (e: Exception) {
         null
       }
       if (renamed == null) {
-        DocumentsContract.deleteDocument(resolver, partial)
+        // A provider that can't rename: written under its name, and taken away again if that fails.
+        runCatching { delete(partial) }
         val file = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, name)
           ?: throw IllegalStateException("Could not write ${args.path}")
-        put(file)
+        try {
+          put(file)
+        } catch (e: Exception) {
+          runCatching { delete(file) }
+          throw e
+        }
       }
       invoke.resolve()
     }
@@ -413,9 +439,7 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
       val parts = syncParts(args.path)
       val dir = syncFolder(tree, parts, false)
       val file = dir?.let { children(tree, it)[parts.last()] }?.takeIf { !it.dir }
-      if (file != null) {
-        DocumentsContract.deleteDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
-      }
+      if (file != null) delete(DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
       invoke.resolve()
     }
   }
