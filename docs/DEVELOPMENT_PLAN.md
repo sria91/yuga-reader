@@ -148,7 +148,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 - Local-first sync: change log with hybrid logical clocks; last-writer-wins per field for metadata and reading state; union merge for annotations.
   - Done: the sync model (ADR-0012). Triggers mark each changed field; changes are stamped with an HLC and merged per field on each device; books match across devices by content hash; changes wait for books a device doesn't have. Property tests and a three-device simulation with offline spells and scrambled delivery (`apps/app/src/sync/`).
   - Done: sync through the library folder on desktop and in Chromium. Each device writes numbered files of its own in `.yuga-sync/<device>/`, reads the others' in order and waits at gaps, and compacts its own; "Sync now" in the More menu, and syncing on start, on change, on returning and when the watcher sees another device's file.
-  - Next: iOS and Android write access to the folder.
+  - Done: sync on iOS (security-scoped bookmark, coordinated reads and writes) and Android (Storage Access Framework with write permission; a folder picked before sync is picked again).
 - Background sync on mobile (platform plugins), conflict-free progress ("furthest read wins" with user prompt on large jumps).
 - Optional: OPDS catalogue browsing, KOReader sync protocol compatibility.
 

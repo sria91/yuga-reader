@@ -15,6 +15,44 @@ struct ReadArgs: Decodable {
   let ref: String
 }
 
+/// The folder of sync files in the library folder, and their limit (lib.rs, ADR-0012).
+private let syncDir = ".yuga-sync"
+private let maxSyncFileBytes = 64 * 1024 * 1024
+
+struct SyncPathArgs: Decodable { let path: String }
+struct SyncWriteArgs: Decodable {
+  let path: String
+  let text: String
+}
+struct SyncFileInfo: Encodable {
+  let path: String
+  let size: Int64
+}
+struct SyncListing: Encodable { let files: [SyncFileInfo] }
+struct SyncText: Encodable { let text: String }
+
+/// A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`.
+private func isPlainName(_ name: String) -> Bool {
+  guard !name.isEmpty, name.count <= 128, !name.hasPrefix(".") else { return false }
+  return name.unicodeScalars.allSatisfy {
+    ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0)
+      || $0 == "-" || $0 == "_" || $0 == "."
+  }
+}
+
+private func syncError(_ message: String) -> NSError {
+  NSError(domain: "LibraryFolder", code: 4, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+/// A sync file's path, `<file>.json` or `<folder>/<file>.json`, as its parts (check_sync_path in lib.rs).
+private func syncParts(_ path: String) throws -> [String] {
+  let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+  guard parts.count <= 2, parts.allSatisfy(isPlainName), parts.last!.hasSuffix(".json") else {
+    throw syncError("Not a sync file: \(path)")
+  }
+  return parts
+}
+
 struct FolderInfo: Encodable { let name: String }
 struct FolderResult: Encodable { let folder: FolderInfo? }
 struct AccessResult: Encodable { let access: String }
@@ -252,6 +290,158 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
       throw error
     }
     return out
+  }
+
+  // MARK: Sync files
+
+  /// Runs `body` on the queue with the folder's `.yuga-sync`, which may not exist yet.
+  private func withSyncDir<T: Encodable>(_ invoke: Invoke, _ body: @escaping (URL) throws -> T) {
+    queue.async {
+      do {
+        let result = try self.withRoot { root -> T in
+          let base = root.appendingPathComponent(syncDir, isDirectory: true)
+          try self.refuseLink(base)
+          return try body(base)
+        }
+        invoke.resolve(result)
+      } catch {
+        invoke.reject(error.localizedDescription)
+      }
+    }
+  }
+
+  /// A `.yuga-sync`, or a folder in it, that is a symlink could point anywhere.
+  private func refuseLink(_ url: URL) throws {
+    if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+      throw syncError("Not a folder in the library folder: \(url.lastPathComponent)")
+    }
+  }
+
+  /// The file at `path` in `base`, its folders checked.
+  private func syncFile(_ base: URL, _ path: String) throws -> URL {
+    let parts = try syncParts(path)
+    var url = base
+    for part in parts.dropLast() {
+      url.appendPathComponent(part, isDirectory: true)
+      try refuseLink(url)
+    }
+    return url.appendingPathComponent(parts.last!)
+  }
+
+  private func coordinated(writing url: URL, options: NSFileCoordinator.WritingOptions, _ body: (URL) throws -> Void) throws {
+    var coordinationError: NSError?
+    var bodyError: Error?
+    NSFileCoordinator().coordinate(writingItemAt: url, options: options, error: &coordinationError) { at in
+      do { try body(at) } catch { bodyError = error }
+    }
+    if let error = coordinationError ?? bodyError { throw error }
+  }
+
+  @objc public func syncList(_ invoke: Invoke) {
+    withSyncDir(invoke) { base -> SyncListing in
+      let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+      let fm = FileManager.default
+      // No sync files yet is an empty list; a folder that can't be listed is an error, or the
+      // device would start its numbering over and write over its own files.
+      guard fm.fileExists(atPath: base.path) else { return SyncListing(files: []) }
+      let top = try fm.contentsOfDirectory(at: base, includingPropertiesForKeys: keys)
+      var files: [SyncFileInfo] = []
+      /// A file, or an iCloud placeholder (".name.icloud") to bring down for the next sync.
+      func visit(_ url: URL, _ prefix: String) {
+        let name = url.lastPathComponent
+        if name.hasPrefix("."), name.hasSuffix(".icloud") {
+          let real = String(name.dropFirst().dropLast(7))
+          if isPlainName(real), real.hasSuffix(".json") {
+            try? fm.startDownloadingUbiquitousItem(at: url)
+          }
+          return
+        }
+        guard isPlainName(name), name.hasSuffix(".json") else { return }
+        // Listed even when its details can't be read: a file left out could be written over.
+        let values = try? url.resourceValues(forKeys: Set(keys))
+        if values?.isDirectory == true || values?.isSymbolicLink == true { return }
+        files.append(SyncFileInfo(path: prefix + name, size: Int64(values?.fileSize ?? 0)))
+      }
+      for url in top {
+        let name = url.lastPathComponent
+        let values = try? url.resourceValues(forKeys: Set(keys))
+        if values?.isDirectory == true {
+          guard isPlainName(name), values?.isSymbolicLink != true else { continue }
+          let inner = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: keys)
+          for file in inner { visit(file, name + "/") }
+        } else {
+          visit(url, "")
+        }
+      }
+      return SyncListing(files: files.sorted { $0.path < $1.path })
+    }
+  }
+
+  @objc public func syncRead(_ invoke: Invoke) {
+    let args: SyncPathArgs
+    do { args = try invoke.parseArgs(SyncPathArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> SyncText in
+      let file = try self.syncFile(base, args.path)
+      var coordinationError: NSError?
+      var result: Result<Data, Error> = .failure(syncError("No sync file \(args.path)"))
+      // Coordinated: a file provider (iCloud Drive) may need to bring the file down first.
+      NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) { at in
+        result = Result {
+          let values = try at.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+          guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw syncError("No sync file \(args.path)")
+          }
+          if (values.fileSize ?? 0) > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
+          // Read at most the limit, whatever size the provider reported.
+          let handle = try FileHandle(forReadingFrom: at)
+          defer { try? handle.close() }
+          let data = try handle.read(upToCount: maxSyncFileBytes + 1) ?? Data()
+          if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
+          return data
+        }
+      }
+      if let coordinationError { throw coordinationError }
+      let data = try result.get()
+      // Strict: a file with broken text is left unread, like one still downloading.
+      guard let text = String(data: data, encoding: .utf8) else {
+        throw syncError("Sync file is not text yet: \(args.path)")
+      }
+      return SyncText(text: text)
+    }
+  }
+
+  /// Writes the file whole: atomically, so other devices never see part of it.
+  @objc public func syncWrite(_ invoke: Invoke) {
+    let args: SyncWriteArgs
+    do { args = try invoke.parseArgs(SyncWriteArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> [String: String] in
+      let file = try self.syncFile(base, args.path)
+      let data = Data(args.text.utf8)
+      if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
+      try FileManager.default.createDirectory(
+        at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try self.refuseLink(base)
+      try self.coordinated(writing: file, options: .forReplacing) { at in
+        try data.write(to: at, options: .atomic)
+      }
+      return [:]
+    }
+  }
+
+  /// Removes a sync file; one already gone is fine.
+  @objc public func syncRemove(_ invoke: Invoke) {
+    let args: SyncPathArgs
+    do { args = try invoke.parseArgs(SyncPathArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> [String: String] in
+      let file = try self.syncFile(base, args.path)
+      guard FileManager.default.fileExists(atPath: file.path) else { return [:] }
+      try self.coordinated(writing: file, options: .forDeleting) { at in
+        do {
+          try FileManager.default.removeItem(at: at)
+        } catch CocoaError.fileNoSuchFile {}
+      }
+      return [:]
+    }
   }
 }
 

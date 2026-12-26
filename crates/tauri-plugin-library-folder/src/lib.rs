@@ -47,6 +47,37 @@ pub use mobile::LibraryFolder;
 /// Larger files are skipped by the scan rather than read into memory.
 pub const MAX_BOOK_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The library folder's folder of sync files (ADR-0012). Hidden, so scans and
+/// file managers pass it by.
+pub const SYNC_DIR: &str = ".yuga-sync";
+
+/// Sync files are small: a device's changes since it last wrote.
+pub const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`.
+pub(crate) fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A sync file's path, relative to `.yuga-sync`: `<file>.json` or
+/// `<folder>/<file>.json`, plain names only. Nothing else can be reached, on
+/// any platform: the native side checks again.
+pub(crate) fn check_sync_path(path: &str) -> Result<()> {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() > 2
+        || !parts.iter().all(|p| plain_name(p))
+        || !parts.last().is_some_and(|f| f.ends_with(".json"))
+    {
+        return Err(Error::OutsideFolder(path.to_string()));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     /// Display name only.
