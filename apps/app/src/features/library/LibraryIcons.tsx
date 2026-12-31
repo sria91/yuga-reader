@@ -174,3 +174,22 @@ export function FilterIcon({ className = size }: IconProps) {
     </svg>
   );
 }
+
+export function GridIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <rect x="4.5" y="4.5" width="6" height="6" rx="1" />
+      <rect x="13.5" y="4.5" width="6" height="6" rx="1" />
+      <rect x="4.5" y="13.5" width="6" height="6" rx="1" />
+      <rect x="13.5" y="13.5" width="6" height="6" rx="1" />
+    </svg>
+  );
+}
+
+export function ListIcon({ className = size }: IconProps) {
+  return (
+    <svg {...stroke} className={className}>
+      <path d="M9 6h10.5M9 12h10.5M9 18h10.5M4.5 6h.01M4.5 12h.01M4.5 18h.01" />
+    </svg>
+  );
+}

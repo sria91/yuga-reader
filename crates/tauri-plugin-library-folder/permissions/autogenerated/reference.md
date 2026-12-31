@@ -1,6 +1,6 @@
 ## Default Permission
 
-Choose the library folder, list the books in it, read them, watch for changes, read Calibre's details for them, and read and write the sync files in its .yuga-sync folder.
+Choose the library folder, list the books in it, read them, delete removed books the user asks to delete, watch for changes, read Calibre's details for them, and read and write the sync files (changes, library and covers) in its .yuga-sync folder.
 
 #### This default permission set includes the following:
 
@@ -9,12 +9,17 @@ Choose the library folder, list the books in it, read them, watch for changes, r
 - `allow-access`
 - `allow-list`
 - `allow-read`
+- `allow-delete-book`
 - `allow-watch`
 - `allow-calibre-libraries`
 - `allow-calibre-books`
 - `allow-sync-list`
 - `allow-sync-read`
 - `allow-sync-write`
+- `allow-sync-read-bytes`
+- `allow-sync-write-bytes`
+- `allow-sync-list-covers`
+- `allow-sync-remove-device`
 - `allow-sync-remove`
 
 ## Permission Table
@@ -100,6 +105,32 @@ Enables the calibre_libraries command without any pre-configured scope.
 <td>
 
 Denies the calibre_libraries command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-delete-book`
+
+</td>
+<td>
+
+Enables the delete_book command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-delete-book`
+
+</td>
+<td>
+
+Denies the delete_book command without any pre-configured scope.
 
 </td>
 </tr>
@@ -237,6 +268,32 @@ Denies the sync_list command without any pre-configured scope.
 <tr>
 <td>
 
+`library-folder:allow-sync-list-covers`
+
+</td>
+<td>
+
+Enables the sync_list_covers command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-list-covers`
+
+</td>
+<td>
+
+Denies the sync_list_covers command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `library-folder:allow-sync-read`
 
 </td>
@@ -256,6 +313,32 @@ Enables the sync_read command without any pre-configured scope.
 <td>
 
 Denies the sync_read command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-sync-read-bytes`
+
+</td>
+<td>
+
+Enables the sync_read_bytes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-read-bytes`
+
+</td>
+<td>
+
+Denies the sync_read_bytes command without any pre-configured scope.
 
 </td>
 </tr>
@@ -289,6 +372,32 @@ Denies the sync_remove command without any pre-configured scope.
 <tr>
 <td>
 
+`library-folder:allow-sync-remove-device`
+
+</td>
+<td>
+
+Enables the sync_remove_device command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-remove-device`
+
+</td>
+<td>
+
+Denies the sync_remove_device command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `library-folder:allow-sync-write`
 
 </td>
@@ -308,6 +417,32 @@ Enables the sync_write command without any pre-configured scope.
 <td>
 
 Denies the sync_write command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:allow-sync-write-bytes`
+
+</td>
+<td>
+
+Enables the sync_write_bytes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`library-folder:deny-sync-write-bytes`
+
+</td>
+<td>
+
+Denies the sync_write_bytes command without any pre-configured scope.
 
 </td>
 </tr>

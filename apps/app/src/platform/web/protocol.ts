@@ -5,9 +5,10 @@ export type WorkerRequest =
   | { op: 'select'; sql: string; params: SqlValue[] }
   | { op: 'execute'; sql: string; params: SqlValue[] }
   | { op: 'batch'; statements: Statement[] }
-  | { op: 'storageWrite'; path: string; bytes: Uint8Array }
-  | { op: 'storageRead'; path: string }
-  | { op: 'storageRemove'; path: string };
+  /** Opens the database for this page: `{ legacy }` (worker.ts). */
+  | { op: 'open' }
+  | { op: 'dropLegacy' }
+  | { op: 'legacyCover'; path: string };
 
 export type WorkerMessage = { id: number } & WorkerRequest;
 

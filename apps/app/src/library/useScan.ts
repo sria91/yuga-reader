@@ -3,6 +3,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 import { usePlatform } from '../platform/PlatformContext.tsx';
 import type { FolderAccess, LibraryFolder, PlatformAdapter } from '../platform/types.ts';
 import type { Library, ScanProgress, ScanSummary } from './library.ts';
+import { useOpenLibrary } from '../features/open/openLibraryContext.ts';
 import { useLibrary } from './useLibrary.ts';
 
 export type ScanState =
@@ -78,6 +79,15 @@ class Scanner {
 /** How often a running scan refreshes the library grid. */
 const REFRESH_MS = 2000;
 
+/** Scans as Rescan does, from outside the library screen (the gate, after choosing a folder). */
+export function scanFolder(
+  platform: PlatformAdapter,
+  library: Library,
+  onBooksChanged: () => void,
+) {
+  return scannerFor(platform).run(library, onBooksChanged);
+}
+
 const scanners = new WeakMap<PlatformAdapter, Scanner>();
 function scannerFor(platform: PlatformAdapter): Scanner {
   let scanner = scanners.get(platform);
@@ -118,12 +128,15 @@ export function useLibraryFolder() {
    * Asks for a folder, and scans it if one was chosen: the one time books
    * are looked for without Rescan. Resolves to whether one was.
    */
+  const gate = useOpenLibrary();
   const chooseFolder = useCallback(async () => {
     const folder = await platform.source.pick();
-    await queryClient.invalidateQueries({ queryKey: ['library-folder'] });
+    // Another folder holds another library (ADR-0013): open that one first.
+    if (folder && gate) await gate.reopen();
+    else await queryClient.invalidateQueries({ queryKey: ['library-folder'] });
     if (folder) await rescan();
     return folder !== null;
-  }, [platform, queryClient, rescan]);
+  }, [platform, queryClient, rescan, gate]);
 
   const reconnect = useCallback(async () => {
     const ok = await platform.source.reconnect();

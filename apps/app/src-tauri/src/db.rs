@@ -1,8 +1,16 @@
 //! The native `Database` (packages/db/src/database.ts): one rusqlite
 //! connection behind a mutex. The SQL itself lives in the shared TypeScript
 //! library code; these commands only execute it.
+//!
+//! The library lives in the library folder (ADR-0013): the database is in
+//! memory, made afresh each time the app opens it (`db_open`) and filled
+//! from the folder. An older Yuga kept it in `<app data>/yuga.db`, with
+//! covers in `<app data>/library/`: while those are there, `db_open` opens
+//! that file instead, for the app to move it into the folder, and
+//! `db_drop_legacy` then deletes them.
 
-use std::path::Path;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -15,16 +23,26 @@ use crate::error::{CommandError, CommandResult};
 
 pub struct Db(Mutex<Connection>);
 
+fn prepared(conn: Connection) -> rusqlite::Result<Connection> {
+    conn.pragma_update(None, "foreign_keys", true)?;
+    // WAL is a no-op for in-memory databases.
+    conn.pragma_update(None, "journal_mode", "wal")?;
+    Ok(conn)
+}
+
 impl Db {
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        Self::from_connection(Connection::open(path)?)
+    pub fn memory() -> rusqlite::Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
     }
 
     pub fn from_connection(conn: Connection) -> rusqlite::Result<Self> {
-        conn.pragma_update(None, "foreign_keys", true)?;
-        // WAL is a no-op for in-memory databases, which is fine for tests.
-        conn.pragma_update(None, "journal_mode", "wal")?;
-        Ok(Self(Mutex::new(conn)))
+        Ok(Self(Mutex::new(prepared(conn)?)))
+    }
+
+    /// Swaps the connection: the old one closes once the lock is released.
+    fn replace(&self, conn: Connection) -> rusqlite::Result<()> {
+        *self.conn() = prepared(conn)?;
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -128,13 +146,109 @@ pub fn db_batch(db: State<'_, Db>, statements: Vec<BatchStatement>) -> CommandRe
     db.batch(&statements)
 }
 
+/// Where an older Yuga kept the library in the app.
+pub struct Legacy {
+    pub db: PathBuf,
+    /// Its cover thumbnails (`covers/`), read by `storage_read` to move them.
+    pub library: PathBuf,
+}
+
+impl Legacy {
+    fn files(&self) -> [PathBuf; 3] {
+        let with = |suffix: &str| {
+            let mut name = self.db.clone().into_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        [self.db.clone(), with("-wal"), with("-shm")]
+    }
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct Opened {
+    /// The old database from app data, to move into the library folder.
+    legacy: bool,
+}
+
+impl Db {
+    /// A fresh, empty database in memory; or the old one, while it is there.
+    pub fn open_library(&self, legacy: &Legacy) -> CommandResult<Opened> {
+        let old = legacy.db.is_file();
+        self.replace(if old {
+            Connection::open(&legacy.db)?
+        } else {
+            Connection::open_in_memory()?
+        })?;
+        Ok(Opened { legacy: old })
+    }
+
+    /// Deletes the old database and covers, once moved; the database is then empty, in memory.
+    pub fn drop_legacy(&self, legacy: &Legacy) -> CommandResult<()> {
+        self.replace(Connection::open_in_memory()?)?;
+        for file in legacy.files() {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        match fs::remove_dir_all(&legacy.library) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Opens the library's database for this page load: see the module comment.
+#[tauri::command]
+pub fn db_open(db: State<'_, Db>, legacy: State<'_, Legacy>) -> CommandResult<Opened> {
+    db.open_library(&legacy)
+}
+
+#[tauri::command]
+pub fn db_drop_legacy(db: State<'_, Db>, legacy: State<'_, Legacy>) -> CommandResult<()> {
+    db.drop_legacy(&legacy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn opens_the_old_database_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Legacy {
+            db: dir.path().join("yuga.db"),
+            library: dir.path().join("library"),
+        };
+        let db = Db::memory().unwrap();
+        assert_eq!(db.open_library(&legacy).unwrap(), Opened { legacy: false });
+        db.execute("CREATE TABLE t (x)", &[]).unwrap();
+        // Opened again: empty again.
+        db.open_library(&legacy).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (1)", &[]).is_err());
+
+        {
+            let old = Connection::open(&legacy.db).unwrap();
+            old.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (7);")
+                .unwrap();
+        }
+        fs::create_dir_all(legacy.library.join("covers")).unwrap();
+        fs::write(legacy.library.join("covers/b.jpg"), b"jpg").unwrap();
+        assert_eq!(db.open_library(&legacy).unwrap(), Opened { legacy: true });
+        assert_eq!(db.select("SELECT x FROM t", &[]).unwrap().len(), 1);
+
+        db.drop_legacy(&legacy).unwrap();
+        assert!(!legacy.db.exists());
+        assert!(!legacy.library.exists());
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        assert_eq!(db.open_library(&legacy).unwrap(), Opened { legacy: false });
+        // Dropping again is fine.
+        db.drop_legacy(&legacy).unwrap();
+    }
+
     fn db() -> Db {
-        Db::from_connection(Connection::open_in_memory().unwrap()).unwrap()
+        Db::memory().unwrap()
     }
 
     fn stmt(sql: &str, params: Vec<Value>) -> BatchStatement {

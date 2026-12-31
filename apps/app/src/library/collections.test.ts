@@ -180,7 +180,12 @@ describe('managing collections', () => {
     const { platform, library, id } = await shelf();
     const c = await library.collections.create('Gone', null);
     await library.collections.setMembership(c.id, [id('Emma')], true);
-    await library.saveLibraryView({ sort: 'title', status: 'all', collection: c.id });
+    await library.saveLibraryView({
+      sort: 'title',
+      status: 'all',
+      collection: c.id,
+      layout: 'grid',
+    });
     expect((await library.getLibraryView()).collection).toBe(c.id);
 
     await library.collections.remove(c.id);

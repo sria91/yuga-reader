@@ -173,6 +173,14 @@ export interface LibrarySource {
   /** Rejects if the file is gone or outside the folder. */
   read(ref: string): Promise<Uint8Array>;
   /**
+   * Deletes a book's file from the folder for good, for a removed book the
+   * user asked to delete: only an `.epub` file the scan could list, never a
+   * folder, a symlink or a sync file. Succeeds if the file is already gone;
+   * rejects where the folder can't be changed. Missing where the platform
+   * can't write the folder (Firefox and Safari on the web).
+   */
+  deleteBook?(ref: string): Promise<void>;
+  /**
    * What a scan needs of a book, worked out where the file is (natively):
    * `read` and `CoreApi` give the same, but carry the whole book across to
    * the app, which costs seconds a book through Android's webview. Rejects
@@ -190,8 +198,9 @@ export interface LibrarySource {
   watch(onChange: () => void, onSync?: () => void): Promise<boolean>;
   /**
    * The folder's `.yuga-sync` folder, where Yuga's devices swap their changes
-   * through whatever syncs the library folder (ADR-0012). Missing where the
-   * platform can't write to the folder.
+   * through whatever syncs the library folder (ADR-0012), and keep their
+   * libraries (ADR-0013). Read-only (`readOnly`) where the platform can't
+   * write to the folder.
    */
   readonly syncFiles?: SyncFiles;
   /** Calibre libraries in the folder, where the platform can read them (desktop). */
@@ -200,16 +209,54 @@ export interface LibrarySource {
 
 /**
  * Sync files: the only files the app writes in the library folder. Paths are
- * relative to `.yuga-sync`: `<device>/<file>.json`, plain names only.
+ * relative to `.yuga-sync`, plain names only: `<device>/<file>.json` (change
+ * files, and the device's `library.json`), or `<device>/covers/<file>` with
+ * an image extension (its cover thumbnails; see `syncPath`).
  */
 export interface SyncFiles {
-  /** Every sync file; none before the first sync. */
+  /**
+   * True where the files can be read but not written (Firefox and Safari read
+   * the folder as picked files): the library opens, and changes last until
+   * the app closes.
+   */
+  readonly readOnly?: boolean;
+  /** Every sync file, covers left out (they are read by name); none before the first sync. */
   list(): Promise<{ path: string; size: number }[]>;
   read(path: string): Promise<string>;
   /** Writes the file whole: other devices never see part of it. */
   write(path: string, text: string): Promise<void>;
+  readBytes(path: string): Promise<Uint8Array>;
+  writeBytes(path: string, bytes: Uint8Array): Promise<void>;
   /** One already gone is fine. */
   remove(path: string): Promise<void>;
+  /** The names of a device's cover thumbnails (`<device>/covers/`); none if it has none. */
+  listCovers(device: string): Promise<string[]>;
+  /** Removes a device's whole folder, covers and all; one already gone is fine. */
+  removeDevice(device: string): Promise<void>;
+}
+
+/** The folder in a device's sync folder that holds its cover thumbnails. */
+export const COVERS_DIR = 'covers';
+const COVER_EXTENSIONS = ['.jpg', '.png', '.gif', '.webp', '.svg', '.avif'];
+/** A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`. */
+const plainName = (name: string) =>
+  name.length > 0 && name.length <= 128 && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(name);
+
+/**
+ * A sync file's path as its parts, checked as every platform checks it
+ * (`check_sync_path` in the library-folder plugin); throws for any other.
+ */
+export function syncPath(path: string): string[] {
+  const parts = path.split('/');
+  const last = parts.at(-1)!;
+  const ok =
+    parts.length <= 2
+      ? last.endsWith('.json')
+      : parts.length === 3 &&
+        parts[1] === COVERS_DIR &&
+        COVER_EXTENSIONS.some((ext) => last.endsWith(ext));
+  if (!ok || !parts.every(plainName)) throw new Error(`Not a sync file: ${path}`);
+  return parts;
 }
 
 /** One EPUB in a Calibre library, with Calibre's details; null or empty where Calibre has none. */
@@ -251,13 +298,39 @@ export interface SpeechEngine {
   stop(): void;
 }
 
+/**
+ * This device's sync id, which names its folder in `.yuga-sync` (ADR-0012).
+ * Kept by the platform, not in the library: the library lives in the folder.
+ */
+export interface DeviceIdStore {
+  /** Null before one is kept. */
+  get(): Promise<string | null>;
+  set(id: string): Promise<void>;
+}
+
 export interface PlatformAdapter {
   info(): Promise<PlatformInfo>;
   core: CoreApi;
-  /** Migrated before the adapter is handed to the UI. */
+  /**
+   * The library's database. Empty until `openDatabase`, and filled from the
+   * library folder (ADR-0013, library/open.ts).
+   */
   db: Database;
+  /**
+   * Opens `db` for this run of the app: empty, in memory, made afresh by each
+   * call. While the database an older Yuga kept in the app is there, opens
+   * that instead (`legacy`), for the app to move it into the folder.
+   */
+  openDatabase(): Promise<{ legacy: boolean }>;
+  /** Deletes the old database and covers once moved; `db` is then empty, in memory. */
+  dropLegacy(): Promise<void>;
+  /** Reads a cover an older Yuga kept in the app (`covers/<file>`), to move it. */
+  readLegacyCover(path: string): Promise<Uint8Array>;
+  /** Cover thumbnails, in this device's folder in `.yuga-sync` (folderStorage.ts). */
   storage: BookStorage;
   source: LibrarySource;
+  /** Where this device keeps its sync id: with folder access, all the app keeps of its own. */
+  device: DeviceIdStore;
   /**
    * Opens an http(s) or mailto URL outside the app: in the system browser or
    * mail client natively, in a new tab on the web.

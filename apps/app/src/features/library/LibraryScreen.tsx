@@ -17,6 +17,7 @@ import type {
   LibraryView,
   ScanProgress,
   ScanSummary,
+  DuplicateFile,
 } from '../../library/library.ts';
 import type { Collection } from '../../library/collections.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
@@ -26,14 +27,16 @@ import { useSync } from '../../sync/useSync.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
 import type { PlatformAdapter } from '../../platform/types.ts';
 import { BookGrid } from './BookGrid.tsx';
+import { BookList } from './BookList.tsx';
 import { useCollections } from '../../library/useCollections.ts';
 import { CollectionDialog, CollectionDrawer } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
-import { SelectionBar } from './Selection.tsx';
+import { SelectionBar, type BulkDialog } from './Selection.tsx';
 import { Menu } from '../../components/Menu.tsx';
 import { Toast, TOAST_MS, ToastRegion } from '../../components/Toast.tsx';
 import { libraryFile } from '../../library/annotationExport.ts';
 import { CalibreImportDialog, CalibreImportSummaryView } from './CalibreImport.tsx';
+import { SyncFolderDialog } from './SyncFolderDialog.tsx';
 import {
   DrawerIcon,
   FolderIcon,
@@ -42,6 +45,8 @@ import {
   MarkdownFileIcon,
   MoreIcon,
   FilterIcon,
+  GridIcon,
+  ListIcon,
   RescanIcon,
   SearchIcon,
   SelectIcon,
@@ -178,7 +183,7 @@ export function LibraryScreen({
   const [selectionBarHeight, setSelectionBarHeight] = useState(0);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [anchor, setAnchor] = useState<number | null>(null);
-  const [bulkDialog, setBulkDialog] = useState<'collection' | 'tags' | null>(null);
+  const [bulkDialog, setBulkDialog] = useState<BulkDialog>(null);
   /** The selected books still shown: a search or filter can hide some. */
   const selectedShown = useMemo(
     () => (books ?? []).filter((b) => selected.has(b.id)).map((b) => b.id),
@@ -220,6 +225,15 @@ export function LibraryScreen({
     return () => window.removeEventListener('keydown', onKey);
   }, [selecting, bulkDialog, drawerOpen, books]);
 
+  const shelf = {
+    books: books ?? [],
+    // Removed books aren't opened or edited: restore them first.
+    onOpenBook: status === 'removed' ? undefined : openBook,
+    onEditBook: status === 'removed' ? undefined : setEditing,
+    selected: selecting ? selected : undefined,
+    onSelect: select,
+  };
+
   const changeView = (change: Partial<LibraryView>) => {
     if (!view) return;
     const next = { ...view, ...change };
@@ -260,7 +274,10 @@ export function LibraryScreen({
       : {
           // Going on, gone wrong, or with files to look at: it stays until closed.
           lasting:
-            scan.status !== 'done' || !!scan.summary.stopped || scan.summary.failed.length > 0,
+            scan.status !== 'done' ||
+            !!scan.summary.stopped ||
+            scan.summary.failed.length > 0 ||
+            scan.summary.duplicates.length > 0,
         };
 
   // Calibre libraries in the folder (desktop only): looked for again when the folder changes.
@@ -271,6 +288,7 @@ export function LibraryScreen({
   });
   const [calibreDialog, setCalibreDialog] = useState(false);
   const [calibreSummary, setCalibreSummary] = useState<CalibreImportSummary | null>(null);
+  const [syncFolderDialog, setSyncFolderDialog] = useState(false);
   const [exported, setExported] = useState<{ text: string; problem?: true } | null>(null);
 
   /** Every book's annotations, as a zip of Markdown files or one JSON file. */
@@ -368,7 +386,14 @@ export function LibraryScreen({
               buttonClassName={`${toolButtonClass} aria-expanded:bg-stone-100 dark:aria-expanded:bg-stone-800`}
               items={[
                 ...(canSync
-                  ? [{ label: 'Sync now', icon: <SyncIcon />, onSelect: () => void syncNow() }]
+                  ? [
+                      { label: 'Sync now', icon: <SyncIcon />, onSelect: () => void syncNow() },
+                      {
+                        label: 'Clean up sync folder…',
+                        icon: <FolderIcon />,
+                        onSelect: () => setSyncFolderDialog(true),
+                      },
+                    ]
                   : []),
                 ...(showStats
                   ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: showStats }]
@@ -449,14 +474,11 @@ export function LibraryScreen({
             </p>
           )}
           {books && books.length > 0 ? (
-            <BookGrid
-              books={books}
-              // Removed books aren't opened or edited: restore them first.
-              onOpenBook={status === 'removed' ? undefined : openBook}
-              onEditBook={status === 'removed' ? undefined : setEditing}
-              selected={selecting ? selected : undefined}
-              onSelect={select}
-            />
+            view?.layout === 'list' ? (
+              <BookList {...shelf} />
+            ) : (
+              <BookGrid {...shelf} />
+            )
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
               {!books || !folder ? (
@@ -592,6 +614,7 @@ export function LibraryScreen({
         />
       )}
       {editing && <EditBookDialog bookId={editing} onClose={() => setEditing(null)} />}
+      {syncFolderDialog && <SyncFolderDialog onClose={() => setSyncFolderDialog(false)} />}
       {collectionDialog && (
         <CollectionDialog
           {...collectionDialog}
@@ -723,6 +746,28 @@ function LibraryToolbar({
           </optgroup>
         </select>
       </PickerButton>
+      <div role="group" aria-label="Layout" className="flex shrink-0">
+        {(
+          [
+            ['grid', 'Thumbnail view', <GridIcon key="grid" />],
+            ['list', 'Details view', <ListIcon key="list" />],
+          ] as const
+        ).map(([layout, label, icon]) => (
+          <button
+            key={layout}
+            type="button"
+            aria-label={label}
+            title={label}
+            aria-pressed={view.layout === layout}
+            onClick={() => onChange({ layout })}
+            className={`${toolButtonClass} aria-pressed:bg-stone-100 dark:aria-pressed:bg-stone-800 ${
+              layout === 'grid' ? 'rounded-r-none' : '-ml-px rounded-l-none'
+            }`}
+          >
+            {icon}
+          </button>
+        ))}
+      </div>
       <button
         type="button"
         aria-pressed={selecting}
@@ -818,6 +863,7 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
             ? `${parts.join(' · ')}.`
             : 'Library is up to date.'}
       </p>
+      {duplicates.length > 0 && <DuplicateFiles duplicates={duplicates} />}
       {failed.length > 0 && (
         <details className="mt-1 text-xs">
           <summary className="cursor-pointer">Files that couldn’t be read</summary>
@@ -829,6 +875,100 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
             ))}
           </ul>
         </details>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The extra copies a scan left out, and deleting them from the disk: only
+ * exact copies, after asking. The book's own file always stays.
+ */
+const copies = (n: number) => (n === 1 ? '1 copy' : `${n.toLocaleString()} copies`);
+
+function DuplicateFiles({ duplicates }: { duplicates: DuplicateFile[] }) {
+  const library = useLibrary();
+  const exact = duplicates.filter((d) => d.exact);
+  const [step, setStep] = useState<'ask' | 'asking' | 'deleting' | 'done'>('ask');
+  const [result, setResult] = useState<{ text: string; problem?: true } | null>(null);
+  const canDelete = library.canDeleteBooks && exact.length > 0;
+
+  async function remove() {
+    setStep('deleting');
+    try {
+      const { deleted, failed } = await library.deleteDuplicateFiles(exact);
+      const [first] = failed;
+      setResult({
+        text: [
+          deleted && `Deleted ${copies(deleted)}.`,
+          first &&
+            `Couldn’t delete ${first.path}${failed.length > 1 ? ` and ${failed.length - 1} more` : ''}: ${first.reason}`,
+        ]
+          .filter(Boolean)
+          .join(' '),
+        ...(failed.length ? { problem: true as const } : {}),
+      });
+    } catch (e) {
+      setResult({ text: e instanceof Error ? e.message : String(e), problem: true });
+    }
+    setStep('done');
+  }
+
+  return (
+    <div className="mt-1 flex flex-col gap-2 text-xs">
+      <details>
+        <summary className="cursor-pointer">Duplicate files</summary>
+        <ul className="mt-1">
+          {duplicates.map((d) => (
+            <li key={d.ref}>{d.path}</li>
+          ))}
+        </ul>
+      </details>
+      {canDelete && step === 'ask' && (
+        <button
+          type="button"
+          onClick={() => setStep('asking')}
+          className={`${buttonClass} self-start text-red-700 dark:text-red-400`}
+        >
+          Delete {exact.length === 1 ? 'the copy' : `${exact.length.toLocaleString()} copies`} from
+          disk…
+        </button>
+      )}
+      {(step === 'asking' || step === 'deleting') && (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm">
+            Delete{' '}
+            {exact.length === 1 ? 'this copy' : `these ${exact.length.toLocaleString()} copies`}{' '}
+            from the library folder for good? Each is the same file as a book in the library, which
+            keeps its own file. This can’t be undone.
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={step === 'deleting'}
+              onClick={() => void remove()}
+              className="rounded-md bg-red-700 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+            >
+              {step === 'deleting' ? 'Deleting…' : 'Delete'}
+            </button>
+            <button
+              type="button"
+              disabled={step === 'deleting'}
+              onClick={() => setStep('ask')}
+              className={buttonClass}
+            >
+              Keep them
+            </button>
+          </div>
+        </div>
+      )}
+      {result && (
+        <p
+          aria-live="polite"
+          className={`text-sm ${result.problem ? 'text-red-700 dark:text-red-400' : ''}`}
+        >
+          {result.text}
+        </p>
       )}
     </div>
   );

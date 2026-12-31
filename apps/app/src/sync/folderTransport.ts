@@ -63,15 +63,24 @@ function parseCursor(text: string | null): Cursor {
 }
 
 export interface FolderTransport extends SyncTransport {
-  /** Rewrites this device's files as one when there are many; `authored` gives what to keep. */
-  compact(authored: () => Promise<SyncOp[]>): Promise<void>;
+  /**
+   * Rewrites this device's files as one when there are many (or more than
+   * one, with `now`); `authored` gives what to keep.
+   */
+  compact(authored: () => Promise<SyncOp[]>, now?: boolean): Promise<void>;
+  /** The number of this device's last change file; 0 before its first. */
+  lastOwn(): Promise<number>;
 }
 
-/** `device` is this device's sync id (`SyncStore.node`). */
+/**
+ * `device` is this device's sync id (`SyncStore.node`). `includeSelf` pulls
+ * this device's own files too, as a start does to catch up on changes sent
+ * after its library was last saved.
+ */
 export function folderTransport(
   files: SyncFiles,
   device: string,
-  { compactAt = COMPACT_AT } = {},
+  { compactAt = COMPACT_AT, includeSelf = false } = {},
 ): FolderTransport {
   async function listing() {
     const names = (await files.list()).flatMap((f) => parseName(f.path) ?? []);
@@ -102,7 +111,7 @@ export function folderTransport(
       let read = 0;
       let more = false;
       for (const [other, list] of byDevice) {
-        if (other === device) continue;
+        if (other === device && !includeSelf) continue;
         let at = cursor[other] ?? 0;
         // The device's files start again lower (its folder was deleted): read them all.
         if (lastOf(list) < at) at = 0;
@@ -129,9 +138,11 @@ export function folderTransport(
       return { ops, cursor: JSON.stringify(cursor), more };
     },
 
-    async compact(authored) {
+    lastOwn: async () => lastOf((await listing()).get(device)),
+
+    async compact(authored, now = false) {
       const own = (await listing()).get(device) ?? [];
-      if (own.length <= compactAt) return;
+      if (own.length <= (now ? 1 : compactAt)) return;
       const to = lastOf(own) + 1;
       // Written before the old files go, so a reader always finds one or the other.
       await write(1, to, await authored());

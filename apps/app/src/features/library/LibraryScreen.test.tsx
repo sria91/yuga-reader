@@ -120,6 +120,31 @@ describe('LibraryScreen', () => {
     expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
   });
 
+  it('deletes the extra copies a scan found, after asking', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'emma.epub': 'emma',
+      'Copies/emma copy.epub': 'emma',
+    });
+    await renderScanned(<LibraryScreen />, platform);
+    await screen.findByRole('button', { name: /^Emma/ });
+    expect(await screen.findByText('1 book added · 1 duplicate skipped.')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Delete the copy from disk…' }));
+    expect(screen.getByText(/This can’t be undone/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Keep them' }));
+    expect(platform.source.deleted).toEqual([]);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Delete the copy from disk…' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText('Deleted 1 copy.')).toBeInTheDocument();
+    expect(platform.source.deleted).toHaveLength(1);
+    // The book keeps its own file, and the library is unchanged.
+    const [kept] = await platform.db.select<{ file_ref: string }>('SELECT file_ref FROM books');
+    expect(platform.source.deleted[0]).not.toBe(kept!.file_ref);
+    expect(platform.source.files.has(kept!.file_ref)).toBe(true);
+    expect(screen.getByRole('button', { name: /^Emma/ })).toBeInTheDocument();
+  });
+
   it('explains browsers that forget folders between visits', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
     platform.source.permission = 'prompt';
@@ -132,7 +157,11 @@ describe('LibraryScreen', () => {
   describe('toolbar', () => {
     const SHELF = {
       ...EMMA,
-      dune: { title: 'Dune', authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }] },
+      dune: {
+        title: 'Dune',
+        authors: [{ name: 'Frank Herbert', sortName: null, role: 'aut' }],
+        series: { name: 'Dune Chronicles', index: 1 },
+      },
     };
     const shown = () =>
       screen.getAllByRole('article').map((a) => a.querySelector('.font-medium')!.textContent);
@@ -183,8 +212,35 @@ describe('LibraryScreen', () => {
           sort: 'title',
           status: 'reading',
           collection: null,
+          layout: 'grid',
         }),
       );
+    });
+
+    it('switches between thumbnails and details, and remembers the choice', async () => {
+      const platform = await shelf();
+      const thumbnails = screen.getByRole('button', { name: 'Thumbnail view' });
+      const details = screen.getByRole('button', { name: 'Details view' });
+      expect(thumbnails).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('book-grid')).toBeInTheDocument();
+
+      await userEvent.click(details);
+      expect(details).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('book-list')).toBeInTheDocument();
+      expect(screen.queryByTestId('book-grid')).not.toBeInTheDocument();
+      // The same books, in the same order, with their details.
+      expect(shown()).toEqual(['Dune', 'Pride and Prejudice', 'Emma']);
+      const dune = screen.getAllByRole('article')[0]!;
+      expect(dune).toHaveTextContent('Frank Herbert');
+      expect(dune).toHaveTextContent('Series: Dune Chronicles #1');
+      expect(dune).toHaveTextContent('Unread');
+      expect(within(dune).getByRole('button', { name: 'Edit details' })).toBeInTheDocument();
+
+      await waitFor(async () =>
+        expect(await createLibrary(platform).getLibraryView()).toMatchObject({ layout: 'list' }),
+      );
+      await userEvent.click(thumbnails);
+      expect(screen.getByTestId('book-grid')).toBeInTheDocument();
     });
   });
 
@@ -676,6 +732,51 @@ describe('archive, remove and duplicates', () => {
     expect(await screen.findByText('No removed books')).toBeInTheDocument();
     await show('All books');
     expect(await screen.findByRole('button', { name: /^Pride/ })).toBeInTheDocument();
+  });
+
+  it('deletes a removed book from the disk after asking', async () => {
+    const { platform } = await shelf();
+    const bar = await selectThe(/^Pride/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
+    await within(bar).findByText(/the files stay in the folder/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Done' }));
+    await show('Removed');
+
+    const again = await selectThe(/^Pride/);
+    await userEvent.click(within(again).getByRole('button', { name: 'Delete from disk…' }));
+    let dialog = await screen.findByRole('dialog', { name: 'Delete 1 book from the disk?' });
+    expect(dialog).toHaveTextContent('can’t be undone');
+    // Cancelling deletes nothing.
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(platform.source.files.has('b.epub')).toBe(true);
+
+    await userEvent.click(within(again).getByRole('button', { name: 'Delete from disk…' }));
+    dialog = await screen.findByRole('dialog', { name: 'Delete 1 book from the disk?' });
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    expect(await within(again).findByText('Deleted 1 book from the disk.')).toBeInTheDocument();
+    expect(platform.source.deleted).toEqual(['b.epub']);
+    expect(await screen.findByText('No removed books')).toBeInTheDocument();
+  });
+
+  it('says which removed books could not be deleted', async () => {
+    const { platform } = await shelf();
+    const bar = await selectThe(/^Pride/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Remove from library' }));
+    await within(bar).findByText(/the files stay in the folder/);
+    await userEvent.click(within(bar).getByRole('button', { name: 'Done' }));
+    await show('Removed');
+    platform.source.deleteError = 'The folder is read-only';
+    const again = await selectThe(/^Pride/);
+    await userEvent.click(within(again).getByRole('button', { name: 'Delete from disk…' }));
+    const dialog = await screen.findByRole('dialog');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    expect(
+      await within(again).findByText(
+        'Couldn’t delete “Pride and Prejudice”: The folder is read-only',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Pride/ })).toBeInTheDocument();
   });
 
   it('counts possible duplicates in the Show menu and shows them together', async () => {

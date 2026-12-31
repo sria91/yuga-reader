@@ -59,8 +59,8 @@ them in `apps/app/src/library`, so native and web cannot drift apart (ADR-0002):
 interface PlatformAdapter {
   info(): Promise<PlatformInfo>;
   core: CoreApi; // yuga-core: Tauri commands (native) or WASM (web)
-  db: Database; // @yuga/db query API over rusqlite (native) or wa-sqlite (web)
-  storage: BookStorage; // app data dir vs OPFS
+  db: Database; // @yuga/db query API over rusqlite (native) or wa-sqlite (web), in memory (ADR-0013)
+  storage: BookStorage; // cover thumbnails, in the library folder's .yuga-sync (ADR-0013)
   share?(file: ExportFile): Promise<void>; // later phases
   tts?: SpeechEngine; // later phases
 }
@@ -92,6 +92,7 @@ Rules:
 - Soft deletes (`deleted_at`) on synced entities.
 - Books are read in place from the library folder. A book no longer found there gets `missing_at` and keeps its reading state and annotations until the same content turns up again.
 - Migrations are versioned SQL in `packages/db` and run identically on native and web.
+- The database is in memory: the library lives in the library folder, as each device's snapshot `.yuga-sync/<device>/library.json` and its change files, loaded at every start (ADR-0013). The app keeps only folder access and its device id.
 
 ---
 

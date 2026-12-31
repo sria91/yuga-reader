@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-sync-remove-device"
+description = "Enables the sync_remove_device command without any pre-configured scope."
+commands.allow = ["sync_remove_device"]
+
+[[permission]]
+identifier = "deny-sync-remove-device"
+description = "Denies the sync_remove_device command without any pre-configured scope."
+commands.deny = ["sync_remove_device"]

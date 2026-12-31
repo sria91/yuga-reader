@@ -33,6 +33,8 @@ export interface SyncHooks {
   bookDetails(bookId: string, change: BookDetailChange, language: string | null): Statement[];
   /** Statements to run once after any book's details changed. */
   afterBookDetails: Statement[];
+  /** This device's sync id (`deviceId`); without it, one is kept in `sync_meta`. */
+  device?: () => Promise<string>;
 }
 
 /** Settings that follow the reader to other devices. Others belong to the device. */
@@ -117,6 +119,7 @@ export function createSyncStore(db: Database, hooks: SyncHooks) {
 
   /** This device's id, made on first use. */
   async function node(): Promise<string> {
+    if (hooks.device) return hooks.device();
     const known = await meta('node');
     if (known) return known;
     await db.execute('INSERT OR IGNORE INTO sync_meta (key, value) VALUES (?, ?)', [
@@ -124,6 +127,38 @@ export function createSyncStore(db: Database, hooks: SyncHooks) {
       newNode(),
     ]);
     return (await meta('node'))!;
+  }
+
+  async function adopted(): Promise<string[]> {
+    try {
+      const list: unknown = JSON.parse((await meta('adopted')) ?? '[]');
+      return Array.isArray(list) ? list.filter((d): d is string => typeof d === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** The values the devices set that still stand: the node of their HLC time (formatHlc). */
+  async function standing(devices: string[]): Promise<SyncOp[]> {
+    if (!devices.length) return [];
+    const rows = await db.select<{
+      entity: Entity;
+      key: string;
+      field: string;
+      hlc: string;
+      value_json: string;
+    }>(
+      `SELECT entity, key, field, hlc, value_json FROM sync_fields
+       WHERE substr(hlc, 16) IN (SELECT value FROM json_each(?)) ORDER BY hlc`,
+      [JSON.stringify(devices)],
+    );
+    return rows.map((r) => ({
+      entity: r.entity,
+      key: r.key,
+      field: r.field,
+      hlc: r.hlc,
+      value: parseJson(r.value_json),
+    }));
   }
 
   async function clock(): Promise<Hlc | null> {
@@ -781,28 +816,24 @@ export function createSyncStore(db: Database, hooks: SyncHooks) {
 
     /**
      * The values this device set that still stand (no other device's change
-     * has replaced them): all another device needs of this one's changes.
+     * has replaced them), and those of devices it took over (`adopt`): all
+     * another device needs of this one's changes.
      */
     async authored(): Promise<SyncOp[]> {
-      const device = await node();
-      const rows = await db.select<{
-        entity: Entity;
-        key: string;
-        field: string;
-        hlc: string;
-        value_json: string;
-      }>(
-        `SELECT entity, key, field, hlc, value_json FROM sync_fields
-         WHERE substr(hlc, -length(?) - 1) = '.' || ? ORDER BY hlc`,
-        [device, device],
-      );
-      return rows.map((r) => ({
-        entity: r.entity,
-        key: r.key,
-        field: r.field,
-        hlc: r.hlc,
-        value: parseJson(r.value_json),
-      }));
+      return standing([await node(), ...(await adopted())]);
+    },
+
+    /** The values a device set that still stand here. */
+    standingOf: (device: string) => standing([device]),
+
+    /** Devices whose standing values this one now carries in its files (forgotten devices). */
+    adopted,
+
+    /** Carries `device`'s standing values from now on, as this device's own are. */
+    async adopt(device: string): Promise<void> {
+      const known = await adopted();
+      if (!known.includes(device))
+        await db.batch([putMeta('adopted', JSON.stringify([...known, device]))]);
     },
 
     /** Where this device is in the server's log; null before the first pull. */

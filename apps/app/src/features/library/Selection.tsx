@@ -12,6 +12,8 @@ const barButtonClass =
   'rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600 dark:bg-stone-800';
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
+const dangerButtonClass =
+  'rounded-md bg-red-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50';
 const primaryButtonClass =
   'rounded-md bg-stone-900 px-4 py-2 text-sm font-medium text-stone-50 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900';
 
@@ -19,7 +21,7 @@ function books(n: number): string {
   return `${n.toLocaleString()} ${n === 1 ? 'book' : 'books'}`;
 }
 
-type BulkDialog = 'collection' | 'tags' | null;
+export type BulkDialog = 'collection' | 'tags' | 'delete' | null;
 
 /**
  * What can be done to the selected books, along the bottom of the screen
@@ -115,10 +117,22 @@ export function SelectionBar({
           )}
           <span className="hidden h-6 w-px bg-stone-300 sm:block dark:bg-stone-600" />
           {removedView ? (
-            action('Restore', async () => {
-              await library.removeBooks(selected, false);
-              return `Restored ${books(selected.length)} to the library.`;
-            })
+            <>
+              {action('Restore', async () => {
+                await library.removeBooks(selected, false);
+                return `Restored ${books(selected.length)} to the library.`;
+              })}
+              {library.canDeleteBooks && (
+                <button
+                  type="button"
+                  disabled={none || busy}
+                  onClick={() => onDialog('delete')}
+                  className={`${barButtonClass} text-red-700 dark:text-red-400`}
+                >
+                  Delete from disk…
+                </button>
+              )}
+            </>
           ) : (
             <>
               <button
@@ -188,6 +202,19 @@ export function SelectionBar({
           }}
         />
       )}
+      {dialog === 'delete' && (
+        <DeleteBooksDialog
+          bookIds={selected}
+          onClose={(done) => {
+            onDialog(null);
+            if (done) {
+              setMessage(done);
+              for (const queryKey of [['books'], ['tags'], ['collections'], ['book-collections']])
+                void queryClient.invalidateQueries({ queryKey });
+            }
+          }}
+        />
+      )}
       {dialog === 'tags' && (
         <TagsDialog
           bookIds={selected}
@@ -243,6 +270,68 @@ export function Dialog({
         </form>
       </div>
     </div>
+  );
+}
+
+/** Asks before deleting removed books' files from the disk for good. */
+function DeleteBooksDialog({
+  bookIds,
+  onClose,
+}: {
+  bookIds: string[];
+  onClose: (done?: string) => void;
+}) {
+  const library = useLibrary();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const count = books(bookIds.length);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const { deleted, failed } = await library.deleteRemovedBooks(bookIds);
+      const done = deleted ? `Deleted ${books(deleted)} from the disk.` : '';
+      if (failed.length) {
+        const [first] = failed;
+        const more = failed.length > 1 ? ` (and ${books(failed.length - 1)} more)` : '';
+        onClose(`${done} Couldn’t delete “${first!.title}”${more}: ${first!.reason}`.trim());
+      } else onClose(done);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      title={`Delete ${count} from the disk?`}
+      onClose={() => !busy && onClose()}
+      onSubmit={(e) => void submit(e)}
+    >
+      <p className="text-sm">
+        {bookIds.length === 1 ? 'The book’s file is' : 'Their files are'} deleted from the library
+        folder for good, and from every device that syncs it. Their reading places, highlights and
+        notes go too. This can’t be undone.
+      </p>
+      <p className="text-xs text-stone-500 dark:text-stone-400">
+        A Calibre library keeps the book’s folder and still lists it; remove it in Calibre too.
+      </p>
+      {error && (
+        <p role="alert" className="text-sm text-red-700 dark:text-red-400">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-2">
+        <button type="button" className={buttonClass} disabled={busy} onClick={() => onClose()}>
+          Cancel
+        </button>
+        <button type="submit" className={dangerButtonClass} disabled={busy}>
+          {busy ? 'Deleting…' : 'Delete'}
+        </button>
+      </div>
+    </Dialog>
   );
 }
 

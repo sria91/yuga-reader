@@ -20,11 +20,3 @@ pub fn body_bytes(request: &Request<'_>) -> CommandResult<Vec<u8>> {
         InvokeBody::Json(_) => Err(CommandError::Invalid("expected a binary body".into())),
     }
 }
-
-pub fn header<'r>(request: &'r Request<'_>, name: &str) -> CommandResult<&'r str> {
-    request
-        .headers()
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| CommandError::Invalid(format!("missing `{name}` header")))
-}

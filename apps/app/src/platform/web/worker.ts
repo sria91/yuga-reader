@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
 /**
- * Dedicated worker that owns the web database and book storage. OPFS sync
- * access handles, which both need for decent write speed, exist only in
- * workers.
+ * Dedicated worker that owns the web database: in memory, filled from the
+ * library folder (ADR-0013). An older Yuga kept it in OPFS, whose sync
+ * access handles exist only in workers; that one is opened only to move it.
  *
  * Requests run strictly one at a time, so a batch's BEGIN…COMMIT can never
  * interleave with another request.
@@ -10,38 +10,104 @@
 import SQLiteESMFactory from '@journeyapps/wa-sqlite/dist/wa-sqlite.mjs';
 import wasmUrl from '@journeyapps/wa-sqlite/dist/wa-sqlite.wasm?url';
 import * as SQLite from '@journeyapps/wa-sqlite';
+import { MemoryVFS } from '@journeyapps/wa-sqlite/src/examples/MemoryVFS.js';
 import { OPFSCoopSyncVFS } from '@journeyapps/wa-sqlite/src/examples/OPFSCoopSyncVFS.js';
 import type { Row, SqlValue, Statement } from '@yuga/db';
 import { isValidStoragePath } from '../types.ts';
 import type { WorkerMessage, WorkerReply, WorkerRequest } from './protocol.ts';
 
-const DB_NAME = 'yuga.db';
+/** Where an older Yuga kept the library in the browser (OPFS), with covers in `covers/`. */
+const LEGACY_DB = 'yuga.db';
+const LEGACY_FILES = [LEGACY_DB, `${LEGACY_DB}-journal`, `${LEGACY_DB}-wal`];
+const LEGACY_COVERS = 'covers';
+const OPFS_VFS = 'yuga-opfs';
 
-const ready = (async () => {
-  try {
-    await navigator.storage.getDirectory();
-  } catch {
-    throw new Error(
-      'This browser is not letting Yuga Reader store files, so your library cannot be saved. ' +
-        'This happens in private browsing windows; open the site in a normal window.',
-    );
-  }
+const sqlite = (async () => {
   const module = await SQLiteESMFactory({ locateFile: () => wasmUrl });
   const sqlite3 = SQLite.Factory(module);
-  const vfs = await OPFSCoopSyncVFS.create('yuga-opfs', module);
-  sqlite3.vfs_register(vfs, true);
-  const db = await sqlite3.open_v2(DB_NAME);
-  await sqlite3.exec(db, 'PRAGMA foreign_keys = ON');
-  // Up to 32 MiB of pages in memory (SQLite's default is 2 MiB). Reading a
-  // page from OPFS costs far more than native disk I/O: with the default, a
-  // search of a 10,000-book library re-reads most of the database and takes
-  // ~200 ms; with this it takes ~5 ms.
-  await sqlite3.exec(db, 'PRAGMA cache_size = -32768');
-  return { sqlite3, db };
+  // In-memory databases still need a VFS, for time and randomness.
+  sqlite3.vfs_register(await MemoryVFS.create('yuga-memory', module), true);
+  return { sqlite3, module };
 })();
 
+let opfsRegistered = false;
+/** Requests run one at a time (see the queue below), so no two open at once. */
+let current: { sqlite3: SQLiteAPI; db: number } | null = null;
+const ready = async () => current ?? (await openDatabase()).handle;
+
+async function opfsRoot(): Promise<FileSystemDirectoryHandle | null> {
+  try {
+    return await navigator.storage.getDirectory();
+  } catch {
+    return null; // A private window: there is no old library to move.
+  }
+}
+
+async function legacyExists(): Promise<boolean> {
+  const root = await opfsRoot();
+  if (!root) return false;
+  try {
+    await root.getFileHandle(LEGACY_DB);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The library's database for this page (ADR-0013): empty, in memory, to be
+ * filled from the library folder; or the old one in OPFS while it is there,
+ * for the app to move it into the folder.
+ */
+async function openDatabase() {
+  const { sqlite3, module } = await sqlite;
+  if (current) await sqlite3.close(current.db);
+  current = null;
+  const legacy = await legacyExists();
+  let db: number;
+  if (legacy) {
+    if (!opfsRegistered) {
+      sqlite3.vfs_register(await OPFSCoopSyncVFS.create(OPFS_VFS, module), false);
+      opfsRegistered = true;
+    }
+    db = await sqlite3.open_v2(
+      LEGACY_DB,
+      SQLite.SQLITE_OPEN_CREATE | SQLite.SQLITE_OPEN_READWRITE,
+      OPFS_VFS,
+    );
+    // Up to 32 MiB of pages in memory (SQLite's default is 2 MiB): reading a
+    // page from OPFS costs far more than native disk I/O.
+    await sqlite3.exec(db, 'PRAGMA cache_size = -32768');
+  } else {
+    db = await sqlite3.open_v2(':memory:');
+  }
+  await sqlite3.exec(db, 'PRAGMA foreign_keys = ON');
+  const handle = { sqlite3, db };
+  current = handle;
+  return { handle, legacy };
+}
+
+/** Deletes the old library once moved; the database is then empty, in memory. */
+async function dropLegacy() {
+  const { sqlite3 } = await sqlite;
+  if (current) await sqlite3.close(current.db);
+  current = null;
+  const db = await sqlite3.open_v2(':memory:');
+  await sqlite3.exec(db, 'PRAGMA foreign_keys = ON');
+  current = { sqlite3, db };
+  const root = await opfsRoot();
+  if (!root) return;
+  for (const name of [...LEGACY_FILES, LEGACY_COVERS]) {
+    try {
+      await root.removeEntry(name, { recursive: true });
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'NotFoundError')) throw e;
+    }
+  }
+}
+
 async function run(sql: string, params: SqlValue[], collect: boolean): Promise<Row[]> {
-  const { sqlite3, db } = await ready;
+  const { sqlite3, db } = await ready();
   const rows: Row[] = [];
   let count = 0;
   for await (const stmt of sqlite3.statements(db, sql)) {
@@ -67,7 +133,7 @@ async function run(sql: string, params: SqlValue[], collect: boolean): Promise<R
 }
 
 async function batch(statements: Statement[]) {
-  const { sqlite3, db } = await ready;
+  const { sqlite3, db } = await ready();
   await sqlite3.exec(db, 'BEGIN');
   try {
     for (const s of statements) await run(s.sql, s.params ?? [], false);
@@ -78,12 +144,13 @@ async function batch(statements: Statement[]) {
   }
 }
 
-async function fileHandle(path: string, create: boolean) {
+/** An old cover, from where an older Yuga kept them (OPFS `covers/`), to move it. */
+async function legacyCover(path: string): Promise<Uint8Array> {
   if (!isValidStoragePath(path)) throw new Error(`Invalid storage path \`${path}\``);
   const [area, name] = path.split('/') as [string, string];
   const root = await navigator.storage.getDirectory();
-  const dir = await root.getDirectoryHandle(area, { create });
-  return dir.getFileHandle(name, { create });
+  const file = await (await (await root.getDirectoryHandle(area)).getFileHandle(name)).getFile();
+  return new Uint8Array(await file.arrayBuffer());
 }
 
 async function handle(req: WorkerRequest): Promise<unknown> {
@@ -92,37 +159,17 @@ async function handle(req: WorkerRequest): Promise<unknown> {
       return run(req.sql, req.params, true);
     case 'execute': {
       await run(req.sql, req.params, false);
-      const { sqlite3, db } = await ready;
+      const { sqlite3, db } = await ready();
       return sqlite3.changes(db);
     }
     case 'batch':
       return batch(req.statements);
-    case 'storageWrite': {
-      const access = await (await fileHandle(req.path, true)).createSyncAccessHandle();
-      try {
-        access.truncate(0);
-        access.write(req.bytes, { at: 0 });
-        access.flush();
-      } finally {
-        access.close();
-      }
-      return undefined;
-    }
-    case 'storageRead': {
-      const file = await (await fileHandle(req.path, false)).getFile();
-      return new Uint8Array(await file.arrayBuffer());
-    }
-    case 'storageRemove': {
-      if (!isValidStoragePath(req.path)) throw new Error(`Invalid storage path \`${req.path}\``);
-      const [area, name] = req.path.split('/') as [string, string];
-      const root = await navigator.storage.getDirectory();
-      try {
-        await (await root.getDirectoryHandle(area)).removeEntry(name);
-      } catch (e) {
-        if (!(e instanceof DOMException && e.name === 'NotFoundError')) throw e;
-      }
-      return undefined;
-    }
+    case 'open':
+      return { legacy: (await openDatabase()).legacy };
+    case 'dropLegacy':
+      return dropLegacy();
+    case 'legacyCover':
+      return legacyCover(req.path);
   }
 }
 
