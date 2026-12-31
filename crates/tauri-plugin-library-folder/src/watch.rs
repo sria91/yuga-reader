@@ -1,13 +1,12 @@
-//! Desktop: watching the library folder for changes, so books added, removed
-//! or renamed in Finder, Explorer or a file manager show up without a rescan.
+//! Desktop: watching the library folder for changes. The app now rescans books
+//! only by hand, so it listens only for the sync files (`on_sync`, below); book
+//! changes are still reported to `on_change` for any listener.
 //!
-//! The watcher only says that something changed, not what: the app rescans,
-//! which reads only new or changed files. Only what a scan could notice
+//! The watcher only says that something changed, not what. Only what a scan could notice
 //! counts: EPUB files, and folders made, removed or renamed. Hidden files (such
 //! as `.DS_Store`), other files (covers, Calibre's `metadata.opf`), reads, and
 //! changes to attributes are ignored. A burst of events (a folder of books
-//! being copied in) is reported at most once per [`THROTTLE`]: the app waits
-//! for the folder to go quiet before it rescans.
+//! being copied in) is reported at most once per [`THROTTLE`].
 //!
 //! Changes to Yuga's own sync files (`.yuga-sync`, written by this and other
 //! devices) are reported apart, to `on_sync`: they call for a sync, not a scan.

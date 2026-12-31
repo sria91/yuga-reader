@@ -104,6 +104,10 @@ impl<R: Runtime> LibraryFolder<R> {
         walk::read_book(&self.root()?, file_ref)
     }
 
+    pub fn delete_book(&self, file_ref: &str) -> Result<()> {
+        walk::delete_book(&self.root()?, file_ref)
+    }
+
     pub fn calibre_libraries(&self) -> Result<Vec<String>> {
         Ok(calibre::find_libraries(&self.root()?))
     }
@@ -152,6 +156,22 @@ impl<R: Runtime> LibraryFolder<R> {
 
     pub fn sync_write(&self, path: &str, text: &str) -> Result<()> {
         sync_files::write(&self.root()?, path, text.as_bytes())
+    }
+
+    pub fn sync_read_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        sync_files::read(&self.root()?, path)
+    }
+
+    pub fn sync_write_bytes(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        sync_files::write(&self.root()?, path, bytes)
+    }
+
+    pub fn sync_list_covers(&self, device: &str) -> Result<Vec<String>> {
+        sync_files::list_covers(&self.root()?, device)
+    }
+
+    pub fn sync_remove_device(&self, device: &str) -> Result<()> {
+        sync_files::remove_device(&self.root()?, device)
     }
 
     pub fn sync_remove(&self, path: &str) -> Result<()> {

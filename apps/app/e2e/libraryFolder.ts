@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page, TestInfo } from '@playwright/test';
@@ -92,7 +92,23 @@ export async function libraryFolder(page: Page, testInfo: TestInfo) {
       }, path);
     },
 
-    /** From the empty library: choose the folder and wait for the first scan. */
+    /** Whether the folder holds a file at `path`. */
+    async has(path: string): Promise<boolean> {
+      if (!handles) return existsSync(join(disk, path));
+      return page.evaluate(async (path) => {
+        try {
+          let dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('Books');
+          const parts = path.split('/');
+          for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+          await dir.getFileHandle(parts.at(-1)!);
+          return true;
+        } catch {
+          return false;
+        }
+      }, path);
+    },
+
+    /** From the empty library: choose the folder and wait for the scan of it. */
     async choose() {
       await withPicker(() => page.getByRole('button', { name: 'Choose folder' }).click());
       await expect(page.getByRole('status')).not.toHaveText(/Scanning/);
@@ -104,11 +120,23 @@ export async function libraryFolder(page: Page, testInfo: TestInfo) {
       await expect(page.getByRole('button', { name: 'Rescan' })).toBeEnabled();
     },
 
+    /**
+     * Saves the library to the folder now, as Sync now does, so a reload finds
+     * it there (ADR-0013). Firefox and WebKit can't write the folder.
+     */
+    async save() {
+      if (!handles) return;
+      if (await page.getByTestId('reader-progress').isVisible())
+        await page.getByRole('button', { name: 'Library' }).click();
+      await page.getByRole('button', { name: 'More' }).click();
+      await page.getByRole('menuitem', { name: 'Sync now' }).click();
+      await expect(page.getByText(/^Synced/)).toBeVisible({ timeout: 15_000 });
+    },
+
     /** After a reload: Firefox and WebKit must be given the folder again. */
     async regainAccess() {
       if (handles) return;
-      await withPicker(() => page.getByRole('button', { name: 'Choose “Books” again' }).click());
-      await expect(page.getByRole('button', { name: 'Rescan' })).toBeEnabled();
+      await withPicker(() => page.getByRole('button', { name: 'Allow access' }).click());
     },
 
     remembersAccess: handles,

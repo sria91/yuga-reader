@@ -1,16 +1,16 @@
-//! The native `BookStorage`: cover thumbnails under the app data dir. Book
-//! files are never copied here; they stay in the library folder.
-//! Paths come from the webview, so they are validated against a strict shape
-//! (`<area>/<file>`) before touching the filesystem.
+//! Cover thumbnails an older Yuga kept under the app data dir, read only to
+//! move them into the library folder (ADR-0013; `db.rs` deletes them after).
+//! Covers now live in the folder's `.yuga-sync`, through the library-folder
+//! plugin. Paths come from the webview, so they are validated against a
+//! strict shape (`covers/<file>`) before touching the filesystem.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tauri::State;
-use tauri::ipc::{Request, Response};
+use tauri::ipc::Response;
 
 use crate::error::{CommandError, CommandResult};
-use crate::ipc::{body_bytes, header};
 
 const AREAS: &[&str] = &["covers"];
 
@@ -37,35 +37,9 @@ impl Storage {
         Ok(self.root.join(area).join(file))
     }
 
-    pub fn write(&self, path: &str, bytes: &[u8]) -> CommandResult<()> {
-        let target = self.resolve(path)?;
-        let dir = target.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
-        // Write, sync, then rename: a crash never leaves a half-written or
-        // empty book (see durable.rs). The caller inserts the database row
-        // that refers to it only after this returns.
-        let tmp = target.with_extension("partial");
-        fs::write(&tmp, bytes)?;
-        crate::durable::persist(&tmp, &target)?;
-        Ok(())
-    }
-
     pub fn read(&self, path: &str) -> CommandResult<Vec<u8>> {
         Ok(fs::read(self.resolve(path)?)?)
     }
-
-    pub fn remove(&self, path: &str) -> CommandResult<()> {
-        match fs::remove_file(self.resolve(path)?) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
-    }
-}
-
-/// `invoke('storage_write', bytes, { headers: { 'x-path': path } })`
-#[tauri::command]
-pub fn storage_write(storage: State<'_, Storage>, request: Request<'_>) -> CommandResult<()> {
-    storage.write(header(&request, "x-path")?, &body_bytes(&request)?)
 }
 
 #[tauri::command]
@@ -73,41 +47,23 @@ pub fn storage_read(storage: State<'_, Storage>, path: String) -> CommandResult<
     storage.read(&path).map(Response::new)
 }
 
-#[tauri::command]
-pub fn storage_remove(storage: State<'_, Storage>, path: String) -> CommandResult<()> {
-    storage.remove(&path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn storage() -> (Storage, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "yuga-storage-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        (Storage::new(root.clone()), root)
-    }
-
     #[test]
-    fn round_trips_and_removes() {
-        let (s, root) = storage();
-        s.write("covers/abc-1.jpg", b"bytes").unwrap();
+    fn reads_old_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("covers")).unwrap();
+        fs::write(dir.path().join("covers/abc-1.jpg"), b"bytes").unwrap();
+        let s = Storage::new(dir.path().to_path_buf());
         assert_eq!(s.read("covers/abc-1.jpg").unwrap(), b"bytes");
-        assert!(!root.join("covers/abc-1.partial").exists());
-        s.remove("covers/abc-1.jpg").unwrap();
-        assert!(s.read("covers/abc-1.jpg").is_err());
-        // Removing again is not an error.
-        s.remove("covers/abc-1.jpg").unwrap();
-        let _ = fs::remove_dir_all(root);
+        assert!(s.read("covers/gone.jpg").is_err());
     }
 
     #[test]
     fn rejects_paths_outside_the_allowed_shape() {
-        let (s, _) = storage();
+        let s = Storage::new(PathBuf::from("/nonexistent"));
         for bad in [
             "../etc/passwd",
             "covers/../../x",

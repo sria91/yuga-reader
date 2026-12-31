@@ -35,8 +35,11 @@ first. They want to point the reader at that folder.
   name and in any subfolder.
 - **Covers are still cached** in app storage (`covers/`): extracting them from every book on
   each library render would be too slow.
-- **The scan runs** on app start, after picking a folder, and on Rescan. Watching the folder
-  for changes is Phase 2.
+- **The scan runs** after choosing or changing the library folder, and otherwise only by
+  hand: on Rescan, or "Scan for books" in an empty library. Not on app start or when the
+  folder's contents change: a folder a cloud drive keeps in step changes often, and scanning
+  it on its own surprised the reader. (Amended; the first version also scanned on start, and
+  later on changes to the folder's contents.)
 
 ## Consequences
 

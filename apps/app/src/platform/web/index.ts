@@ -1,5 +1,6 @@
 import type { Database, Row, SqlValue } from '@yuga/db';
-import type { BookStorage, CoreApi, PlatformAdapter } from '../types.ts';
+import { folderStorage } from '../folderStorage.ts';
+import type { CoreApi, DeviceIdStore, PlatformAdapter } from '../types.ts';
 import { createWebLibrarySource } from './folder.ts';
 import { onlineLookUpUrl, onlineTranslateUrl } from '../textServices.ts';
 import { webSpeechEngine } from '../webSpeech.ts';
@@ -7,8 +8,8 @@ import type { WorkerReply, WorkerRequest } from './protocol.ts';
 
 /**
  * Browser/PWA implementation. yuga-core runs as WASM on this thread; the
- * database (wa-sqlite) and cover storage (OPFS) live in a dedicated worker;
- * books are read from the library folder (folder.ts).
+ * database (wa-sqlite, in memory) lives in a dedicated worker; books, the
+ * library and its covers are in the library folder (folder.ts, ADR-0013).
  */
 export function createWebAdapter(): PlatformAdapter {
   const call = connectWorker();
@@ -38,13 +39,8 @@ export function createWebAdapter(): PlatformAdapter {
     batch: (statements) => call({ op: 'batch', statements }) as Promise<void>,
   };
 
-  const storage: BookStorage = {
-    // Copy, then transfer the copy: the caller keeps its own bytes.
-    write: (path, bytes) =>
-      call({ op: 'storageWrite', path, bytes: bytes.slice() }) as Promise<void>,
-    read: (path) => call({ op: 'storageRead', path }) as Promise<Uint8Array>,
-    remove: (path) => call({ op: 'storageRemove', path }) as Promise<void>,
-  };
+  const source = createWebLibrarySource();
+  const device = localDeviceId();
 
   return {
     async info() {
@@ -52,8 +48,12 @@ export function createWebAdapter(): PlatformAdapter {
     },
     core,
     db,
-    storage,
-    source: createWebLibrarySource(),
+    openDatabase: () => call({ op: 'open' }) as Promise<{ legacy: boolean }>,
+    dropLegacy: () => call({ op: 'dropLegacy' }) as Promise<void>,
+    readLegacyCover: (path) => call({ op: 'legacyCover', path }) as Promise<Uint8Array>,
+    storage: folderStorage(source, device, db),
+    source,
+    device,
     async openExternal(url) {
       // noopener: the page gets no handle back to the app.
       window.open(url, '_blank', 'noopener,noreferrer');
@@ -100,10 +100,18 @@ function connectWorker() {
       };
     }
     const id = nextId++;
-    const transfer = req.op === 'storageWrite' ? [req.bytes.buffer] : [];
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      worker!.postMessage({ id, ...req }, { transfer });
+      worker!.postMessage({ id, ...req });
     });
+  };
+}
+
+/** This device's sync id, in the page's local storage. */
+function localDeviceId(): DeviceIdStore {
+  const KEY = 'yuga.device';
+  return {
+    get: async () => localStorage.getItem(KEY),
+    set: async (id) => localStorage.setItem(KEY, id),
   };
 }

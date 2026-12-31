@@ -1,7 +1,7 @@
 import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it, vi } from 'vitest';
 import { calibreBook, createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
-import type { CalibreBook } from '../platform/types.ts';
+import { NOT_DOWNLOADED, type CalibreBook } from '../platform/types.ts';
 import {
   authorSortName,
   BookEditError,
@@ -110,6 +110,28 @@ describe('library scan', () => {
     ]);
   });
 
+  it('lists each book with its series and when it was last opened', async () => {
+    const { library, ids } = await scanned({ 'pride.epub': 'pride', 'emma.epub': 'emma' });
+    await library.saveReadingPosition(ids['pride.epub']!, { cfi: 'epubcfi(/6/2)', fraction: 0.5 });
+    const books = await library.listBooks({ sort: 'title' });
+    expect(
+      books.map(({ title, series, lastOpenedAt, progressPct }) => ({
+        title,
+        series,
+        opened: lastOpenedAt !== null,
+        progressPct,
+      })),
+    ).toEqual([
+      { title: 'Emma', series: null, opened: false, progressPct: 0 },
+      {
+        title: 'Pride and Prejudice',
+        series: { name: 'Classics', index: 2 },
+        opened: true,
+        progressPct: 50,
+      },
+    ]);
+  });
+
   it('reads only new or changed files on a rescan', async () => {
     const { platform, library } = await scanned({ 'pride.epub': 'pride', 'emma.epub': 'emma' });
     platform.source.reads.length = 0;
@@ -185,8 +207,56 @@ describe('library scan', () => {
       'pride.epub': 'pride',
       'Copies/pride copy.epub': 'pride',
     });
-    expect(summary).toMatchObject({ added: 1, duplicates: ['pride.epub'] });
+    const [book] = await library.listBooks();
+    expect(summary).toMatchObject({
+      added: 1,
+      duplicates: [{ path: 'pride.epub', ref: 'pride.epub', bookId: book!.id, exact: true }],
+    });
     expect(await titles(library)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('deletes extra copies a scan found, keeping the book’s own file', async () => {
+    const { platform, library, summary } = await scanned({
+      'pride.epub': 'pride',
+      'Copies/pride copy.epub': 'pride',
+      'Copies/pride again.epub': 'pride',
+      'emma.epub': 'emma',
+    });
+    const [kept] = await platform.db.select<{ file_ref: string }>(
+      "SELECT file_ref FROM books WHERE content_hash = 'hash:pride'",
+    );
+    expect(summary.duplicates.map((d) => d.path).sort()).toHaveLength(2);
+    // One copy changed since the scan: it is no longer a copy, and stays.
+    const [changed, copy] = summary.duplicates;
+    platform.source.put(changed!.ref, 'emma');
+    expect(await library.deleteDuplicateFiles(summary.duplicates)).toEqual({
+      deleted: 1,
+      failed: [{ path: changed!.path, reason: 'It changed since the scan: rescan first' }],
+    });
+    expect(platform.source.deleted).toEqual([copy!.ref]);
+    expect(platform.source.files.has(kept!.file_ref)).toBe(true);
+    expect(platform.source.files.has(changed!.ref)).toBe(true);
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
+  });
+
+  it('never deletes a book’s own file, or a copy that isn’t exact', async () => {
+    const { platform, library, summary } = await scanned({
+      'pride.epub': 'pride',
+      'Copies/pride copy.epub': 'pride',
+    });
+    const [book] = await platform.db.select<{ id: string; file_ref: string }>(
+      'SELECT id, file_ref FROM books',
+    );
+    const own = { path: book!.file_ref, ref: book!.file_ref, bookId: book!.id, exact: true };
+    const loose = { ...summary.duplicates[0]!, exact: false };
+    expect(await library.deleteDuplicateFiles([own, loose])).toEqual({
+      deleted: 0,
+      failed: [
+        { path: own.path, reason: 'It is the book’s own file' },
+        { path: loose.path, reason: 'Not the same file as the book in the library' },
+      ],
+    });
+    expect(platform.source.deleted).toEqual([]);
   });
 
   it('reports unreadable and skipped files without stopping the scan', async () => {
@@ -211,6 +281,77 @@ describe('library scan', () => {
     expect(summary.added).toBe(1);
     expect(summary.failed).toEqual([{ path: 'a.epub', reason: 'device not ready' }]);
     expect(await titles(library)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('waits on an offline cloud drive once, not for every new file, and hides nothing', async () => {
+    const { platform, library } = await scanned({ 'pride.epub': 'pride' });
+    // Moved, and three new books: none of them on the device.
+    platform.source.move('pride.epub', 'Austen/pride.epub');
+    platform.source.put('a.epub', 'emma');
+    platform.source.put('b.epub', 'untitled');
+    const read = vi.spyOn(platform.source, 'read').mockImplementation(async () => {
+      throw new Error(NOT_DOWNLOADED);
+    });
+    const summary = await library.scan();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ added: 0, removed: 0 });
+    expect(summary.failed.map((f) => f.reason)).toEqual([
+      NOT_DOWNLOADED,
+      NOT_DOWNLOADED,
+      NOT_DOWNLOADED,
+    ]);
+    expect(await titles(library)).toEqual(['Pride and Prejudice']);
+
+    read.mockRestore();
+    expect(await library.scan()).toMatchObject({ added: 2, removed: 0, restored: 0 });
+  });
+
+  it('keeps a changed book it cannot read now, as it was', async () => {
+    const { platform, library } = await scanned({ 'emma.epub': 'emma', 'pride.epub': 'pride' });
+    platform.source.put('emma.epub', 'emma'); // changed on another device
+    vi.spyOn(platform.source, 'read').mockImplementationOnce(async () => {
+      throw new Error('device not ready');
+    });
+    expect(await library.scan()).toMatchObject({ removed: 0, unchanged: 2 });
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
+  });
+
+  it('hides no book when some folder could not be listed', async () => {
+    const { platform, library } = await scanned({ 'emma.epub': 'emma', 'pride.epub': 'pride' });
+    platform.source.files.delete('emma.epub');
+    const list = platform.source.list.bind(platform.source);
+    vi.spyOn(platform.source, 'list').mockImplementationOnce(async (onProgress) => ({
+      ...(await list(onProgress)),
+      skipped: [{ path: 'Austen', reason: 'Could not open the folder: offline' }],
+      incomplete: true,
+    }));
+    expect(await library.scan()).toMatchObject({ removed: 0 });
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
+    // Listed in full again: gone.
+    expect(await library.scan()).toMatchObject({ removed: 1 });
+  });
+
+  it('reads a few books at once where the platform inspects them', async () => {
+    const files = {
+      'a.epub': 'pride',
+      'b.epub': 'emma',
+      'c.epub': 'untitled',
+      'd.epub': 'svgCover',
+    };
+    const platform = await createFakeLibraryPlatform(BOOKS, files);
+    const { source, core } = platform;
+    let running = 0;
+    let most = 0;
+    Object.assign(source, {
+      async inspect(ref: string) {
+        most = Math.max(most, ++running);
+        await new Promise((r) => setTimeout(r, 10));
+        running--;
+        return { ...(await core.inspect(source.files.get(ref)!.bytes)), cover: null };
+      },
+    });
+    expect(await createLibrary(platform).scan()).toMatchObject({ added: 4 });
+    expect(most).toBe(3);
   });
 
   it('commits new books in groups, and keeps the rest when one will not insert', async () => {
@@ -569,19 +710,26 @@ describe('listing books', () => {
   it('keeps the sort and filter between visits, ignoring stored nonsense', async () => {
     const { platform, library } = await shelf();
     expect(await library.getLibraryView()).toEqual(defaultLibraryView);
-    await library.saveLibraryView({ sort: 'author', status: 'reading', collection: null });
+    await library.saveLibraryView({
+      sort: 'author',
+      status: 'reading',
+      collection: null,
+      layout: 'list',
+    });
     expect(await library.getLibraryView()).toEqual({
       sort: 'author',
       status: 'reading',
       collection: null,
+      layout: 'list',
     });
     await platform.db.execute(
-      `UPDATE settings SET value_json = '{"sort":"price","status":"reading"}' WHERE key = 'library-view'`,
+      `UPDATE settings SET value_json = '{"sort":"price","status":"reading","layout":"table"}' WHERE key = 'library-view'`,
     );
     expect(await library.getLibraryView()).toEqual({
       sort: 'added',
       status: 'reading',
       collection: null,
+      layout: 'grid',
     });
   });
 });
@@ -953,6 +1101,62 @@ describe('archive and remove', () => {
     expect(await library.listBooks({ status: 'archived' })).toEqual([]);
     await library.removeBooks([vector], false);
     expect((await library.listBooks({ status: 'archived' })).length).toBe(1);
+  });
+});
+
+describe('deleting removed books from the disk', () => {
+  const FILES = { 'emma.epub': 'emma', 'Austen/pride.epub': 'pride', 'vector.epub': 'svgCover' };
+
+  it('deletes the files of removed books, then forgets them, leaving other books alone', async () => {
+    const { platform, library, ids } = await scanned(FILES);
+    const emma = ids['emma.epub']!;
+    const pride = ids['Austen/pride.epub']!;
+    await library.saveReadingPosition(pride, { cfi: 'epubcfi(/6/2)', fraction: 0.5 });
+    await library.removeBooks([pride], true);
+    const cover = (
+      await platform.db.select<{ cover_path: string }>(
+        'SELECT cover_path FROM books WHERE id = ?',
+        [pride],
+      )
+    )[0]!.cover_path;
+
+    // Emma isn't removed: it is never deleted, even when asked.
+    expect(await library.deleteRemovedBooks([pride, emma])).toEqual({ deleted: 1, failed: [] });
+    expect(platform.source.deleted).toEqual(['Austen/pride.epub']);
+    expect(platform.source.files.has('Austen/pride.epub')).toBe(false);
+    expect(platform.source.files.has('emma.epub')).toBe(true);
+    expect(await platform.db.select('SELECT id FROM books WHERE id = ?', [pride])).toEqual([]);
+    expect(
+      await platform.db.select('SELECT 1 FROM reading_state WHERE book_id = ?', [pride]),
+    ).toEqual([]);
+    expect(platform.storage.files.has(cover)).toBe(false);
+    expect(await library.listBooks({ status: 'removed' })).toEqual([]);
+    expect(await titles(library)).toEqual(['Emma', 'Vector']);
+    // A rescan finds nothing to bring back.
+    expect(await library.scan()).toMatchObject({ added: 0, restored: 0 });
+    expect(await titles(library)).toEqual(['Emma', 'Vector']);
+  });
+
+  it('keeps a book removed when its file can’t be deleted', async () => {
+    const { platform, library, ids } = await scanned(FILES);
+    const emma = ids['emma.epub']!;
+    await library.removeBooks([emma], true);
+    platform.source.deleteError = 'Read-only folder';
+    expect(await library.deleteRemovedBooks([emma])).toEqual({
+      deleted: 0,
+      failed: [{ title: 'Emma', reason: 'Read-only folder' }],
+    });
+    expect((await library.listBooks({ status: 'removed' })).map((b) => b.title)).toEqual(['Emma']);
+  });
+
+  it('refuses where the folder can’t be changed', async () => {
+    const { platform, library, ids } = await scanned(FILES);
+    delete (platform.source as { deleteBook?: unknown }).deleteBook;
+    const bare = createLibrary(platform);
+    expect(bare.canDeleteBooks).toBe(false);
+    await bare.removeBooks([ids['emma.epub']!], true);
+    await expect(bare.deleteRemovedBooks([ids['emma.epub']!])).rejects.toThrow(/can’t delete/);
+    expect(library.canDeleteBooks).toBe(true);
   });
 });
 

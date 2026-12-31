@@ -1,4 +1,4 @@
-import { migrate } from '@yuga/db';
+import { migrate, type Database } from '@yuga/db';
 import { createMemoryDatabase } from '@yuga/db/testing';
 import type {
   BookInspection,
@@ -109,6 +109,10 @@ export function memorySource() {
     put(path: string, text: string) {
       files.set(path, { bytes: new TextEncoder().encode(text), modifiedMs: (clock += 1) });
     },
+    /** Takes a file out of the folder. */
+    remove(path: string) {
+      files.delete(path);
+    },
     move(from: string, to: string) {
       const f = files.get(from);
       if (!f) throw new Error(`No file ${from}`);
@@ -154,6 +158,17 @@ export function memorySource() {
     change() {
       if (state.watchable) state.onChange?.();
     },
+    /** Books deleted from the folder, by ref. */
+    deleted: [] as string[],
+    /** Set to make `deleteBook` fail, as a folder that can't be changed. */
+    deleteError: null as string | null,
+    async deleteBook(ref: string) {
+      if (state.permission !== 'granted') throw new Error('No access to the folder');
+      if (state.deleteError) throw new Error(state.deleteError);
+      if (!/\.epub$/i.test(ref)) throw new Error(`Not a book in the library folder: \`${ref}\``);
+      files.delete(ref);
+      state.deleted.push(ref);
+    },
     async read(ref: string) {
       if (state.permission !== 'granted') throw new Error('No access to the folder');
       const f = files.get(ref)?.bytes ?? others.get(ref);
@@ -196,6 +211,17 @@ export function fakeSpeech() {
   return state;
 }
 
+/** A device id store, empty to start with. */
+export function memoryDeviceId() {
+  let id: string | null = null;
+  return {
+    get: async () => id,
+    set: async (next: string) => {
+      id = next;
+    },
+  };
+}
+
 export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] = {}): Promise<
   PlatformAdapter & {
     storage: ReturnType<typeof memoryStorage>;
@@ -206,10 +232,19 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     speech: ReturnType<typeof fakeSpeech>;
     /** Files handed over by `exportFile`. */
     exported: { name: string; mime: string; text: string }[];
+    /** What an older Yuga kept in the app, for `openDatabase` to open; null once dropped. */
+    legacy: { db: Database; covers: Map<string, Uint8Array> } | null;
   }
 > {
-  const db = createMemoryDatabase();
-  await migrate(db);
+  // Migrated to start with, for screens tested without opening (library/open.ts).
+  let inner = createMemoryDatabase();
+  await migrate(inner);
+  const db: Database = {
+    select: (sql, params) => inner.select(sql, params),
+    execute: (sql, params) => inner.execute(sql, params),
+    batch: (statements) => inner.batch(statements),
+  };
+  let legacy: { db: Database; covers: Map<string, Uint8Array> } | null = null;
   const opened: string[] = [];
   const services: string[] = [];
   const exported: { name: string; mime: string; text: string }[] = [];
@@ -217,8 +252,28 @@ export async function createFakePlatform(books: Parameters<typeof fakeCore>[0] =
     info: async () => ({ kind: 'desktop', os: 'testos', coreVersion: '0.0.0-test' }),
     core: fakeCore(books),
     db,
+    get legacy() {
+      return legacy;
+    },
+    set legacy(value) {
+      legacy = value;
+    },
+    async openDatabase() {
+      inner = legacy?.db ?? createMemoryDatabase();
+      return { legacy: !!legacy };
+    },
+    async dropLegacy() {
+      legacy = null;
+      inner = createMemoryDatabase();
+    },
+    async readLegacyCover(path) {
+      const bytes = legacy?.covers.get(path);
+      if (!bytes) throw new Error(`No file ${path}`);
+      return bytes.slice();
+    },
     storage: memoryStorage(),
     source: memorySource(),
+    device: memoryDeviceId(),
     opened,
     async openExternal(url) {
       opened.push(url);

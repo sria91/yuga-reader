@@ -1,7 +1,8 @@
 /**
  * When the app syncs (ADR-0012), through the library folder's `.yuga-sync`:
  * on start; soon after another device's files arrive (where the folder is
- * watched); every minute while there are changes of this device's to send;
+ * watched); within seconds of a change of this device's, as the change files
+ * are where it is kept (ADR-0013);
  * when the app goes to the background, so changes leave before it may be
  * closed; and when it comes back. A round is cheap when nothing has changed.
  */
@@ -11,6 +12,8 @@ import type { Library } from '../library/library.ts';
 import { useLibrary } from '../library/useLibrary.ts';
 import { usePlatform } from '../platform/PlatformContext.tsx';
 import type { PlatformAdapter } from '../platform/types.ts';
+import { openingDone } from '../library/open.ts';
+import { saverFor } from '../library/saver.ts';
 import { syncOnce, type SyncResult } from './engine.ts';
 import { folderTransport } from './folderTransport.ts';
 
@@ -21,7 +24,7 @@ export type SyncState =
   | { status: 'idle'; lastSynced: number | null; error?: string };
 
 /** How often to look for changes to send. */
-export const SYNC_EVERY_MS = 60_000;
+export const SYNC_EVERY_MS = 5_000;
 /**
  * And this often regardless, for other devices' changes where the folder
  * can't be watched (iOS, Android, most browsers), or a file a cloud drive was
@@ -37,6 +40,8 @@ export class Syncer {
   private started = false;
   private running: Promise<SyncResult | null> | null = null;
   private again = false;
+  /** Sync now asked for: save the library too once the round is done. */
+  private saveAfter = false;
   private quiet: ReturnType<typeof setTimeout> | undefined;
   private listeners = new Set<() => void>();
 
@@ -79,8 +84,10 @@ export class Syncer {
 
   private async round(): Promise<SyncResult | null> {
     const { source } = this.platform;
+    // Never while the library is being loaded into a fresh database.
+    await openingDone();
     const files = source.syncFiles;
-    if (!files || (await source.access().catch(() => 'none')) !== 'granted') {
+    if (!files || files.readOnly || (await source.access().catch(() => 'none')) !== 'granted') {
       this.set({ status: 'off' });
       return null;
     }
@@ -88,6 +95,13 @@ export class Syncer {
     try {
       const transport = folderTransport(files, await this.library.sync.node());
       const result = await syncOnce(this.library.sync, transport);
+      const saver = saverFor(this.platform, this.library);
+      saver.noteSynced(result.sent + result.received);
+      if (this.saveAfter) {
+        this.saveAfter = false;
+        await saver.save();
+        if (saver.error) throw new Error(saver.error);
+      }
       this.set({ status: 'idle', lastSynced: Date.now() });
       if (result.received) this.onReceived();
       return result;
@@ -99,6 +113,12 @@ export class Syncer {
       });
       return null;
     }
+  }
+
+  /** Syncs, then saves the library to the folder: everything is in the folder after. */
+  syncNow(): Promise<SyncResult | null> {
+    this.saveAfter = true;
+    return this.sync();
   }
 
   /** Another device's files may have arrived: sync once they settle. */
@@ -148,8 +168,8 @@ export function useSync(folderReady: boolean) {
   }, [folderReady, syncer]);
   return {
     state,
-    available: !!platform.source.syncFiles,
-    syncNow: useCallback(() => syncer.sync(), [syncer]),
+    available: !!platform.source.syncFiles && !platform.source.syncFiles.readOnly,
+    syncNow: useCallback(() => syncer.syncNow(), [syncer]),
     /** For the folder watcher: another device's files may have arrived. */
     nudge: syncer.nudge,
   };

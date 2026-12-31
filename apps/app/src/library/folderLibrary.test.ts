@@ -1,0 +1,194 @@
+import { migrate, migrations } from '@yuga/db';
+import { createMemoryDatabase } from '@yuga/db/testing';
+import { describe, expect, it } from 'vitest';
+import { syncOnce } from '../sync/engine.ts';
+import { folderTransport } from '../sync/folderTransport.ts';
+import { createFakeLibraryPlatform } from '../test/fakePlatform.ts';
+import { memoryCloudFolder } from '../test/memoryCloudFolder.ts';
+import { BOOKS, FILES } from '../test/syncDevice.ts';
+import { loadLibrary, saveLibrary } from './folderLibrary.ts';
+import { createLibrary } from './library.ts';
+import {
+  dumpLibrary,
+  NewerLibraryError,
+  restoreLibrary,
+  type LibrarySnapshot,
+} from './snapshot.ts';
+
+type Cloud = ReturnType<typeof memoryCloudFolder>;
+
+/** A device whose library lives in its copy of the cloud folder. */
+async function onCloud(cloud: Cloud) {
+  const files = cloud.device();
+  const platform = await createFakeLibraryPlatform(BOOKS, FILES);
+  Object.assign(platform.source, { syncFiles: files });
+  return started(platform, files);
+}
+
+function started(
+  platform: Awaited<ReturnType<typeof createFakeLibraryPlatform>>,
+  files: Cloud extends { device(): infer F } ? F : never,
+) {
+  const library = createLibrary(platform);
+  const id = async (text: string) =>
+    (
+      await platform.db.select<{ id: string }>('SELECT id FROM books WHERE content_hash = ?', [
+        `hash:${text}`,
+      ])
+    )[0]!.id;
+  return {
+    platform,
+    library,
+    files,
+    id,
+    sync: async () => syncOnce(library.sync, folderTransport(files, await library.sync.node())),
+    save: () => saveLibrary(platform.db, library.sync, files),
+    /** The app starting again: nothing kept but the device id; the library loaded from the folder. */
+    async restart() {
+      const next = started({ ...platform, db: createMemoryDatabase() }, files);
+      const loaded = await loadLibrary(next.platform.db, next.library.sync, files);
+      return { ...next, loaded };
+    },
+  };
+}
+
+const tagsOf = async (d: Awaited<ReturnType<typeof onCloud>>, book = 'dune') =>
+  (await d.library.getBookDetails(await d.id(book)))!.tags;
+
+/** The library's own tables, for comparing two databases. */
+const contents = async (d: { platform: { db: Parameters<typeof dumpLibrary>[0] } }) =>
+  (await dumpLibrary(d.platform.db)).tables;
+
+describe('the library in the library folder', () => {
+  it('starts again with the same library from its snapshot', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    await a.library.scan();
+    await a.library.tagBooks([await a.id('dune')], 'Sci-Fi', true);
+    await a.library.saveReadingPosition(await a.id('emma'), {
+      cfi: 'epubcfi(/6/4)',
+      fraction: 0.5,
+    });
+    await a.library.collections.create('Favourites', null);
+    await a.sync();
+    await a.save();
+    const device = await a.library.sync.node();
+    expect(cloud.cloud.has(`${device}/library.json`)).toBe(true);
+
+    const again = await a.restart();
+    expect(again.loaded).toEqual({ found: true, caughtUp: 0 });
+    expect(await again.library.sync.node()).toBe(device);
+    const [x, y] = [await contents(again), await contents(a)];
+    // sync_meta differs only in the cursor, which now has this device's own files too.
+    for (const t of Object.keys(y)) if (t !== 'sync_meta') expect(x[t], t).toEqual(y[t]);
+    // The search index is rebuilt, and nothing loaded counts as a change to send.
+    expect((await again.library.listBooks({ search: 'herbert' })).map((b) => b.title)).toEqual([
+      'Dune',
+    ]);
+    expect(await again.library.sync.hasChanges()).toBe(false);
+  });
+
+  it('catches up on changes it sent after the snapshot', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    await a.library.scan();
+    await a.sync();
+    await a.save();
+    await a.library.tagBooks([await a.id('dune')], 'Late', true);
+    await a.sync(); // Sent, but the app closed before the snapshot was saved.
+
+    const again = await a.restart();
+    expect(again.loaded.caughtUp).toBeGreaterThan(0);
+    expect(await tagsOf(again)).toEqual(['Late']);
+    expect(await again.library.sync.hasChanges()).toBe(false);
+  });
+
+  it('keeps changes not yet sent that the snapshot holds, to send next time', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    const b = await onCloud(cloud);
+    await a.library.scan();
+    await b.library.scan();
+    await a.library.tagBooks([await a.id('dune')], 'Unsent', true);
+    await a.save();
+
+    const again = await a.restart();
+    expect(await tagsOf(again)).toEqual(['Unsent']);
+    expect(await again.library.sync.hasChanges()).toBe(true);
+    await again.sync();
+    cloud.deliver();
+    await b.sync();
+    expect(await tagsOf(b)).toEqual(['Unsent']);
+  });
+
+  it('takes in other devices’ changes delivered since', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    const b = await onCloud(cloud);
+    await a.library.scan();
+    await b.library.scan();
+    await a.save();
+    await b.library.tagBooks([await b.id('dune')], 'From B', true);
+    await b.sync();
+    cloud.deliver();
+
+    const again = await a.restart();
+    expect(await tagsOf(again)).toEqual(['From B']);
+  });
+
+  it('rebuilds from the change files alone when there is no snapshot', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    await a.library.scan();
+    await a.library.tagBooks([await a.id('dune')], 'Kept', true);
+    await a.sync();
+
+    const again = await a.restart();
+    expect(again.loaded).toEqual({ found: false, caughtUp: expect.any(Number) });
+    // The books come back with a scan; their changes waited for them.
+    expect(await again.library.listBooks()).toEqual([]);
+    await again.library.scan();
+    expect(await tagsOf(again)).toEqual(['Kept']);
+  });
+
+  it('says so when the snapshot can’t be read yet', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    await a.library.scan();
+    await a.save();
+    const path = `${await a.library.sync.node()}/library.json`;
+    a.files.copy.set(path, '{"v":1,"sch'); // Half downloaded.
+    await expect(a.restart()).rejects.toThrow('may still be downloading');
+  });
+});
+
+describe('restoreLibrary', () => {
+  it('brings a snapshot from an older schema up to date', async () => {
+    const old = createMemoryDatabase();
+    const before = migrations.filter((m) => m.version < migrations.at(-1)!.version);
+    await migrate(old, before);
+    await old.execute(
+      `INSERT INTO books (id, content_hash, title, sort_title, file_path, file_size)
+       VALUES ('b1', 'hash:old', 'Old Book', 'old book', 'old.epub', 3)`,
+    );
+    const snapshot: LibrarySnapshot = {
+      ...(await dumpLibrary(old)),
+      device: 'd1',
+      own: 0,
+    };
+    expect(snapshot.schema).toBe(before.at(-1)!.version);
+
+    const db = createMemoryDatabase();
+    await restoreLibrary(db, snapshot);
+    expect(await db.select('SELECT title FROM books')).toEqual([{ title: 'Old Book' }]);
+    expect(await db.select('SELECT max(version) AS v FROM schema_migrations')).toEqual([
+      { v: migrations.at(-1)!.version },
+    ]);
+  });
+
+  it('refuses a snapshot from a newer Yuga', async () => {
+    const db = createMemoryDatabase();
+    const snapshot: LibrarySnapshot = { v: 1, schema: 9999, device: 'd1', own: 0, tables: {} };
+    await expect(restoreLibrary(db, snapshot)).rejects.toThrow(NewerLibraryError);
+  });
+});

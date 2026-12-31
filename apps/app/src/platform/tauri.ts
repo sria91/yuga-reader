@@ -1,9 +1,10 @@
+import { exit, onBackButtonPress } from '@tauri-apps/api/app';
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type { Database, Row, SqlValue, Statement } from '@yuga/db';
 import type {
   BookInspection,
-  BookStorage,
+  DeviceIdStore,
   CalibreBook,
   CoreApi,
   FolderAccess,
@@ -14,6 +15,7 @@ import type {
   PlatformInfo,
   SpeechEngine,
 } from './types.ts';
+import { folderStorage } from './folderStorage.ts';
 import { onlineLookUpUrl, onlineTranslateUrl } from './textServices.ts';
 import { webSpeechEngine } from './webSpeech.ts';
 
@@ -66,12 +68,6 @@ export function createTauriAdapter(): PlatformAdapter {
     batch: (statements: Statement[]) => invoke<void>('db_batch', { statements }),
   };
 
-  const storage: BookStorage = {
-    write: (path, bytes) => invoke<void>('storage_write', bytes, { headers: { 'x-path': path } }),
-    read: async (path) => new Uint8Array(await invoke<ArrayBuffer>('storage_read', { path })),
-    remove: (path) => invoke<void>('storage_remove', { path }),
-  };
-
   // tauri-plugin-library-folder (crates/): the native side owns the folder choice.
   const call = <T>(command: string, args?: Record<string, unknown>) =>
     invoke<T>(`plugin:library-folder|${command}`, args);
@@ -96,6 +92,7 @@ export function createTauriAdapter(): PlatformAdapter {
       if (!response.ok) throw new Error(await response.text());
       return new Uint8Array(await response.arrayBuffer());
     },
+    deleteBook: (ref) => call<void>('delete_book', { fileRef: ref }),
     // The book stays in Rust: only its details and cover come across.
     async inspect(ref) {
       const { cover, ...inspection } = await invoke<NativeInspection>('library_inspect', {
@@ -116,7 +113,15 @@ export function createTauriAdapter(): PlatformAdapter {
       list: () => call<{ path: string; size: number }[]>('sync_list'),
       read: (path: string) => call<string>('sync_read', { path }),
       write: (path: string, text: string) => call<void>('sync_write', { path, text }),
+      readBytes: async (path: string) =>
+        new Uint8Array(await call<ArrayBuffer>('sync_read_bytes', { path })),
+      writeBytes: (path: string, bytes: Uint8Array) =>
+        invoke<void>('plugin:library-folder|sync_write_bytes', bytes, {
+          headers: { 'x-path': path },
+        }),
       remove: (path: string) => call<void>('sync_remove', { path }),
+      listCovers: (device: string) => call<string[]>('sync_list_covers', { device }),
+      removeDevice: (device: string) => call<void>('sync_remove_device', { device }),
     },
     // Empty lists on iOS and Android, where the plugin doesn't look for Calibre.
     calibre: {
@@ -125,12 +130,22 @@ export function createTauriAdapter(): PlatformAdapter {
     },
   };
 
+  const device: DeviceIdStore = {
+    get: () => invoke<string | null>('device_get'),
+    set: (id) => invoke<void>('device_set', { id }),
+  };
+  const android = /Android/i.test(navigator.userAgent);
   return {
     info: () => invoke<PlatformInfo>('platform_info'),
     core,
     db,
-    storage,
+    openDatabase: () => invoke<{ legacy: boolean }>('db_open'),
+    dropLegacy: () => invoke<void>('db_drop_legacy'),
+    readLegacyCover: async (path) =>
+      new Uint8Array(await invoke<ArrayBuffer>('storage_read', { path })),
+    storage: folderStorage(source, device, db),
     source,
+    device,
     // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.
     openExternal: (url) => openUrl(url),
     // The system's own where there is one; else online, in the browser.
@@ -141,7 +156,17 @@ export function createTauriAdapter(): PlatformAdapter {
       if (!(await textService('translate', text))) await openUrl(onlineTranslateUrl(text));
     },
     // Android's webview has no Web Speech API: its speech engine, natively.
-    speech: /Android/i.test(navigator.userAgent) ? androidSpeech : webSpeechEngine(),
+    speech: android ? androidSpeech : webSpeechEngine(),
+    ...(android && {
+      backButton: {
+        listen(onBack: () => void) {
+          const listener = onBackButtonPress(() => onBack());
+          return () => void listener.then((l) => l.unregister());
+        },
+        // Allowed in src-tauri/capabilities/default.json (core:app:allow-exit).
+        exit: () => exit(0),
+      },
+    }),
     // tauri-plugin-export: base64 crosses the same way everywhere, Android too.
     exportFile: ({ name, mime, data }) =>
       invoke<boolean>('plugin:export|save', { name, mime, data: base64(data) }),

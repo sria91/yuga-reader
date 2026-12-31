@@ -1,6 +1,7 @@
 mod book_protocol;
 mod core_cmds;
 mod db;
+mod device;
 mod durable;
 mod error;
 mod ipc;
@@ -49,7 +50,13 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
-            app.manage(db::Db::open(&data_dir.join("yuga.db"))?);
+            app.manage(device::Device::new(data_dir.join("device.json")));
+            // Empty until the app opens it (db_open); see db.rs.
+            app.manage(db::Db::memory()?);
+            app.manage(db::Legacy {
+                db: data_dir.join("yuga.db"),
+                library: data_dir.join("library"),
+            });
             app.manage(storage::Storage::new(data_dir.join("library")));
             Ok(())
         })
@@ -62,9 +69,11 @@ pub fn run() {
             db::db_select,
             db::db_execute,
             db::db_batch,
-            storage::storage_write,
+            db::db_open,
+            db::db_drop_legacy,
             storage::storage_read,
-            storage::storage_remove,
+            device::device_get,
+            device::device_set,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Yuga Reader");

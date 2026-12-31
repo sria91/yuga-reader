@@ -50,17 +50,46 @@ test('scans the chosen folder recursively and keeps it after reload', async ({
     .evaluate(async (img: HTMLImageElement) => (await (await fetch(img.src)).blob()).type);
   expect(coverType).toBe('image/jpeg');
 
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
   await expect(page.getByRole('button', { name: /The Synthetic Voyage/ })).toBeVisible({
     timeout: 15_000,
   });
   await expect(page.getByRole('article')).toHaveCount(1);
-  if (!folder.remembersAccess) {
-    await expect(page.getByText(/can’t keep access to a folder between visits/)).toBeVisible();
-    await folder.regainAccess();
-  }
-  // The scan on start (or after regaining access) finds nothing new.
+  // No scan on start: only by hand, which finds nothing new.
+  await expect(page.getByRole('status')).toBeEmpty();
+  await folder.rescan();
   await expect(page.getByRole('status')).toHaveText('Library is up to date.');
+});
+
+test('the Library button goes back to the search and the place in it', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 640 });
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/scripted-content.epub');
+  await folder.put('c.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('Ada');
+  await expect(page.getByRole('article')).toHaveCount(3);
+
+  const last = page.getByRole('article').last().getByRole('button').first();
+  await last.scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
+  const shownAt = (await last.boundingBox())!.y;
+  await last.click();
+  await expect(page.getByTestId('reader-progress')).toHaveText(/\d/);
+  await page.getByRole('button', { name: 'Library' }).click();
+
+  await expect(page.getByRole('searchbox', { name: 'Search library' })).toHaveValue('Ada');
+  // The book is where it was on the screen.
+  await expect
+    .poll(async () => Math.round((await last.boundingBox())?.y ?? -1))
+    .toBe(Math.round(shownAt));
 });
 
 test('a rescan adds new books and hides removed ones, which come back at their place', async ({
@@ -118,8 +147,10 @@ test('searches, sorts and filters the library, keeping the sort after reload', a
   await page.getByRole('button', { name: 'Show all books' }).click();
   await expect(titles).toHaveCount(3);
 
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  if (!folder.remembersAccess) await folder.regainAccess();
   await expect(page.getByRole('combobox', { name: 'Sort' })).toHaveValue('title', {
     timeout: 15_000,
   });
@@ -183,8 +214,10 @@ test('edits a book’s details and cover, keeping them after reload', async ({ p
   await page.getByRole('searchbox', { name: 'Search library' }).fill('sailing');
   await expect(page.getByRole('article')).toHaveCount(1);
 
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  if (!folder.remembersAccess) await folder.regainAccess();
   const again = page.getByRole('article').filter({ hasText: 'The Edited Voyage' });
   await expect(again.getByText('Grace Example')).toBeVisible({ timeout: 15_000 });
   await expect(again.locator('img')).toHaveJSProperty('naturalWidth', 30);
@@ -226,8 +259,10 @@ test('a smart collection fills as books are tagged, and stays after reload', asy
   await expect(page.getByRole('article')).toHaveCount(1);
   await expect(page.getByRole('article')).toContainText('The Synthetic Voyage');
 
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  if (!folder.remembersAccess) await folder.regainAccess();
   // The collection being shown is remembered too.
   await expect(
     page.getByRole('button', { name: 'Unread sci-fi (smart)', exact: true }),
@@ -274,19 +309,20 @@ test('selects several books and tags, collects and marks them at once', async ({
   await expect(page.getByRole('article')).toHaveCount(2);
 });
 
-test('picks up a book added to the folder without a rescan, where it can watch', async ({
-  page,
-}, testInfo) => {
+test('leaves books added to the folder until Rescan', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();
-  const watchable = await page.evaluate(() => 'FileSystemObserver' in window);
-  test.skip(!watchable, 'This browser can’t watch a folder: it rescans on returning instead.');
   await folder.put('a.epub', VOYAGE);
   await folder.choose();
   await expect(page.getByRole('article')).toHaveCount(1);
 
   await folder.put('More/b.epub', 'hostile/external-links.epub');
-  await expect(page.getByRole('article')).toHaveCount(2, { timeout: 10_000 });
+  // Long enough for a watched folder's change to have settled.
+  await page.waitForTimeout(3000);
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await folder.rescan();
+  await expect(page.getByRole('article')).toHaveCount(2);
   await expect(page.getByRole('status')).toContainText('1 book added');
 });
 
@@ -331,6 +367,25 @@ test('syncs with other devices through the library folder, where the browser can
   expect(devices).toContain('otherdevice');
 });
 
+test('opens read-only where the browser can’t write the folder, keeping nothing', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  test.skip(folder.remembersAccess, 'Chromium can write to the folder.');
+  await folder.open();
+  await folder.put('voyage.epub', VOYAGE);
+  await folder.choose();
+  await expect(
+    page.getByText(/This browser can’t save changes to the library folder/),
+  ).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  // The library lives in the folder, and nothing was saved there: a reload starts over.
+  await page.reload();
+  await folder.regainAccess();
+  await expect(page.getByText('No books yet')).toBeVisible({ timeout: 15_000 });
+});
+
 test('a removed book stays out of the library through reloads and rescans until restored', async ({
   page,
 }, testInfo) => {
@@ -349,8 +404,11 @@ test('a removed book stays out of the library through reloads and rescans until 
   await bar.getByRole('button', { name: 'Done' }).click();
   await expect(page.getByRole('article')).toHaveCount(1);
 
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  if (!folder.remembersAccess) await folder.regainAccess();
+  await folder.rescan();
   await expect(page.getByRole('status')).toContainText('up to date', { timeout: 15_000 });
   await expect(page.getByRole('article')).toHaveCount(1);
 
@@ -364,6 +422,44 @@ test('a removed book stays out of the library through reloads and rescans until 
   await expect(page.getByText('No removed books')).toBeVisible();
   await page.getByRole('combobox', { name: 'Show' }).selectOption('All books');
   await expect(page.getByRole('article')).toHaveCount(2);
+});
+
+test('deletes a removed book from the disk, where the browser can write the folder', async ({
+  page,
+}, testInfo) => {
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('Sea/a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(2);
+
+  await page.getByRole('button', { name: 'Select' }).click();
+  await page.getByRole('button', { name: /^The Synthetic Voyage/ }).click();
+  const bar = page.getByRole('region', { name: 'Selected books' });
+  await bar.getByRole('button', { name: 'Remove from library' }).click();
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('Removed');
+  await page.getByRole('button', { name: 'Select' }).click();
+  await bar.getByRole('button', { name: 'Select all 1' }).click();
+
+  const remove = bar.getByRole('button', { name: 'Delete from disk…' });
+  // Firefox and WebKit only read the folder: they offer no deleting.
+  if (!folder.remembersAccess) return expect(remove).toHaveCount(0);
+  await remove.click();
+  const dialog = page.getByRole('dialog', { name: 'Delete 1 book from the disk?' });
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await dialog.getByRole('button', { name: 'Delete' }).click();
+  await expect(bar.getByText('Deleted 1 book from the disk.')).toBeVisible();
+  await expect(page.getByText('No removed books')).toBeVisible();
+  expect(await folder.has('Sea/a.epub')).toBe(false);
+  expect(await folder.has('b.epub')).toBe(true);
+
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await page.getByRole('combobox', { name: 'Show' }).selectOption('All books');
+  await folder.rescan();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  await expect(page.getByRole('article')).toContainText('Outbound Links');
 });
 
 test('reports files that are not EPUBs', async ({ page }, testInfo) => {
@@ -399,4 +495,12 @@ test('library has no accessibility violations', async ({ page }, testInfo) => {
   await folder.choose();
   await expect(page.getByRole('article')).toHaveCount(1);
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+
+  // The details view, too: a book opens from its row.
+  await page.getByRole('button', { name: 'Details view' }).click();
+  await expect(page.getByTestId('book-list')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
+  await expect(page.locator('footer')).toContainText('Chapter One');
 });

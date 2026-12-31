@@ -23,7 +23,7 @@ import type {
   SourceFile,
   SyncFiles,
 } from '../types.ts';
-import { MAX_BOOK_BYTES } from '../types.ts';
+import { COVERS_DIR, MAX_BOOK_BYTES, syncPath } from '../types.ts';
 
 // Not yet in TypeScript's DOM library.
 /** Read-write: the app writes its sync files in the folder (ADR-0012), never the books. */
@@ -35,7 +35,7 @@ interface DirectoryHandle {
   values(): AsyncIterable<DirectoryHandle | FileHandle>;
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryHandle>;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<FileHandle>;
-  removeEntry?(name: string): Promise<void>;
+  removeEntry?(name: string, options?: { recursive?: boolean }): Promise<void>;
   queryPermission?(mode: PermissionMode): Promise<PermissionState>;
   requestPermission?(mode: PermissionMode): Promise<PermissionState>;
 }
@@ -43,7 +43,10 @@ interface FileHandle {
   kind: 'file';
   name: string;
   getFile(): Promise<File>;
-  createWritable?(): Promise<{ write(data: string): Promise<void>; close(): Promise<void> }>;
+  createWritable?(): Promise<{
+    write(data: string | Uint8Array): Promise<void>;
+    close(): Promise<void>;
+  }>;
 }
 /** Chromium's FileSystemObserver, not yet in TypeScript's DOM types. */
 interface FileSystemObserverLike {
@@ -66,13 +69,15 @@ const MAX_SYNC_FILE_BYTES = 64 * 1024 * 1024;
 /** A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`. */
 const plainName = (name: string) =>
   name.length > 0 && name.length <= 128 && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(name);
-/** A sync file's path, `<file>.json` or `<folder>/<file>.json`, as its parts. */
-function syncParts(path: string): string[] {
-  const parts = path.split('/');
-  if (parts.length > 2 || !parts.every(plainName) || !parts.at(-1)!.endsWith('.json'))
-    throw new Error(`Not a sync file: ${path}`);
-  return parts;
-}
+const syncParts = syncPath;
+const isSyncPath = (path: string) => {
+  try {
+    syncPath(path);
+    return true;
+  } catch {
+    return false;
+  }
+};
 const notFound = (e: unknown) => e instanceof DOMException && e.name === 'NotFoundError';
 
 const isEpubName = (name: string) => name.length > 5 && name.toLowerCase().endsWith('.epub');
@@ -145,6 +150,31 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     }
   }
 
+  async function syncFile(path: string): Promise<File> {
+    const parts = syncParts(path);
+    let dir = await syncDir(false);
+    if (!dir) throw new Error(`No sync file ${path}`);
+    for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+    const file = await (await dir.getFileHandle(parts.at(-1)!)).getFile();
+    if (file.size > MAX_SYNC_FILE_BYTES) throw new Error(`Sync file too large: ${path}`);
+    return file;
+  }
+
+  async function writeSyncFile(path: string, data: string | Uint8Array) {
+    const parts = syncParts(path);
+    if ((typeof data === 'string' ? data.length : data.byteLength) > MAX_SYNC_FILE_BYTES)
+      throw new Error(`Sync file too large: ${path}`);
+    let dir = (await syncDir(true))!;
+    for (const part of parts.slice(0, -1))
+      dir = await dir.getDirectoryHandle(part, { create: true });
+    const file = await dir.getFileHandle(parts.at(-1)!, { create: true });
+    if (!file.createWritable) throw new Error('This browser cannot write to the folder');
+    // Chromium writes to a hidden swap file and moves it into place on close.
+    const out = await file.createWritable();
+    await out.write(data);
+    await out.close();
+  }
+
   const syncFiles: SyncFiles = {
     async list() {
       const base = await syncDir(false);
@@ -164,26 +194,33 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
       await walk(base, '');
       return files;
     },
-    async read(path) {
-      const parts = syncParts(path);
-      let dir = await syncDir(false);
-      if (!dir) throw new Error(`No sync file ${path}`);
-      for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
-      const file = await (await dir.getFileHandle(parts.at(-1)!)).getFile();
-      if (file.size > MAX_SYNC_FILE_BYTES) throw new Error(`Sync file too large: ${path}`);
-      return file.text();
+    read: async (path) => (await syncFile(path)).text(),
+    readBytes: async (path) => new Uint8Array(await (await syncFile(path)).arrayBuffer()),
+    write: (path, text) => writeSyncFile(path, text),
+    writeBytes: (path, bytes) => writeSyncFile(path, bytes),
+    async listCovers(device) {
+      syncParts(`${device}/library.json`);
+      const base = await syncDir(false);
+      const names: string[] = [];
+      try {
+        const dir = await (await base?.getDirectoryHandle(device))?.getDirectoryHandle(COVERS_DIR);
+        if (dir)
+          for await (const entry of dir.values())
+            if (entry.kind === 'file' && isSyncPath(`${device}/${COVERS_DIR}/${entry.name}`))
+              names.push(entry.name);
+      } catch (e) {
+        if (!notFound(e)) throw e;
+      }
+      return names.sort();
     },
-    async write(path, text) {
-      const parts = syncParts(path);
-      let dir = (await syncDir(true))!;
-      for (const part of parts.slice(0, -1))
-        dir = await dir.getDirectoryHandle(part, { create: true });
-      const file = await dir.getFileHandle(parts.at(-1)!, { create: true });
-      if (!file.createWritable) throw new Error('This browser cannot write to the folder');
-      // Chromium writes to a hidden swap file and moves it into place on close.
-      const out = await file.createWritable();
-      await out.write(text);
-      await out.close();
+    async removeDevice(device) {
+      syncParts(`${device}/library.json`);
+      const base = await syncDir(false);
+      try {
+        await base?.removeEntry?.(device, { recursive: true });
+      } catch (e) {
+        if (!notFound(e)) throw e;
+      }
     },
     async remove(path) {
       const parts = syncParts(path);
@@ -261,6 +298,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
           onProgress?.(listing.files.length);
         } catch (e) {
           if (!rel) throw e;
+          listing.incomplete = true;
           listing.skipped.push({ path: rel, reason: `Could not open the folder: ${message(e)}` });
         }
       }
@@ -278,6 +316,24 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
         handle = await dir.getFileHandle(parts.at(-1)!);
       } else await granted();
       return readFile(await handle.getFile());
+    },
+    async deleteBook(ref) {
+      const parts = checkedRef(ref);
+      const name = parts.at(-1)!;
+      if (parts.some((p) => p.startsWith('.')) || !/\.epub$/i.test(name)) {
+        throw new Error(`Not a book in the library folder: \`${ref}\``);
+      }
+      let dir = await granted();
+      try {
+        for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+        // A file, not a folder named like a book.
+        await dir.getFileHandle(name);
+        if (!dir.removeEntry) throw new Error('This browser can’t delete files in the folder');
+        await dir.removeEntry(name);
+      } catch (e) {
+        if (!notFound(e)) throw e;
+      }
+      handles.delete(ref);
     },
   };
 }
@@ -316,8 +372,39 @@ const NAME_KEY = 'yuga.libraryFolderName';
 
 function inputSource(): LibrarySource {
   let files: Map<string, File> | null = null;
+  /** The picked `.yuga-sync` files, by their path in it. */
+  let synced = new Map<string, File>();
   let skipped: SkippedFile[] = [];
   const savedName = () => localStorage.getItem(NAME_KEY);
+
+  const cantWrite = async () => {
+    throw new Error('This browser can’t save changes to the folder');
+  };
+  const syncFile = (path: string) => {
+    const file = synced.get(syncParts(path).join('/'));
+    if (!file) throw new Error(`No sync file ${path}`);
+    if (file.size > MAX_SYNC_FILE_BYTES) throw new Error(`Sync file too large: ${path}`);
+    return file;
+  };
+  /** Read from the files as picked: a browser that can't write the folder still opens the library. */
+  const syncFiles: SyncFiles = {
+    readOnly: true,
+    list: async () =>
+      [...synced]
+        .filter(([path]) => path.split('/').length <= 2 && path.endsWith('.json'))
+        .map(([path, file]) => ({ path, size: file.size })),
+    read: async (path) => syncFile(path).text(),
+    readBytes: async (path) => new Uint8Array(await syncFile(path).arrayBuffer()),
+    write: cantWrite,
+    writeBytes: cantWrite,
+    remove: cantWrite,
+    removeDevice: cantWrite,
+    listCovers: async (device) =>
+      [...synced.keys()]
+        .filter((path) => path.startsWith(`${device}/${COVERS_DIR}/`))
+        .map((path) => path.split('/')[2]!)
+        .sort(),
+  };
 
   function pick(): Promise<LibraryFolder | null> {
     // Created and clicked synchronously: the picker needs the user's click.
@@ -337,9 +424,20 @@ function inputSource(): LibrarySource {
           // webkitRelativePath is "<folder>/<path inside it>".
           const name = picked[0]?.webkitRelativePath.split('/')[0] || savedName() || 'Folder';
           files = new Map();
+          synced = new Map();
           skipped = [];
           for (const file of picked) {
             const parts = file.webkitRelativePath.split('/').slice(1);
+            if (parts[0] === SYNC_DIR && parts.length > 1) {
+              const path = parts.slice(1).join('/');
+              try {
+                syncParts(path);
+                synced.set(path, file);
+              } catch {
+                // Not a sync file: a write in progress, or another app's.
+              }
+              continue;
+            }
             if (parts.some((p) => p.startsWith('.')) || !isEpubName(parts.at(-1) ?? '')) continue;
             const path = parts.join('/');
             // A folder named *.epub (an unpacked book) shows up as its files.
@@ -363,6 +461,7 @@ function inputSource(): LibrarySource {
 
   return {
     remembersAccess: false,
+    syncFiles,
     // The picked files are a snapshot: there is nothing to watch.
     watch: async () => false,
     async folder() {

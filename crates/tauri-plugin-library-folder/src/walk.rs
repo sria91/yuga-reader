@@ -29,6 +29,7 @@ pub fn list_books(root: &Path, mut on_found: impl FnMut(u32)) -> io::Result<List
             Ok(entries) => entries,
             Err(e) if first => return Err(e),
             Err(e) => {
+                listing.incomplete = true;
                 listing.skipped.push(Skipped {
                     path: rel,
                     reason: format!("Could not open the folder: {e}"),
@@ -125,6 +126,38 @@ pub fn resolve(root: &Path, file_ref: &str) -> Result<PathBuf> {
 
 pub fn read_book(root: &Path, file_ref: &str) -> Result<Vec<u8>> {
     Ok(fs::read(resolve(root, file_ref)?)?)
+}
+
+/// Deletes a book from the folder for good, as asked for removed books. Only
+/// a file the scan could have listed: an `.epub` file, no hidden part on the
+/// way (so never the sync files), not a symlink, inside the folder. A file
+/// already gone counts as deleted.
+pub fn delete_book(root: &Path, file_ref: &str) -> Result<()> {
+    let outside = || Error::OutsideFolder(file_ref.to_string());
+    if !is_epub_name(file_ref) || file_ref.contains(['\\', '\0', ':']) {
+        return Err(outside());
+    }
+    let mut path = root.to_path_buf();
+    for part in file_ref.split('/') {
+        let mut components = Path::new(part).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(c)), None) if !part.starts_with('.') => path.push(c),
+            _ => return Err(outside()),
+        }
+    }
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.file_type().is_file() => return Err(outside()),
+        Ok(_) => {}
+    }
+    // `resolve` checks the parts and that no folder on the way leads out.
+    let real = match resolve(root, file_ref) {
+        Err(Error::TooLarge) => path.canonicalize()?,
+        other => other?,
+    };
+    fs::remove_file(real)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -232,6 +265,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn says_when_a_subfolder_could_not_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a.epub", b"x");
+        put(dir.path(), "Locked/b.epub", b"x");
+        let locked = dir.path().join("Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let listing = list_books(dir.path(), |_| {});
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let listing = listing.unwrap();
+        assert_eq!(paths(&listing), ["a.epub"]);
+        assert!(listing.incomplete);
+        assert_eq!(listing.skipped[0].path, "Locked");
+
+        assert!(!list_books(dir.path(), |_| {}).unwrap().incomplete);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn never_follows_symlinks() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
@@ -283,5 +335,53 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn deletes_only_books_in_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Austen/Emma.epub", b"book");
+        put(root, "notes.txt", b"x");
+        put(root, ".yuga-sync/a/library.json", b"{}");
+        put(root, ".hidden/b.epub", b"x");
+        fs::create_dir_all(root.join("Folder.epub")).unwrap();
+
+        delete_book(root, "Austen/Emma.epub").unwrap();
+        assert!(!root.join("Austen/Emma.epub").exists());
+        assert!(root.join("Austen").is_dir(), "only the file goes");
+        // Already gone: nothing to do.
+        delete_book(root, "Austen/Emma.epub").unwrap();
+
+        for refused in [
+            "notes.txt",
+            ".yuga-sync/a/library.json",
+            ".hidden/b.epub",
+            "Folder.epub",
+            "../outside.epub",
+            "/etc/x.epub",
+            "a\\b.epub",
+        ] {
+            assert!(delete_book(root, refused).is_err(), "{refused}");
+        }
+        assert!(root.join("notes.txt").exists());
+        assert!(root.join(".hidden/b.epub").exists());
+        assert!(root.join("Folder.epub").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_deletes_through_a_symlink() {
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "kept.epub", b"x");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::os::unix::fs::symlink(outside.path().join("kept.epub"), root.join("link.epub"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("away")).unwrap();
+        assert!(delete_book(root, "link.epub").is_err());
+        assert!(delete_book(root, "away/kept.epub").is_err());
+        assert!(outside.path().join("kept.epub").exists());
+        assert!(root.join("link.epub").symlink_metadata().is_ok());
     }
 }

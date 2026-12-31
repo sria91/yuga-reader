@@ -234,7 +234,12 @@ describe('sync between devices', () => {
       theme: 'sepia',
       fontScale: 120,
     });
-    await a.library.saveLibraryView({ sort: 'title', status: 'all', collection: null });
+    await a.library.saveLibraryView({
+      sort: 'title',
+      status: 'all',
+      collection: null,
+      layout: 'grid',
+    });
     const dune = await a.id('dune');
     await a.library.stats.record({
       id: 'session-1',

@@ -13,6 +13,10 @@ serde_json = "1.0.157"
 tauri = { version = "2.13.1", default-features = false }
 thiserror = "2.0.21"
 
+# Binary sync files (cover thumbnails) cross to the native plugins as base64.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+base64 = "0.23.1"
+
 # Registering the Swift plugin needs the wry runtime.
 [target.'cfg(target_os = "ios")'.dependencies]
 tauri = { version = "2.13.1", default-features = false, features = ["wry"] }

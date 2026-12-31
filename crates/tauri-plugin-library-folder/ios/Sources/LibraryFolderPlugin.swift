@@ -10,6 +10,12 @@ private let maxBookBytes: Int64 = 512 * 1024 * 1024
 private let bookmarkKey = "yuga.libraryFolder.bookmark"
 private let nameKey = "yuga.libraryFolder.name"
 private let unpacked = "An unpacked EPUB folder (as Apple Books keeps them); zip it to read it here"
+/// How long a file provider may take to bring a book down before the read
+/// gives up: offline, it may never. The message starts as NOT_DOWNLOADED in
+/// the app's platform/types.ts, so the scan stops waiting on it for the rest.
+private let readTimeout: TimeInterval = 20
+private let notDownloaded =
+  "Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online"
 
 struct ReadArgs: Decodable {
   let ref: String
@@ -30,6 +36,14 @@ struct SyncFileInfo: Encodable {
 }
 struct SyncListing: Encodable { let files: [SyncFileInfo] }
 struct SyncText: Encodable { let text: String }
+/// Binary crosses as base64: plugin calls carry JSON (mobile.rs).
+struct SyncWriteBytesArgs: Decodable {
+  let path: String
+  let data: String
+}
+struct SyncData: Encodable { let data: String }
+struct SyncDeviceArgs: Decodable { let device: String }
+struct CoverNames: Encodable { let names: [String] }
 
 /// A plain name: letters, digits, `-`, `_` and `.`, not starting with `.`.
 private func isPlainName(_ name: String) -> Bool {
@@ -44,12 +58,21 @@ private func syncError(_ message: String) -> NSError {
   NSError(domain: "LibraryFolder", code: 4, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
-/// A sync file's path, `<file>.json` or `<folder>/<file>.json`, as its parts (check_sync_path in lib.rs).
+/// A device's cover thumbnails, `<device>/covers/<file>` (COVERS_DIR in lib.rs).
+private let coversDir = "covers"
+private let coverExtensions = [".jpg", ".png", ".gif", ".webp", ".svg", ".avif"]
+
+/// A sync file's path as its parts, checked as `check_sync_path` in lib.rs does:
+/// `<file>.json`, `<folder>/<file>.json` or `<folder>/covers/<file>.<image>`.
 private func syncParts(_ path: String) throws -> [String] {
   let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-  guard parts.count <= 2, parts.allSatisfy(isPlainName), parts.last!.hasSuffix(".json") else {
-    throw syncError("Not a sync file: \(path)")
+  let ok: Bool
+  switch parts.count {
+  case 1, 2: ok = parts.last!.hasSuffix(".json")
+  case 3: ok = parts[1] == coversDir && coverExtensions.contains { parts[2].hasSuffix($0) }
+  default: ok = false
   }
+  guard ok, parts.allSatisfy(isPlainName) else { throw syncError("Not a sync file: \(path)") }
   return parts
 }
 
@@ -69,6 +92,8 @@ struct Skipped: Encodable {
 struct Listing: Encodable {
   var files: [SourceFile] = []
   var skipped: [Skipped] = []
+  /// Some folder couldn't be listed: books not listed may still be there.
+  var incomplete = false
 }
 struct CopiedTo: Encodable { let path: String }
 
@@ -82,6 +107,9 @@ private func isEpubName(_ name: String) -> Bool {
 class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
   private var pendingPick: Invoke?
   private let queue = DispatchQueue(label: "dev.yuga.library-folder")
+  /// Books are copied apart from the listing and sync files, a few at once (the
+  /// scan asks for three): a file provider brings them down faster that way.
+  private let readQueue = DispatchQueue(label: "dev.yuga.library-folder.read", attributes: .concurrent)
   private let defaults = UserDefaults.standard
   private let openDir = FileManager.default.temporaryDirectory.appendingPathComponent("open")
 
@@ -190,11 +218,19 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     let rootPath = root.resolvingSymlinksInPath().pathComponents
     var listing = Listing()
     var failed: Error?
+    var unlisted: [Skipped] = []
     guard
       let walker = FileManager.default.enumerator(
         at: root, includingPropertiesForKeys: keys, options: [],
         errorHandler: { url, error in
-          if url == root { failed = error }
+          if url == root {
+            failed = error
+          } else {
+            let path = Array(url.resolvingSymlinksInPath().pathComponents.dropFirst(rootPath.count))
+              .joined(separator: "/")
+            unlisted.append(
+              Skipped(path: path, reason: "Could not open the folder: \(error.localizedDescription)"))
+          }
           return true
         })
     else { throw CocoaError(.fileReadUnknown) }
@@ -239,6 +275,10 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
       listing.files.append(SourceFile(ref: path, path: path, size: size, modifiedMs: modified))
     }
     if let failed { throw failed }
+    if !unlisted.isEmpty {
+      listing.incomplete = true
+      listing.skipped.append(contentsOf: unlisted)
+    }
     return listing
   }
 
@@ -246,7 +286,7 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
   @objc public func read(_ invoke: Invoke) {
     let args: ReadArgs
     do { args = try invoke.parseArgs(ReadArgs.self) } catch { return invoke.reject(error.localizedDescription) }
-    queue.async {
+    readQueue.async {
       do {
         let out = try self.withRoot { root in try self.copyBook(root: root, ref: args.ref) }
         invoke.resolve(CopiedTo(path: out.path))
@@ -268,8 +308,15 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     // Resolved paths: a symlink in the folder that points out of it is refused too.
     let rootPath = root.resolvingSymlinksInPath().path + "/"
     guard file.resolvingSymlinksInPath().path.hasPrefix(rootPath) else { throw outside }
-    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    let values = try file.resourceValues(forKeys: [
+      .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey,
+    ])
     guard values.isRegularFile == true else { throw outside }
+    if values.ubiquitousItemDownloadingStatus == .notDownloaded {
+      try? FileManager.default.startDownloadingUbiquitousItem(at: file)
+      throw NSError(
+        domain: "LibraryFolder", code: 4, userInfo: [NSLocalizedDescriptionKey: notDownloaded])
+    }
     if Int64(values.fileSize ?? 0) > maxBookBytes {
       throw NSError(
         domain: "LibraryFolder", code: 3,
@@ -278,16 +325,41 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
 
     try FileManager.default.createDirectory(at: openDir, withIntermediateDirectories: true)
     let out = openDir.appendingPathComponent("\(UUID().uuidString).epub")
-    // Coordinated: a file provider (iCloud Drive) may need to bring the file down first.
+    // Coordinated: a file provider (iCloud Drive) may need to bring the file down
+    // first; one that hasn't within readTimeout (offline, say) is given up on.
     var coordinationError: NSError?
     var copyError: Error?
-    NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) {
+    let coordinator = NSFileCoordinator()
+    let lock = NSLock()
+    var started = false
+    var timedOut = false
+    DispatchQueue.global().asyncAfter(deadline: .now() + readTimeout) {
+      lock.lock()
+      defer { lock.unlock() }
+      if !started {
+        timedOut = true
+        coordinator.cancel()
+      }
+    }
+    coordinator.coordinate(readingItemAt: file, options: [], error: &coordinationError) {
       readable in
+      lock.lock()
+      let go = !timedOut
+      started = go
+      lock.unlock()
+      guard go else { return }
       do { try FileManager.default.copyItem(at: readable, to: out) } catch { copyError = error }
     }
-    if let error = coordinationError ?? copyError {
+    lock.lock()
+    let gaveUp = timedOut
+    lock.unlock()
+    if gaveUp || coordinationError != nil || copyError != nil {
       try? FileManager.default.removeItem(at: out)
-      throw error
+      if gaveUp {
+        throw NSError(
+          domain: "LibraryFolder", code: 4, userInfo: [NSLocalizedDescriptionKey: notDownloaded])
+      }
+      throw (coordinationError ?? copyError)!
     }
     return out
   }
@@ -377,31 +449,47 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     }
   }
 
+  /// A sync file's bytes, read coordinated: a file provider (iCloud Drive) may need to bring it down first.
+  private func readSyncData(_ base: URL, _ path: String) throws -> Data {
+    let file = try syncFile(base, path)
+    var coordinationError: NSError?
+    var result: Result<Data, Error> = .failure(syncError("No sync file \(path)"))
+    NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) { at in
+      result = Result {
+        let values = try at.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+          throw syncError("No sync file \(path)")
+        }
+        if (values.fileSize ?? 0) > maxSyncFileBytes { throw syncError("Sync file too large: \(path)") }
+        // Read at most the limit, whatever size the provider reported.
+        let handle = try FileHandle(forReadingFrom: at)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maxSyncFileBytes + 1) ?? Data()
+        if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(path)") }
+        return data
+      }
+    }
+    if let coordinationError { throw coordinationError }
+    return try result.get()
+  }
+
+  /// Writes the file whole: atomically, so other devices never see part of it.
+  private func writeSyncData(_ base: URL, _ path: String, _ data: Data) throws {
+    let file = try syncFile(base, path)
+    if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(path)") }
+    try FileManager.default.createDirectory(
+      at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try refuseLink(base)
+    try coordinated(writing: file, options: .forReplacing) { at in
+      try data.write(to: at, options: .atomic)
+    }
+  }
+
   @objc public func syncRead(_ invoke: Invoke) {
     let args: SyncPathArgs
     do { args = try invoke.parseArgs(SyncPathArgs.self) } catch { return invoke.reject(error.localizedDescription) }
     withSyncDir(invoke) { base -> SyncText in
-      let file = try self.syncFile(base, args.path)
-      var coordinationError: NSError?
-      var result: Result<Data, Error> = .failure(syncError("No sync file \(args.path)"))
-      // Coordinated: a file provider (iCloud Drive) may need to bring the file down first.
-      NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) { at in
-        result = Result {
-          let values = try at.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-          guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw syncError("No sync file \(args.path)")
-          }
-          if (values.fileSize ?? 0) > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
-          // Read at most the limit, whatever size the provider reported.
-          let handle = try FileHandle(forReadingFrom: at)
-          defer { try? handle.close() }
-          let data = try handle.read(upToCount: maxSyncFileBytes + 1) ?? Data()
-          if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
-          return data
-        }
-      }
-      if let coordinationError { throw coordinationError }
-      let data = try result.get()
+      let data = try self.readSyncData(base, args.path)
       // Strict: a file with broken text is left unread, like one still downloading.
       guard let text = String(data: data, encoding: .utf8) else {
         throw syncError("Sync file is not text yet: \(args.path)")
@@ -410,19 +498,63 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     }
   }
 
-  /// Writes the file whole: atomically, so other devices never see part of it.
+  @objc public func syncReadBytes(_ invoke: Invoke) {
+    let args: SyncPathArgs
+    do { args = try invoke.parseArgs(SyncPathArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> SyncData in
+      SyncData(data: try self.readSyncData(base, args.path).base64EncodedString())
+    }
+  }
+
   @objc public func syncWrite(_ invoke: Invoke) {
     let args: SyncWriteArgs
     do { args = try invoke.parseArgs(SyncWriteArgs.self) } catch { return invoke.reject(error.localizedDescription) }
     withSyncDir(invoke) { base -> [String: String] in
-      let file = try self.syncFile(base, args.path)
-      let data = Data(args.text.utf8)
-      if data.count > maxSyncFileBytes { throw syncError("Sync file too large: \(args.path)") }
-      try FileManager.default.createDirectory(
-        at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try self.refuseLink(base)
-      try self.coordinated(writing: file, options: .forReplacing) { at in
-        try data.write(to: at, options: .atomic)
+      try self.writeSyncData(base, args.path, Data(args.text.utf8))
+      return [:]
+    }
+  }
+
+  @objc public func syncWriteBytes(_ invoke: Invoke) {
+    let args: SyncWriteBytesArgs
+    do { args = try invoke.parseArgs(SyncWriteBytesArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> [String: String] in
+      guard let data = Data(base64Encoded: args.data) else { throw syncError("Not base64: \(args.path)") }
+      try self.writeSyncData(base, args.path, data)
+      return [:]
+    }
+  }
+
+  /// The names of a device's cover thumbnails; none if it has no covers folder.
+  @objc public func syncListCovers(_ invoke: Invoke) {
+    let args: SyncDeviceArgs
+    do { args = try invoke.parseArgs(SyncDeviceArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> CoverNames in
+      guard isPlainName(args.device) else { throw syncError("Not a device: \(args.device)") }
+      let device = base.appendingPathComponent(args.device, isDirectory: true)
+      try self.refuseLink(device)
+      let dir = device.appendingPathComponent(coversDir, isDirectory: true)
+      try self.refuseLink(dir)
+      let urls = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+      let names = urls.map(\.lastPathComponent)
+        .filter { (try? syncParts("\(args.device)/\(coversDir)/\($0)")) != nil }
+      return CoverNames(names: names.sorted())
+    }
+  }
+
+  /// Removes a device's whole folder in `.yuga-sync`; one already gone is fine.
+  @objc public func syncRemoveDevice(_ invoke: Invoke) {
+    let args: SyncDeviceArgs
+    do { args = try invoke.parseArgs(SyncDeviceArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    withSyncDir(invoke) { base -> [String: String] in
+      guard isPlainName(args.device) else { throw syncError("Not a device: \(args.device)") }
+      let dir = base.appendingPathComponent(args.device, isDirectory: true)
+      try self.refuseLink(dir)
+      guard FileManager.default.fileExists(atPath: dir.path) else { return [:] }
+      try self.coordinated(writing: dir, options: .forDeleting) { at in
+        do {
+          try FileManager.default.removeItem(at: at)
+        } catch CocoaError.fileNoSuchFile {}
       }
       return [:]
     }
@@ -441,6 +573,47 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
         } catch CocoaError.fileNoSuchFile {}
       }
       return [:]
+    }
+  }
+
+  /// Deletes a book from the folder for good (a removed book the user asked
+  /// to delete): only an EPUB file the scan could list, inside the folder,
+  /// never a symlink, a folder or a sync file. A file already gone counts as deleted.
+  @objc public func deleteBook(_ invoke: Invoke) {
+    let args: ReadArgs
+    do { args = try invoke.parseArgs(ReadArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    readQueue.async {
+      do {
+        try self.withRoot { root in try self.deleteBook(root: root, ref: args.ref) }
+        invoke.resolve()
+      } catch {
+        invoke.reject(error.localizedDescription)
+      }
+    }
+  }
+
+  private func deleteBook(root: URL, ref: String) throws {
+    let outside = NSError(
+      domain: "LibraryFolder", code: 2,
+      userInfo: [NSLocalizedDescriptionKey: "Not a book in the library folder: `\(ref)`"])
+    let parts = ref.split(separator: "/", omittingEmptySubsequences: false)
+    if ref.isEmpty || !ref.lowercased().hasSuffix(".epub")
+      || parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") })
+    {
+      throw outside
+    }
+    let file = parts.reduce(root) { $0.appendingPathComponent(String($1)) }
+    // The folders on the way resolved: one that is a symlink out of the folder is refused.
+    let rootPath = root.resolvingSymlinksInPath().path + "/"
+    let parent = file.deletingLastPathComponent().resolvingSymlinksInPath().path + "/"
+    guard parent.hasPrefix(rootPath) else { throw outside }
+    guard (try? file.checkResourceIsReachable()) == true else { return }
+    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    guard values.isRegularFile == true, values.isSymbolicLink != true else { throw outside }
+    try coordinated(writing: file, options: .forDeleting) { at in
+      do {
+        try FileManager.default.removeItem(at: at)
+      } catch CocoaError.fileNoSuchFile {}
     }
   }
 }

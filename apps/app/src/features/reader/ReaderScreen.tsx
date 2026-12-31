@@ -29,6 +29,7 @@ import { SettingsPanel } from './SettingsPanel.tsx';
 import { TocPanel } from './TocPanel.tsx';
 import { createReadingTimer, type ReadingTimer } from './readingTimer.ts';
 import { useReadAloud } from './useReadAloud.ts';
+import { useBack } from '../../components/useBack.ts';
 
 const SAVE_DELAY_MS = 500;
 /** How often the reading time is saved while reading, so a crash loses little. */
@@ -63,6 +64,7 @@ function onPage(bookmark: Annotation, page: RelocateEvent['cfi']): boolean {
 }
 
 export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () => void }) {
+  useBack(onClose, 'screen');
   const library = useLibrary();
   const platform = usePlatform();
   const container = useRef<HTMLDivElement>(null);

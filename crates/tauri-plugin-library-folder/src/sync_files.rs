@@ -3,8 +3,9 @@
 //! Dropbox, Google Drive, iCloud Drive). See docs/adr/0012-sync.md.
 //!
 //! The only place the app writes in the library folder. Paths are relative to
-//! `.yuga-sync`, at most `<folder>/<file>.json`, with plain names: nothing can
-//! reach the books. Each device writes only files of its own, whole: to a
+//! `.yuga-sync`, with plain names: `<folder>/<file>.json`, or a cover thumbnail
+//! `<folder>/covers/<file>.jpg` (see `check_sync_path`). Nothing can reach the
+//! books. Each device writes only files of its own, whole: to a
 //! hidden name first, then renamed, so other devices never see half a file.
 
 use std::fs::{self, OpenOptions};
@@ -13,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::{COVERS_DIR, check_device, check_sync_path, plain_name as plain};
 use crate::{Error, Result};
 pub use crate::{MAX_SYNC_FILE_BYTES, SYNC_DIR};
-use crate::{check_sync_path, plain_name as plain};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncEntry {
@@ -24,7 +25,7 @@ pub struct SyncEntry {
     pub size: u64,
 }
 
-/// `.yuga-sync/<path>`, if `path` is a sync file's: `<file>.json` or `<folder>/<file>.json`.
+/// `.yuga-sync/<path>`, if `path` is a sync file's.
 pub fn resolve(root: &Path, path: &str) -> Result<PathBuf> {
     check_sync_path(path)?;
     let mut full = root.join(SYNC_DIR);
@@ -55,6 +56,7 @@ fn check_no_links(root: &Path, path: &Path) -> Result<()> {
 }
 
 /// Every sync file, two levels deep at most; none if there is no `.yuga-sync` yet.
+/// Cover thumbnails are not listed: they are read by name.
 pub fn list(root: &Path) -> Result<Vec<SyncEntry>> {
     let base = root.join(SYNC_DIR);
     check_no_links(root, &base)?;
@@ -139,6 +141,36 @@ pub fn write(root: &Path, path: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The names of a device's cover thumbnails; none if it has no covers folder.
+pub fn list_covers(root: &Path, device: &str) -> Result<Vec<String>> {
+    check_device(device)?;
+    let dir = root.join(SYNC_DIR).join(device).join(COVERS_DIR);
+    check_no_links(root, &dir)?;
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|k| k.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| check_sync_path(&format!("{device}/{COVERS_DIR}/{name}")).is_ok())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Removes a device's whole folder; one already gone is fine. Never follows a link.
+pub fn remove_device(root: &Path, device: &str) -> Result<()> {
+    check_device(device)?;
+    let dir = root.join(SYNC_DIR).join(device);
+    check_no_links(root, &dir)?;
+    // remove_dir_all removes links inside it, never what they point to.
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Removes a sync file; one already gone is fine.
 pub fn remove(root: &Path, path: &str) -> Result<()> {
     let full = resolve(root, path)?;
@@ -203,6 +235,64 @@ mod tests {
             assert!(remove(root, bad).is_err(), "removed {bad}");
         }
         assert_eq!(fs::read(root.join("Emma.epub")).unwrap(), b"book");
+    }
+
+    #[test]
+    fn keeps_a_devices_library_and_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "dev1/library.json", b"{}").unwrap();
+        let cover = [0xff, 0xd8, 0xff, 0x00, 0x80];
+        write(root, "dev1/covers/abc-1.jpg", &cover).unwrap();
+        write(root, "dev1/covers/abc-2.webp", b"w").unwrap();
+        assert_eq!(read(root, "dev1/covers/abc-1.jpg").unwrap(), cover);
+        assert!(root.join(".yuga-sync/dev1/covers/abc-1.jpg").is_file());
+        // Covers are read by name: listings stay small.
+        assert_eq!(
+            list(root)
+                .unwrap()
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            ["dev1/library.json"]
+        );
+        remove(root, "dev1/covers/abc-1.jpg").unwrap();
+        assert!(read(root, "dev1/covers/abc-1.jpg").is_err());
+        for bad in [
+            "dev1/covers/abc.json",
+            "dev1/covers/abc.exe",
+            "dev1/thumbs/abc.jpg",
+            "covers/abc.jpg",
+            "dev1/covers/.abc.jpg",
+            "dev1/covers/x/abc.jpg",
+            "dev1/covers/../library.jpg",
+            "a/b/c/d.jpg",
+        ] {
+            assert!(write(root, bad, b"x").is_err(), "wrote {bad}");
+        }
+    }
+
+    #[test]
+    fn lists_covers_and_forgets_a_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(list_covers(root, "dev1").unwrap(), Vec::<String>::new());
+        write(root, "dev1/covers/b.jpg", b"b").unwrap();
+        write(root, "dev1/covers/a.png", b"a").unwrap();
+        write(root, "dev1/00000001-00000001.json", b"[]").unwrap();
+        write(root, "dev2/library.json", b"{}").unwrap();
+        fs::write(root.join(".yuga-sync/dev1/covers/.a.png.partial"), b"").unwrap();
+        assert_eq!(list_covers(root, "dev1").unwrap(), ["a.png", "b.jpg"]);
+
+        remove_device(root, "dev1").unwrap();
+        remove_device(root, "dev1").unwrap();
+        assert!(!root.join(".yuga-sync/dev1").exists());
+        assert_eq!(list(root).unwrap().len(), 1);
+        for bad in ["", "..", ".", "a/b", "../x", ".hidden"] {
+            assert!(remove_device(root, bad).is_err(), "removed {bad}");
+            assert!(list_covers(root, bad).is_err(), "listed {bad}");
+        }
+        assert!(root.join(".yuga-sync").is_dir());
     }
 
     #[test]

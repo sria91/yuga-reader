@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginApi, PluginHandle};
@@ -12,7 +14,7 @@ use tauri::{AppHandle, Runtime};
 
 use crate::{
     Access, CalibreBook, Error, Folder, Listing, MAX_BOOK_BYTES, MAX_SYNC_FILE_BYTES, Result,
-    check_sync_path,
+    check_device, check_sync_path,
 };
 
 // The Swift entry point, declared as an `extern` fn: the reason this module
@@ -75,6 +77,28 @@ struct SyncText {
     text: String,
 }
 
+/// Binary crosses as base64: plugin calls carry JSON.
+#[derive(Serialize)]
+struct SyncWriteData<'a> {
+    path: &'a str,
+    data: String,
+}
+
+#[derive(Serialize)]
+struct SyncDevice<'a> {
+    device: &'a str,
+}
+
+#[derive(Deserialize)]
+struct CoverNames {
+    names: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SyncData {
+    data: String,
+}
+
 impl<R: Runtime> LibraryFolder<R> {
     fn call<T: DeserializeOwned>(&self, command: &str, args: impl Serialize) -> Result<T> {
         self.0
@@ -132,6 +156,40 @@ impl<R: Runtime> LibraryFolder<R> {
         Ok(())
     }
 
+    pub fn sync_read_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        check_sync_path(path)?;
+        let read: SyncData = self.call("syncReadBytes", SyncPath { path })?;
+        let bytes = BASE64
+            .decode(read.data)
+            .map_err(|e| Error::Platform(format!("Sync file {path} came back garbled: {e}")))?;
+        if bytes.len() as u64 > MAX_SYNC_FILE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(bytes)
+    }
+
+    pub fn sync_write_bytes(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        check_sync_path(path)?;
+        if bytes.len() as u64 > MAX_SYNC_FILE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        let data = BASE64.encode(bytes);
+        self.call::<serde::de::IgnoredAny>("syncWriteBytes", SyncWriteData { path, data })?;
+        Ok(())
+    }
+
+    pub fn sync_list_covers(&self, device: &str) -> Result<Vec<String>> {
+        check_device(device)?;
+        let listed: CoverNames = self.call("syncListCovers", SyncDevice { device })?;
+        Ok(listed.names)
+    }
+
+    pub fn sync_remove_device(&self, device: &str) -> Result<()> {
+        check_device(device)?;
+        self.call::<serde::de::IgnoredAny>("syncRemoveDevice", SyncDevice { device })?;
+        Ok(())
+    }
+
     pub fn sync_remove(&self, path: &str) -> Result<()> {
         check_sync_path(path)?;
         self.call::<serde::de::IgnoredAny>("syncRemove", SyncPath { path })?;
@@ -145,6 +203,11 @@ impl<R: Runtime> LibraryFolder<R> {
 
     pub fn calibre_books(&self) -> Result<Vec<CalibreBook>> {
         Ok(Vec::new())
+    }
+
+    pub fn delete_book(&self, file_ref: &str) -> Result<()> {
+        self.call::<serde::de::IgnoredAny>("deleteBook", ReadArgs { file_ref })?;
+        Ok(())
     }
 
     pub fn read(&self, file_ref: &str) -> Result<Vec<u8>> {

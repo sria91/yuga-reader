@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useBack } from './useBack.ts';
 
 export interface MenuItem {
   label: string;
@@ -39,6 +40,7 @@ export function Menu({
     setOpen(false);
     if (refocus) button.current?.focus();
   };
+  useBack(open ? () => close(false) : null);
 
   useEffect(() => {
     if (!open) return;

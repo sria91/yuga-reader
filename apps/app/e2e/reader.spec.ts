@@ -64,8 +64,10 @@ test('opens a book, pages forward, and reopens at the same place', async ({ page
   await expect(page.getByRole('progressbar')).toBeVisible();
 
   // Survives a full reload: the position comes from the database.
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  await folder.regainAccess();
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
   await bookFrameWith(page, 'chapter two');
   await expect(footer(page)).toContainText('Chapter Two');
@@ -241,10 +243,11 @@ test('reading settings apply to the book and persist', async ({ page }, testInfo
   const axe = await new AxeBuilder({ page }).include('[data-theme]').analyze();
   expect(axe.violations).toEqual([]);
 
-  // Wait for the debounced save, then check a fresh load.
-  await page.waitForTimeout(800);
+  // Check a fresh load.
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  await folder.regainAccess();
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
   frame = await bookFrameWith(page, 'chapter one');
   await expect.poll(background).toBe('rgb(28, 25, 23)');
@@ -312,8 +315,10 @@ test('highlights selected text, which stays drawn at its text after a reload', a
   await expect(panel.getByRole('button', { name: /^Paragraph 1 of chapter one/ })).toBeVisible();
   await page.keyboard.press('Escape');
 
+  await folder.save();
+  // Firefox and WebKit can't save to the folder: a reload starts over (see the read-only test).
+  if (!folder.remembersAccess) return;
   await page.reload();
-  await folder.regainAccess();
   await page.getByRole('button', { name: /The Synthetic Voyage/ }).click();
   highlight = await layered();
   await highlight.getByRole('button', { name: 'Delete' }).click();

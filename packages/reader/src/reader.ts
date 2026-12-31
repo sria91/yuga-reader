@@ -31,6 +31,7 @@ import { isSanitizedType, sanitizeDocument } from './sanitize.ts';
 import { SEARCH_COLOUR, sanitizedDocumentLoader, type SearchUpdate } from './search.ts';
 import { parseSsml, SPEECH_COLOUR, type SpeechBlock } from './speech.ts';
 import { readerCss, rendererAttributes, THEMES } from './styles.ts';
+import { withoutTrailingBytes } from './zipTail.ts';
 
 type Handlers = { [K in keyof ReaderEvents]: Set<ReaderEvents[K]> };
 
@@ -319,7 +320,7 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
   return {
     async open(book, options) {
       if (opened) throw new Error('This reader already has a book open');
-      const bytes = book instanceof Uint8Array ? book.slice() : book;
+      const bytes = book instanceof Uint8Array ? withoutTrailingBytes(book).slice() : book;
       const file = new File([bytes], 'book.epub', { type: 'application/epub+zip' });
       await view.open(file);
       opened = true;

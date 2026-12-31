@@ -1,6 +1,6 @@
 # ADR-0005: Removing and archiving books never touches their files
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by ADR-0014 (deleting removed books from the disk)
 - **Date:** 2026-12-23
 
 ## Context

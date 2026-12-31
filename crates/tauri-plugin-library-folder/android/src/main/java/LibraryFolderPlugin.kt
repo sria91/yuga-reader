@@ -3,7 +3,11 @@ package dev.yuga.libraryfolder
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import androidx.activity.result.ActivityResult
@@ -19,6 +23,10 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /** Larger files are skipped rather than read into memory (MAX_BOOK_BYTES in lib.rs). */
 private const val MAX_BOOK_BYTES = 512L * 1024 * 1024
@@ -30,9 +38,25 @@ private const val SYNC_MIME = "application/octet-stream"
 private val PLAIN_NAME = Regex("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
 private const val NEEDS_WRITE =
   "To sync on this device, choose the library folder again (Change folder) and allow Yuga to change it."
+private const val NEEDS_WRITE_TO_DELETE =
+  "To delete books on this device, choose the library folder again (Change folder) and allow Yuga to change it."
 private const val PREFS = "yuga.library-folder"
 private const val TREE = "tree"
 private const val NAME = "name"
+/**
+ * How long a cloud drive may take to start sending a book, or go quiet in the
+ * middle of one, before the read gives up: offline, it may never answer. The
+ * message starts as NOT_DOWNLOADED in the app's platform/types.ts, so the
+ * scan stops waiting on the drive for the rest.
+ */
+private const val READ_STALL_MS = 20_000L
+private const val NOT_DOWNLOADED =
+  "Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online"
+/** How long a folder's listing may take, and how long to wait for one the provider is still loading. */
+private const val LIST_TIMEOUT_MS = 20_000L
+private const val LIST_LOADING_MS = 10_000L
+/** Books read at once: a cloud drive sends files faster several at a time (READ_AHEAD in library.ts). */
+private const val READERS = 3
 
 @InvokeArg
 class ReadArgs {
@@ -50,14 +74,36 @@ class SyncWriteArgs {
   lateinit var text: String
 }
 
+@InvokeArg
+class SyncDeviceArgs {
+  lateinit var device: String
+}
+
+@InvokeArg
+class SyncWriteBytesArgs {
+  lateinit var path: String
+  /** Base64. */
+  lateinit var data: String
+}
+
 /** A sync file's path, `<file>.json` or `<folder>/<file>.json`, as its parts (check_sync_path in lib.rs). */
+/** A device's cover thumbnails, `<device>/covers/<file>` (COVERS_DIR in lib.rs). */
+private const val COVERS_DIR = "covers"
+private val COVER_EXTENSIONS = listOf(".jpg", ".png", ".gif", ".webp", ".svg", ".avif")
+
+/** A sync file's path as its parts, checked as `check_sync_path` in lib.rs does. */
 private fun syncParts(path: String): List<String> {
   val parts = path.split("/")
-  require(parts.size <= 2 && parts.all { PLAIN_NAME.matches(it) } && parts.last().endsWith(".json")) {
-    "Not a sync file: $path"
+  val ok = when (parts.size) {
+    1, 2 -> parts.last().endsWith(".json")
+    3 -> parts[1] == COVERS_DIR && COVER_EXTENSIONS.any { parts[2].endsWith(it) }
+    else -> false
   }
+  require(ok && parts.all { PLAIN_NAME.matches(it) }) { "Not a sync file: $path" }
   return parts
 }
+
+private fun isCovers(parts: List<String>) = parts.size == 3
 
 /**
  * The library folder through the Storage Access Framework: a tree URI the
@@ -69,8 +115,13 @@ private fun syncParts(path: String): List<String> {
 class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   private val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
   private val resolver = activity.contentResolver
-  // Listing and copying can take a while: never on the main thread, one at a time.
+  // Listing and sync files can take a while: never on the main thread, one at a time.
   private val worker = Executors.newSingleThreadExecutor()
+  // Books are copied on their own threads, a few at once, so a slow download
+  // holds up neither the other books nor syncing.
+  private val readers = Executors.newFixedThreadPool(READERS)
+  // Gives up on reads and listings that stall (a cloud drive offline).
+  private val watchdog = Executors.newSingleThreadScheduledExecutor()
   private val openDir = File(activity.cacheDir, "open").also { dir ->
     // Copies Rust did not get to delete (a crash mid-read).
     worker.execute { dir.listFiles()?.forEach { it.delete() } }
@@ -183,17 +234,23 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     // Breadth-first over (document id, path relative to the folder).
     val pending = ArrayDeque(listOf(DocumentsContract.getTreeDocumentId(tree) to ""))
     var first = true
+    var incomplete = false
     while (pending.isNotEmpty()) {
       val (dirId, rel) = pending.removeFirst()
       val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId)
-      val cursor = try {
-        resolver.query(children, columns, null, null, null)
+      val (cursor, loaded) = try {
+        listChildren(children, columns)
       } catch (e: Exception) {
         if (first) throw e
+        incomplete = true
         skipped.put(skip(rel, "Could not open the folder: ${e.message}"))
         continue
       }
       first = false
+      if (!loaded) {
+        incomplete = true
+        skipped.put(skip(rel, "The cloud drive hasn’t listed all of this folder yet; rescan when it’s online"))
+      }
       cursor?.use {
         while (it.moveToNext()) {
           val id = it.getString(0) ?: continue
@@ -221,52 +278,103 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
     }
-    return JSObject().put("files", files).put("skipped", skipped)
+    return JSObject().put("files", files).put("skipped", skipped).put("incomplete", incomplete)
+  }
+
+  /**
+   * A folder's children, and whether the provider had all of them: a cloud
+   * drive may answer with what it has cached while it fetches the rest
+   * (EXTRA_LOADING), and is asked again for a while; offline, it may not
+   * answer at all, and is given up on after LIST_TIMEOUT_MS.
+   */
+  private fun listChildren(children: Uri, columns: Array<String>): Pair<Cursor?, Boolean> {
+    val until = SystemClock.elapsedRealtime() + LIST_LOADING_MS
+    while (true) {
+      val cancel = CancellationSignal()
+      val timer = watchdog.schedule({ cancel.cancel() }, LIST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      val cursor = try {
+        resolver.query(children, columns, null, null, null, cancel)
+      } catch (e: android.os.OperationCanceledException) {
+        throw IllegalStateException("The cloud drive didn’t answer; it may be offline")
+      } finally {
+        timer.cancel(false)
+      }
+      val loading = cursor?.extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true
+      if (!loading) return cursor to true
+      if (SystemClock.elapsedRealtime() >= until) return cursor to false
+      cursor?.close()
+      Thread.sleep(500)
+    }
   }
 
   private fun skip(path: String, reason: String) = JSObject().put("path", path).put("reason", reason)
 
-  /** Copies the book into the app's cache; Rust reads that file and deletes it. */
+  /**
+   * Copies the book into the app's cache; Rust reads that file and deletes it.
+   * A cloud drive that stops sending it for READ_STALL_MS (offline, say) is
+   * given up on, with NOT_DOWNLOADED.
+   */
   @Command
   fun read(invoke: Invoke) {
     val tree = tree() ?: return invoke.reject("No library folder is chosen")
     val args = invoke.parseArgs(ReadArgs::class.java)
-    worker.execute {
+    readers.execute {
       val out = File(openDir.apply { mkdirs() }, "${UUID.randomUUID()}.epub")
+      val cancel = CancellationSignal()
+      val file = AtomicReference<ParcelFileDescriptor?>(null)
+      val lastProgress = AtomicLong(SystemClock.elapsedRealtime())
+      val stalled = AtomicBoolean(false)
+      val check = watchdog.scheduleWithFixedDelay({
+        if (SystemClock.elapsedRealtime() - lastProgress.get() >= READ_STALL_MS && !stalled.getAndSet(true)) {
+          cancel.cancel()
+          // Unblocks a read waiting on the drive.
+          try { file.get()?.close() } catch (_: Exception) {}
+        }
+      }, 1, 1, TimeUnit.SECONDS)
       try {
         val doc = DocumentsContract.buildDocumentUriUsingTree(tree, args.ref)
-        val input = resolver.openInputStream(doc) ?: throw IllegalStateException("The file could not be opened")
-        input.use { src ->
+        val opened = resolver.openFileDescriptor(doc, "r", cancel)
+          ?: throw IllegalStateException("The file could not be opened")
+        file.set(opened)
+        lastProgress.set(SystemClock.elapsedRealtime())
+        ParcelFileDescriptor.AutoCloseInputStream(opened).use { src ->
           out.outputStream().use { dst ->
             val buffer = ByteArray(64 * 1024)
             var total = 0L
             while (true) {
               val n = src.read(buffer)
               if (n < 0) break
+              lastProgress.set(SystemClock.elapsedRealtime())
               total += n
               if (total > MAX_BOOK_BYTES) throw IllegalStateException("The file is larger than 512 MiB")
               dst.write(buffer, 0, n)
             }
           }
         }
+        if (stalled.get()) throw IllegalStateException(NOT_DOWNLOADED)
         invoke.resolve(JSObject().put("path", out.absolutePath))
       } catch (e: Exception) {
         out.delete()
-        invoke.reject(e.message ?: "The file could not be read")
+        invoke.reject(if (stalled.get()) NOT_DOWNLOADED else e.message ?: "The file could not be read")
+      } finally {
+        check.cancel(false)
       }
     }
   }
 
   // --- Sync files ---------------------------------------------------------------
 
-  /** Runs `body` on the worker with the folder, which must be writable. */
-  private fun withSyncTree(invoke: Invoke, body: (Uri) -> Unit) {
+  /** Runs `body` on the worker with the folder, which must be writable for `write`. */
+  private fun withSyncTree(invoke: Invoke, write: Boolean = true, body: (Uri) -> Unit) {
     val tree = tree() ?: return invoke.reject("No library folder is chosen")
-    if (!canWrite(tree)) return invoke.reject(NEEDS_WRITE)
+    if (write && !canWrite(tree)) return invoke.reject(NEEDS_WRITE)
     worker.execute {
       try {
         body(tree)
       } catch (e: Exception) {
+        // A covers folder moved or emptied elsewhere: found afresh next time.
+        coverFolders.clear()
+        coverListings.clear()
         invoke.reject(e.message ?: "The sync files could not be used")
       }
     }
@@ -297,6 +405,20 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     return found
   }
 
+  /**
+   * The covers folders' listings, by tree and folder: only this device writes its covers, and
+   * listing thousands of them for every cover read would be slow.
+   */
+  private val coverListings = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, Child>>()
+
+  /** The documents in the folder holding a sync file, cached for covers folders. */
+  private fun filesIn(tree: Uri, dirId: String, parts: List<String>): MutableMap<String, Child> {
+    if (!isCovers(parts)) return children(tree, dirId).toMutableMap()
+    return coverListings.getOrPut("$tree\n$dirId") {
+      java.util.Collections.synchronizedMap(children(tree, dirId).toMutableMap())
+    }
+  }
+
   /** Deletes a document; a provider that says no is an error, not a success. */
   private fun delete(doc: Uri) {
     if (!DocumentsContract.deleteDocument(resolver, doc)) throw IllegalStateException("Could not remove a sync file")
@@ -314,6 +436,18 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
 
   /** The folder a sync file is in (`.yuga-sync`, or a device's folder in it); null if there is none. */
   private fun syncFolder(tree: Uri, parts: List<String>, create: Boolean): String? {
+    if (isCovers(parts)) {
+      val key = "$tree\n${parts[0]}"
+      coverFolders[key]?.let { return it }
+      return findSyncFolder(tree, parts, create)?.also { coverFolders[key] = it }
+    }
+    return findSyncFolder(tree, parts, create)
+  }
+
+  /** Covers folders' ids, by tree and device: found once, as their listings are (`filesIn`). */
+  private val coverFolders = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+  private fun findSyncFolder(tree: Uri, parts: List<String>, create: Boolean): String? {
     var dir = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, create) ?: return null
     for (part in parts.dropLast(1)) dir = folderIn(tree, dir, part, create) ?: return null
     return dir
@@ -341,28 +475,32 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve(JSObject().put("files", files))
   }
 
+  private fun readSyncBytes(tree: Uri, path: String): ByteArray {
+    val parts = syncParts(path)
+    val dir = syncFolder(tree, parts, false) ?: throw IllegalStateException("No sync file $path")
+    val file = filesIn(tree, dir, parts)[parts.last()]?.takeIf { !it.dir }
+      ?: throw IllegalStateException("No sync file $path")
+    if (file.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: $path")
+    val doc = DocumentsContract.buildDocumentUriUsingTree(tree, file.id)
+    return (resolver.openInputStream(doc) ?: throw IllegalStateException("Could not open $path"))
+      .use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+          val n = input.read(buffer)
+          if (n < 0) break
+          if (out.size() + n > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: $path")
+          out.write(buffer, 0, n)
+        }
+        out.toByteArray()
+      }
+  }
+
   @Command
   fun syncRead(invoke: Invoke) {
     val args = invoke.parseArgs(SyncPathArgs::class.java)
-    withSyncTree(invoke) { tree ->
-      val parts = syncParts(args.path)
-      val dir = syncFolder(tree, parts, false) ?: throw IllegalStateException("No sync file ${args.path}")
-      val file = children(tree, dir)[parts.last()]?.takeIf { !it.dir }
-        ?: throw IllegalStateException("No sync file ${args.path}")
-      if (file.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: ${args.path}")
-      val doc = DocumentsContract.buildDocumentUriUsingTree(tree, file.id)
-      val bytes = (resolver.openInputStream(doc) ?: throw IllegalStateException("Could not open ${args.path}"))
-        .use { input ->
-          val out = java.io.ByteArrayOutputStream()
-          val buffer = ByteArray(64 * 1024)
-          while (true) {
-            val n = input.read(buffer)
-            if (n < 0) break
-            if (out.size() + n > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: ${args.path}")
-            out.write(buffer, 0, n)
-          }
-          out.toByteArray()
-        }
+    withSyncTree(invoke, write = false) { tree ->
+      val bytes = readSyncBytes(tree, args.path)
       // Strict: a file with broken text is left unread, like one still downloading.
       val text = try {
         Charsets.UTF_8.newDecoder()
@@ -377,56 +515,118 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** A sync file's bytes, as base64: plugin calls carry JSON (mobile.rs). */
+  @Command
+  fun syncReadBytes(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncPathArgs::class.java)
+    withSyncTree(invoke, write = false) { tree ->
+      val bytes = readSyncBytes(tree, args.path)
+      invoke.resolve(JSObject().put("data", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)))
+    }
+  }
+
   /**
    * Writes the file whole: under a hidden name first, then renamed, so other
    * devices never see part of it. A provider that can't rename gets the file
    * written in place; readers wait for a file that doesn't parse yet.
    */
+  private fun writeSyncBytes(tree: Uri, path: String, bytes: ByteArray) {
+    val parts = syncParts(path)
+    val name = parts.last()
+    if (bytes.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: $path")
+    val dirId = syncFolder(tree, parts, true)!!
+    val dir = DocumentsContract.buildDocumentUriUsingTree(tree, dirId)
+    val existing = filesIn(tree, dirId, parts)
+    fun doc(child: Child) = DocumentsContract.buildDocumentUriUsingTree(tree, child.id)
+    fun put(doc: Uri) {
+      (resolver.openOutputStream(doc, "wt") ?: throw IllegalStateException("Could not write $path"))
+        .use { it.write(bytes) }
+    }
+    val partialName = ".$name.partial"
+    existing.remove(partialName)?.let { runCatching { delete(doc(it)) } }
+    val partial = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, partialName)
+      ?: throw IllegalStateException("Could not write $path")
+    try {
+      put(partial)
+    } catch (e: Exception) {
+      runCatching { delete(partial) }
+      throw e
+    }
+    // Complete: now it takes the name. A file missing for a moment is waited for; part of one is not.
+    existing.remove(name)?.takeIf { !it.dir }?.let { delete(doc(it)) }
+    var written = try {
+      DocumentsContract.renameDocument(resolver, partial, name)
+    } catch (e: Exception) {
+      null
+    }
+    if (written == null) {
+      // A provider that can't rename: written under its name, and taken away again if that fails.
+      runCatching { delete(partial) }
+      val file = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, name)
+        ?: throw IllegalStateException("Could not write $path")
+      try {
+        put(file)
+      } catch (e: Exception) {
+        runCatching { delete(file) }
+        throw e
+      }
+      written = file
+    }
+    existing[name] = Child(DocumentsContract.getDocumentId(written), false, bytes.size.toLong())
+  }
+
   @Command
   fun syncWrite(invoke: Invoke) {
     val args = invoke.parseArgs(SyncWriteArgs::class.java)
     withSyncTree(invoke) { tree ->
-      val parts = syncParts(args.path)
-      val name = parts.last()
-      val bytes = args.text.toByteArray(Charsets.UTF_8)
-      if (bytes.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: ${args.path}")
-      val dirId = syncFolder(tree, parts, true)!!
-      val dir = DocumentsContract.buildDocumentUriUsingTree(tree, dirId)
-      val existing = children(tree, dirId)
-      fun doc(child: Child) = DocumentsContract.buildDocumentUriUsingTree(tree, child.id)
-      fun put(doc: Uri) {
-        (resolver.openOutputStream(doc, "wt") ?: throw IllegalStateException("Could not write ${args.path}"))
-          .use { it.write(bytes) }
+      writeSyncBytes(tree, args.path, args.text.toByteArray(Charsets.UTF_8))
+      invoke.resolve()
+    }
+  }
+
+  @Command
+  fun syncWriteBytes(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncWriteBytesArgs::class.java)
+    withSyncTree(invoke) { tree ->
+      val bytes = try {
+        android.util.Base64.decode(args.data, android.util.Base64.NO_WRAP)
+      } catch (e: IllegalArgumentException) {
+        throw IllegalStateException("Not base64: ${args.path}")
       }
-      val partialName = ".$name.partial"
-      existing[partialName]?.let { delete(doc(it)) }
-      val partial = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, partialName)
-        ?: throw IllegalStateException("Could not write ${args.path}")
-      try {
-        put(partial)
-      } catch (e: Exception) {
-        runCatching { delete(partial) }
-        throw e
+      writeSyncBytes(tree, args.path, bytes)
+      invoke.resolve()
+    }
+  }
+
+  /** The names of a device's cover thumbnails; none if it has no covers folder. */
+  @Command
+  fun syncListCovers(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncDeviceArgs::class.java)
+    withSyncTree(invoke, write = false) { tree ->
+      require(PLAIN_NAME.matches(args.device)) { "Not a device: ${args.device}" }
+      val names = JSArray()
+      val dir = findSyncFolder(tree, listOf(args.device, COVERS_DIR, "x.jpg"), false)
+      if (dir != null) {
+        children(tree, dir).filter { (name, child) ->
+          !child.dir && runCatching { syncParts("${args.device}/$COVERS_DIR/$name") }.isSuccess
+        }.keys.sorted().forEach { names.put(it) }
       }
-      // Complete: now it takes the name. A file missing for a moment is waited for; part of one is not.
-      existing[name]?.takeIf { !it.dir }?.let { delete(doc(it)) }
-      val renamed = try {
-        DocumentsContract.renameDocument(resolver, partial, name)
-      } catch (e: Exception) {
-        null
-      }
-      if (renamed == null) {
-        // A provider that can't rename: written under its name, and taken away again if that fails.
-        runCatching { delete(partial) }
-        val file = DocumentsContract.createDocument(resolver, dir, SYNC_MIME, name)
-          ?: throw IllegalStateException("Could not write ${args.path}")
-        try {
-          put(file)
-        } catch (e: Exception) {
-          runCatching { delete(file) }
-          throw e
-        }
-      }
+      invoke.resolve(JSObject().put("names", names))
+    }
+  }
+
+  /** Removes a device's whole folder in `.yuga-sync`; one already gone is fine. */
+  @Command
+  fun syncRemoveDevice(invoke: Invoke) {
+    val args = invoke.parseArgs(SyncDeviceArgs::class.java)
+    withSyncTree(invoke) { tree ->
+      require(PLAIN_NAME.matches(args.device)) { "Not a device: ${args.device}" }
+      val base = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, false)
+      val dir = base?.let { children(tree, it)[args.device] }?.takeIf { it.dir }
+      // Providers delete a folder with everything in it.
+      if (dir != null) delete(DocumentsContract.buildDocumentUriUsingTree(tree, dir.id))
+      coverFolders.clear()
+      coverListings.clear()
       invoke.resolve()
     }
   }
@@ -438,9 +638,47 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     withSyncTree(invoke) { tree ->
       val parts = syncParts(args.path)
       val dir = syncFolder(tree, parts, false)
-      val file = dir?.let { children(tree, it)[parts.last()] }?.takeIf { !it.dir }
-      if (file != null) delete(DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
+      val files = dir?.let { filesIn(tree, it, parts) }
+      val file = files?.get(parts.last())?.takeIf { !it.dir }
+      if (file != null) {
+        delete(DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
+        files.remove(parts.last())
+      }
       invoke.resolve()
+    }
+  }
+
+  /**
+   * Deletes a book from the folder for good (a removed book the user asked to
+   * delete): only an EPUB file in the folder's tree, never a folder or a sync
+   * file. A file already gone counts as deleted.
+   */
+  @Command
+  fun deleteBook(invoke: Invoke) {
+    val tree = tree() ?: return invoke.reject("No library folder is chosen")
+    if (!canWrite(tree)) return invoke.reject(NEEDS_WRITE_TO_DELETE)
+    val args = invoke.parseArgs(ReadArgs::class.java)
+    worker.execute {
+      try {
+        // A document of the tree only: the provider refuses ids outside it.
+        val doc = DocumentsContract.buildDocumentUriUsingTree(tree, args.ref)
+        val columns = arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+        val found = try {
+          resolver.query(doc, columns, null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) to c.getString(1) else null
+          }
+        } catch (_: java.io.FileNotFoundException) {
+          null
+        }
+        if (found == null) return@execute invoke.resolve()
+        val (name, mime) = found
+        if (mime == Document.MIME_TYPE_DIR || name.startsWith(".") || !name.lowercase().endsWith(".epub"))
+          throw IllegalStateException("Not a book in the library folder")
+        if (!DocumentsContract.deleteDocument(resolver, doc)) throw IllegalStateException("Could not delete the book")
+        invoke.resolve()
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "Could not delete the book")
+      }
     }
   }
 }

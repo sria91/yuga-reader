@@ -13,11 +13,13 @@ import type {
   SkippedFile,
   SourceFile,
 } from '../platform/types.ts';
+import { isNotDownloaded } from '../platform/types.ts';
 import { createAnnotations, type Annotations } from './annotations.ts';
 import { createReadingStats, type ReadingStats } from './readingStats.ts';
 import { collectionFilter, createCollections, type Collections } from './collections.ts';
 import { uuidv7 } from './ids.ts';
 import { muted } from '../sync/mute.ts';
+import { deviceId } from '../sync/device.ts';
 import { createSyncStore, type SyncStore } from '../sync/store.ts';
 
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -32,8 +34,8 @@ export interface ScanSummary {
   removed: number;
   /** Books still where they were, or moved within the folder. */
   unchanged: number;
-  /** Extra copies of a book already in the library. */
-  duplicates: string[];
+  /** Extra copies of a book already in the library, left out of it. */
+  duplicates: DuplicateFile[];
   /** Files that could not be used, and why. */
   failed: SkippedFile[];
   /**
@@ -65,11 +67,20 @@ export interface LibraryView {
   status: BookStatusFilter;
   /** The collection shown, or null for all books. */
   collection: string | null;
+  /** Covers in a grid, or a list of book details. */
+  layout: LibraryLayout;
 }
 
-export const defaultLibraryView: LibraryView = { sort: 'added', status: 'all', collection: null };
+export type LibraryLayout = 'grid' | 'list';
 
-export interface BookQuery extends Partial<LibraryView> {
+export const defaultLibraryView: LibraryView = {
+  sort: 'added',
+  status: 'all',
+  collection: null,
+  layout: 'grid',
+};
+
+export interface BookQuery extends Partial<Omit<LibraryView, 'layout'>> {
   /** Words to find in title, authors, series, tags or description; each may be a prefix. */
   search?: string;
 }
@@ -82,6 +93,41 @@ export interface BookSummary {
   coverPath: string | null;
   progressPct: number;
   addedAt: string;
+  /** The book's series and its place in it, if it is in one. */
+  series: { name: string; index: number | null } | null;
+  /** When the book was last opened, or null if never. */
+  lastOpenedAt: string | null;
+}
+
+type GoneBook = {
+  id: string;
+  content_hash: string;
+  cover_path: string | null;
+};
+
+/** A file the scan left out: another copy of a book in the library. */
+export interface DuplicateFile {
+  /** Relative to the folder, for display. */
+  path: string;
+  /** For `LibrarySource.deleteBook`. */
+  ref: string;
+  /** The book it is a copy of. */
+  bookId: string;
+  /**
+   * The same bytes as the book's own file, so it can be deleted without
+   * losing anything. Not so for a second file of one Calibre book.
+   */
+  exact: boolean;
+}
+
+export interface DeletedFiles {
+  deleted: number;
+  failed: { path: string; reason: string }[];
+}
+
+export interface DeletedBooks {
+  deleted: number;
+  failed: { title: string; reason: string }[];
 }
 
 /** What can be edited about a book. Edits live in the library, never in the file (ADR-0004). */
@@ -198,6 +244,31 @@ export interface Library {
    */
   removeBooks(bookIds: string[], removed: boolean): Promise<void>;
   /**
+   * Drops the books no longer in the folder (`missing_at`) from this
+   * device's library: their details, reading state, annotations, reading
+   * sessions and covers. What sync knows of them is kept, waiting as for a
+   * book this device never had, so other devices keep it and the book comes
+   * back whole if a scan finds it again. Resolves to how many were dropped.
+   */
+  forgetMissingBooks(): Promise<number>;
+  /**
+   * Deletes removed books from the disk: each one's file from the library
+   * folder for good, then the book from the library as `forgetMissingBooks`
+   * does. Books not removed are left alone. A book whose file can't be deleted
+   * stays removed, listed in `failed`. Rejects where the platform can't
+   * delete files in the folder (`canDeleteBooks`).
+   */
+  deleteRemovedBooks(bookIds: string[]): Promise<DeletedBooks>;
+  /**
+   * Deletes extra copies a scan found from the disk, for good: only exact
+   * ones, each read again first to check it still has the same bytes as its
+   * book, whose own file stays. Those that don't, or can't be deleted, are
+   * listed in `failed`. Rejects where `canDeleteBooks` is false.
+   */
+  deleteDuplicateFiles(copies: DuplicateFile[]): Promise<DeletedFiles>;
+  /** Whether `deleteRemovedBooks` and `deleteDuplicateFiles` can work here. */
+  readonly canDeleteBooks: boolean;
+  /**
    * Gives the books of the Calibre libraries in the folder Calibre's title,
    * authors, series, tags, description, publisher and cover, replacing Yuga's
    * (ADR-0006). Details Calibre leaves empty are kept. Books are matched by
@@ -218,7 +289,25 @@ export interface Library {
   sync: SyncStore;
 }
 
+const localChangeListeners = new WeakMap<PlatformAdapter, Set<() => void>>();
+
+/**
+ * Calls `listener` after changes to the library that sync's change files
+ * don't carry: what a scan or a Calibre import found, the library view, a
+ * cover, a book found gone. They live only in the snapshot (ADR-0013), so it
+ * is saved after them. Returns a function that stops listening.
+ */
+export function onLocalChange(platform: PlatformAdapter, listener: () => void): () => void {
+  let listeners = localChangeListeners.get(platform);
+  if (!listeners) localChangeListeners.set(platform, (listeners = new Set()));
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
 export function createLibrary(platform: PlatformAdapter): Library {
+  const localChange = () => {
+    for (const listener of localChangeListeners.get(platform) ?? []) listener();
+  };
   const { core, db, storage, source } = platform;
   const collections = createCollections(db);
   const annotations = createAnnotations(db);
@@ -229,7 +318,45 @@ export function createLibrary(platform: PlatformAdapter): Library {
       ...refreshSearchRow(bookId),
     ],
     afterBookDetails: FORGET_UNUSED_NAMES,
+    device: () => deviceId(platform.device, db),
   });
+
+  /**
+   * Drops books from the library: their details, tags, reading state,
+   * annotations, sessions and covers. What sync knows of them is kept, waiting
+   * as for a book this device never had.
+   */
+  async function forgetBooks(gone: GoneBook[]) {
+    if (!gone.length) return;
+    const hashes = JSON.stringify(gone.map((b) => b.content_hash));
+    const ids = JSON.stringify(gone.map((b) => b.id));
+    const inHashes = '(SELECT value FROM json_each(?))';
+    await db.batch(
+      muted([
+        {
+          sql: `INSERT OR IGNORE INTO sync_waiting (entity, key)
+                SELECT DISTINCT entity, key FROM sync_fields
+                WHERE (entity IN ('book', 'reading') AND key IN ${inHashes})
+                   OR (entity = 'member' AND substr(key, instr(key, ' ') + 1) IN ${inHashes})
+                   OR (entity = 'annotation' AND field = 'book'
+                       AND json_extract(value_json, '$') IN ${inHashes})
+                   OR (entity = 'session' AND field = 'session'
+                       AND json_extract(value_json, '$.book') IN ${inHashes})`,
+          params: [hashes, hashes, hashes, hashes],
+        },
+        {
+          sql: 'DELETE FROM books_fts WHERE book_id IN (SELECT value FROM json_each(?))',
+          params: [ids],
+        },
+        // Their authors, series, tags, reading state, annotations, sessions and collection places go with them.
+        { sql: 'DELETE FROM books WHERE id IN (SELECT value FROM json_each(?))', params: [ids] },
+        ...FORGET_UNUSED_NAMES,
+      ]),
+    );
+    for (const { cover_path } of gone)
+      if (cover_path) await storage.remove(cover_path).catch(() => {});
+    localChange();
+  }
 
   /** A global setting's parsed value; undefined if unset or unreadable. */
   async function getSetting(key: string): Promise<unknown> {
@@ -569,7 +696,12 @@ export function createLibrary(platform: PlatformAdapter): Library {
       const known = atRef && !claimed.has(atRef.id) ? atRef : byHash.get(hash);
       try {
         if (known && claimed.has(known.id)) {
-          summary.duplicates.push(file.path);
+          summary.duplicates.push({
+            path: file.path,
+            ref: file.ref,
+            bookId: known.id,
+            exact: false,
+          });
         } else if (known) {
           claimed.add(known.id);
           pending.push({
@@ -595,30 +727,54 @@ export function createLibrary(platform: PlatformAdapter): Library {
       if (pending.length >= FLUSH_BOOKS || Date.now() - flushedAt >= FLUSH_MS) await flush();
     }
 
-    // One book in memory at a time, plus the next one being read.
-    const readAt = (i: number) =>
-      i < toRead.length
-        ? inspectFile(toRead[i]!.ref).then(
+    // Read ahead: a few at once where the platform inspects books where they
+    // are (a cloud drive sends files faster several at a time), and one book
+    // in memory at a time, plus the next, where the bytes come here.
+    const ahead = source.inspect ? READ_AHEAD : 1;
+    // Once one file couldn't come down from the cloud drive, the rest
+    // wouldn't either: they aren't waited for.
+    let notDownloaded: unknown = null;
+    const reads: Promise<{ book: Awaited<ReturnType<typeof inspectFile>> } | { error: unknown }>[] =
+      [];
+    const readAt = (i: number) => {
+      if (i >= toRead.length || reads[i]) return;
+      reads[i] = notDownloaded
+        ? Promise.resolve({ error: notDownloaded })
+        : inspectFile(toRead[i]!.ref).then(
             (book) => ({ book }),
-            (error: unknown) => ({ error }),
-          )
-        : null;
-    let next = summary.stopped ? null : readAt(0);
+            (error: unknown) => {
+              if (isNotDownloaded(error)) notDownloaded ??= error;
+              return { error };
+            },
+          );
+    };
     for (const [i, file] of (summary.stopped ? [] : toRead).entries()) {
       onProgress?.({ phase: 'reading', done: fromCalibre.length + i, total });
+      for (let j = i; j < i + ahead; j++) readAt(j);
       // A slow read (a file still downloading) mustn't hold up stopping.
-      const read = await Promise.race([next!, stopped]);
+      const read = await Promise.race([reads[i]!, stopped]);
       if (read === STOPPED || signal?.aborted) {
         summary.stopped = true;
         break;
       }
-      next = readAt(i + 1);
+      delete reads[i];
       try {
-        if ('error' in read) throw read.error;
+        if ('error' in read) {
+          // A book whose file changed but can't be read now stays as it was,
+          // rather than go missing: it is still in the folder.
+          const atRef = present.get(file.ref);
+          if (atRef) claimed.add(atRef.id);
+          throw read.error;
+        }
         const { inspection, cover } = read.book;
         const known = byHash.get(inspection.contentHash);
         if (known && claimed.has(known.id)) {
-          summary.duplicates.push(file.path);
+          summary.duplicates.push({
+            path: file.path,
+            ref: file.ref,
+            bookId: known.id,
+            exact: true,
+          });
         } else if (known) {
           // Moved, renamed, touched, or back after going missing.
           claimed.add(known.id);
@@ -653,8 +809,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
     if (total && !summary.stopped) onProgress?.({ phase: 'reading', done: total, total });
 
     // A stopped scan hasn't looked for moved books among the files it didn't
-    // read, so it can't tell which books are gone.
-    const gone = summary.stopped ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
+    // read, so it can't tell which books are gone; nor can one that couldn't
+    // list every folder, or get every new file from the cloud drive (one may
+    // be a book that moved).
+    const unsure = summary.stopped || !!listing.incomplete || notDownloaded !== null;
+    const gone = unsure ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
     if (gone.length) {
       await db.batch(
         gone.map((r) => ({
@@ -681,7 +840,10 @@ export function createLibrary(platform: PlatformAdapter): Library {
       // One scan per platform at a time, however many Library objects exist.
       let running = runningScans.get(platform);
       if (!running) {
-        running = runScan(onProgress, signal).finally(() => runningScans.delete(platform));
+        running = runScan(onProgress, signal).finally(() => {
+          runningScans.delete(platform);
+          localChange();
+        });
         runningScans.set(platform, running);
       }
       return running;
@@ -720,14 +882,21 @@ export function createLibrary(platform: PlatformAdapter): Library {
         cover_path: string | null;
         progress_pct: number | null;
         added_at: string;
+        last_opened_at: string | null;
+        series_name: string | null;
+        series_idx: number | null;
       }>(
         `SELECT b.id, b.title, b.sort_title, b.cover_path, b.added_at, rs.progress_pct,
+           rs.last_opened_at, s.name AS series_name, bs.idx AS series_idx,
            (SELECT group_concat(name, ', ') FROM (
               SELECT a.name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
               WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position)) AS authors,
            (SELECT a.sort_name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
               WHERE ba.book_id = b.id AND ba.role = 'aut' ORDER BY ba.position LIMIT 1) AS author_sort
          FROM books b LEFT JOIN reading_state rs ON rs.book_id = b.id
+           LEFT JOIN book_series bs ON bs.rowid =
+             (SELECT rowid FROM book_series WHERE book_id = b.id LIMIT 1)
+           LEFT JOIN series s ON s.id = bs.series_id
          WHERE ${where.join(' AND ')}
          ORDER BY ${ORDER_BY[sort]}`,
         params,
@@ -750,6 +919,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
         coverPath: r.cover_path,
         progressPct: r.progress_pct ?? 0,
         addedAt: r.added_at,
+        series: r.series_name === null ? null : { name: r.series_name, index: r.series_idx },
+        lastOpenedAt: r.last_opened_at,
       }));
     },
 
@@ -763,6 +934,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
     async saveLibraryView(view) {
       const valid = normalizeView(view);
       await putSetting('library-view', valid);
+      localChange();
       return valid;
     },
 
@@ -841,6 +1013,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
           `UPDATE books SET missing_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
           [bookId],
         );
+        localChange();
         throw new BookUnavailableError(
           `This book is no longer in your library folder (${message(e)}).`,
         );
@@ -882,16 +1055,18 @@ export function createLibrary(platform: PlatformAdapter): Library {
         [bookId],
       );
       if (!book) throw new BookEditError('This book is no longer in your library.');
-      return await storeCover(bookId, book.cover_path, image).catch((e: unknown) => {
+      const path = await storeCover(bookId, book.cover_path, image).catch((e: unknown) => {
         if (e instanceof ImageError)
           throw new BookEditError(
             'Yuga can’t read that image. Choose a JPEG, PNG, GIF or WebP file.',
           );
         throw e;
       });
+      localChange();
+      return path;
     },
 
-    importCalibre,
+    importCalibre: (onProgress, signal) => importCalibre(onProgress, signal).finally(localChange),
 
     collections,
     annotations,
@@ -947,6 +1122,73 @@ export function createLibrary(platform: PlatformAdapter): Library {
            AND (archived_at IS NULL) = ?`,
         [JSON.stringify(bookIds), archived ? 1 : 0],
       );
+    },
+
+    async forgetMissingBooks() {
+      const gone = await db.select<GoneBook>(
+        'SELECT id, content_hash, cover_path FROM books WHERE missing_at IS NOT NULL',
+      );
+      await forgetBooks(gone);
+      return gone.length;
+    },
+
+    canDeleteBooks: Boolean(source.deleteBook),
+
+    async deleteRemovedBooks(bookIds) {
+      if (!source.deleteBook)
+        throw new Error('This device can’t delete files in the library folder');
+      const removed = await db.select<
+        GoneBook & { title: string; file_ref: string; missing: number; shared: number }
+      >(
+        `SELECT b.id, b.title, b.content_hash, b.cover_path, b.file_ref,
+           b.missing_at IS NOT NULL AS missing,
+           -- Another book in the library at the same file: the file is kept for it.
+           EXISTS (SELECT 1 FROM books o WHERE o.file_ref = b.file_ref AND o.id <> b.id
+                   AND o.deleted_at IS NULL) AS shared
+         FROM books b JOIN json_each(?) j ON j.value = b.id
+         WHERE b.deleted_at IS NOT NULL`,
+        [JSON.stringify([...new Set(bookIds)])],
+      );
+      const gone: GoneBook[] = [];
+      const failed: DeletedBooks['failed'] = [];
+      for (const book of removed) {
+        try {
+          // A missing book's file is already gone from where the library saw it.
+          if (!book.missing && !book.shared) await source.deleteBook(book.file_ref);
+          gone.push(book);
+        } catch (e) {
+          failed.push({ title: book.title, reason: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      await forgetBooks(gone);
+      return { deleted: gone.length, failed };
+    },
+
+    async deleteDuplicateFiles(copies) {
+      if (!source.deleteBook)
+        throw new Error('This device can’t delete files in the library folder');
+      let deleted = 0;
+      const failed: DeletedFiles['failed'] = [];
+      for (const copy of copies) {
+        try {
+          if (!copy.exact) throw new Error('Not the same file as the book in the library');
+          const [book] = await db.select<{ content_hash: string; file_ref: string }>(
+            'SELECT content_hash, file_ref FROM books WHERE id = ? AND missing_at IS NULL',
+            [copy.bookId],
+          );
+          if (!book) throw new Error('The book isn’t in the folder');
+          // The book's own file is never the one deleted.
+          if (book.file_ref === copy.ref) throw new Error('It is the book’s own file');
+          const { inspection } = await inspectFile(copy.ref);
+          if (inspection.contentHash !== book.content_hash)
+            throw new Error('It changed since the scan: rescan first');
+          await source.deleteBook(copy.ref);
+          deleted++;
+        } catch (e) {
+          failed.push({ path: copy.path, reason: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      return { deleted, failed };
     },
 
     async removeBooks(bookIds, removed) {
@@ -1019,6 +1261,9 @@ export function createLibrary(platform: PlatformAdapter): Library {
 }
 
 const STOPPED = Symbol('stopped');
+
+/** How many books a scan reads at once, where the platform inspects them. */
+const READ_AHEAD = 3;
 
 /**
  * What stands for the content hash of a book added from Calibre without being
@@ -1231,7 +1476,7 @@ function refreshSearchRow(bookId: string): Statement[] {
 }
 
 /** Rebuilds the search rows of the books `ids` (SQL giving book ids) selects. */
-function refreshSearchRows(ids: string, params: SqlValue[]): Statement[] {
+export function refreshSearchRows(ids: string, params: SqlValue[]): Statement[] {
   return [
     { sql: `DELETE FROM books_fts WHERE book_id IN (${ids})`, params },
     {
@@ -1314,6 +1559,7 @@ function normalizeView(value: unknown): LibraryView {
       ? (v.status as BookStatusFilter)
       : defaultLibraryView.status,
     collection: typeof v.collection === 'string' && v.collection ? v.collection : null,
+    layout: v.layout === 'list' ? 'list' : 'grid',
   };
 }
 

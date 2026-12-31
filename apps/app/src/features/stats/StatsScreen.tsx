@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { formatDuration, type DayTotal, type StatsSummary } from '../../library/readingStats.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
 import { BackIcon } from '../reader/HeaderIcons.tsx';
+import { useBack } from '../../components/useBack.ts';
 
 const buttonClass =
   'inline-flex items-center gap-1 rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium dark:border-stone-600';
@@ -21,6 +22,7 @@ const days = (n: number) => (n === 1 ? '1 day' : `${n} days`);
 
 /** Reading time and streak, the last 30 days, and books finished this year (ADR-0011). */
 export function StatsScreen({ onClose }: { onClose: () => void }) {
+  useBack(onClose, 'screen');
   const library = useLibrary();
   const { data: stats, error } = useQuery({
     queryKey: ['reading-stats'],

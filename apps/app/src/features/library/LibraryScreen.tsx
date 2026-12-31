@@ -4,7 +4,9 @@ import {
   useDeferredValue,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -15,6 +17,7 @@ import type {
   LibraryView,
   ScanProgress,
   ScanSummary,
+  DuplicateFile,
 } from '../../library/library.ts';
 import type { Collection } from '../../library/collections.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
@@ -22,15 +25,18 @@ import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import type { SyncResult } from '../../sync/engine.ts';
 import { useSync } from '../../sync/useSync.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
+import type { PlatformAdapter } from '../../platform/types.ts';
 import { BookGrid } from './BookGrid.tsx';
+import { BookList } from './BookList.tsx';
 import { useCollections } from '../../library/useCollections.ts';
 import { CollectionDialog, CollectionDrawer } from './Collections.tsx';
 import { EditBookDialog } from './EditBookDialog.tsx';
-import { SelectionBar } from './Selection.tsx';
+import { SelectionBar, type BulkDialog } from './Selection.tsx';
 import { Menu } from '../../components/Menu.tsx';
 import { Toast, TOAST_MS, ToastRegion } from '../../components/Toast.tsx';
 import { libraryFile } from '../../library/annotationExport.ts';
 import { CalibreImportDialog, CalibreImportSummaryView } from './CalibreImport.tsx';
+import { SyncFolderDialog } from './SyncFolderDialog.tsx';
 import {
   DrawerIcon,
   FolderIcon,
@@ -39,6 +45,8 @@ import {
   MarkdownFileIcon,
   MoreIcon,
   FilterIcon,
+  GridIcon,
+  ListIcon,
   RescanIcon,
   SearchIcon,
   SelectIcon,
@@ -47,6 +55,7 @@ import {
   SyncIcon,
   StopIcon,
 } from './LibraryIcons.tsx';
+import { useBack } from '../../components/useBack.ts';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
@@ -55,6 +64,21 @@ const toolButtonClass = `${buttonClass} inline-flex items-center gap-1.5 max-sm:
 const toolLabel = 'max-sm:sr-only';
 const primaryButtonClass =
   'rounded-md bg-stone-900 px-4 py-2 text-sm font-medium text-stone-50 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900';
+
+/**
+ * Where the library was left, for coming back from a book or the statistics:
+ * the search, and how far down the page was scrolled. The sort, filter and
+ * collection are kept with the library view.
+ */
+interface ReturnPoint {
+  search: string;
+  scrollY: number;
+}
+const returnPoints = new WeakMap<PlatformAdapter, ReturnPoint>();
+/** How long to hold the place come back to while the page lays itself out. */
+const SCROLL_BACK_MS = 2000;
+/** The reader scrolling: scrolling back then stops. */
+const USER_SCROLLS = ['wheel', 'touchstart', 'keydown', 'mousedown'] as const;
 
 export function LibraryScreen({
   onOpenBook,
@@ -65,8 +89,17 @@ export function LibraryScreen({
 }) {
   const platform = usePlatform();
   const library = useLibrary();
-  const { folder, remembersAccess, scan, rescan, stopScan, chooseFolder, reconnect, scanOnStart } =
-    useLibraryFolder();
+  const {
+    folder,
+    remembersAccess,
+    scan,
+    rescan,
+    stopScan,
+    chooseFolder,
+    reconnect,
+    scanned,
+    watchSync,
+  } = useLibraryFolder();
 
   const { data: info } = useQuery({ queryKey: ['platform-info'], queryFn: () => platform.info() });
   const queryClient = useQueryClient();
@@ -74,7 +107,8 @@ export function LibraryScreen({
     queryKey: ['library-view'],
     queryFn: () => library.getLibraryView(),
   });
-  const [search, setSearch] = useState('');
+  const [returnPoint] = useState(() => returnPoints.get(platform));
+  const [search, setSearch] = useState(returnPoint?.search ?? '');
   const [editing, setEditing] = useState<string | null>(null);
   // Typing stays responsive in a large library: the grid catches up.
   const deferredSearch = useDeferredValue(search.trim());
@@ -90,6 +124,45 @@ export function LibraryScreen({
     queryKey: ['books', 'duplicate-count'],
     queryFn: async () => (await library.listBooks({ status: 'duplicates' })).length,
   });
+  // Leaving the library remembers where it was, and coming back goes there.
+  const remember = () => returnPoints.set(platform, { search, scrollY: window.scrollY });
+  const openBook =
+    onOpenBook &&
+    ((bookId: string) => {
+      remember();
+      onOpenBook(bookId);
+    });
+  const showStats =
+    onShowStats &&
+    (() => {
+      remember();
+      onShowStats();
+    });
+  const scrollBackTo = useRef(returnPoint?.scrollY ?? null);
+  const stopScrollingBack = useRef(() => {});
+  useLayoutEffect(() => {
+    const y = scrollBackTo.current;
+    if (y === null || !books) return;
+    scrollBackTo.current = null;
+    // The page lays itself out over a while (covers load, cards are measured,
+    // and the browser may shift the page to keep something in view): held
+    // there for a moment, or until the reader scrolls.
+    const until = performance.now() + SCROLL_BACK_MS;
+    let frame = 0;
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      for (const event of USER_SCROLLS) window.removeEventListener(event, stop);
+    };
+    stopScrollingBack.current = stop;
+    for (const event of USER_SCROLLS) window.addEventListener(event, stop, { passive: true });
+    const scroll = () => {
+      if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y);
+      if (performance.now() < until) frame = requestAnimationFrame(scroll);
+      else stop();
+    };
+    scroll();
+  }, [books]);
+  useEffect(() => () => stopScrollingBack.current(), []);
   const status = view?.status ?? 'all';
   const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all' || !!view?.collection;
   const { data: collections } = useCollections();
@@ -110,7 +183,7 @@ export function LibraryScreen({
   const [selectionBarHeight, setSelectionBarHeight] = useState(0);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [anchor, setAnchor] = useState<number | null>(null);
-  const [bulkDialog, setBulkDialog] = useState<'collection' | 'tags' | null>(null);
+  const [bulkDialog, setBulkDialog] = useState<BulkDialog>(null);
   /** The selected books still shown: a search or filter can hide some. */
   const selectedShown = useMemo(
     () => (books ?? []).filter((b) => selected.has(b.id)).map((b) => b.id),
@@ -121,6 +194,7 @@ export function LibraryScreen({
     setSelected(new Set());
     setAnchor(null);
   };
+  useBack(selecting ? stopSelecting : null);
   const selectAll = () => setSelected(new Set((books ?? []).map((b) => b.id)));
   const select = (index: number, range: boolean) => {
     if (!books?.[index]) return;
@@ -151,6 +225,15 @@ export function LibraryScreen({
     return () => window.removeEventListener('keydown', onKey);
   }, [selecting, bulkDialog, drawerOpen, books]);
 
+  const shelf = {
+    books: books ?? [],
+    // Removed books aren't opened or edited: restore them first.
+    onOpenBook: status === 'removed' ? undefined : openBook,
+    onEditBook: status === 'removed' ? undefined : setEditing,
+    selected: selecting ? selected : undefined,
+    onSelect: select,
+  };
+
   const changeView = (change: Partial<LibraryView>) => {
     if (!view) return;
     const next = { ...view, ...change };
@@ -160,7 +243,9 @@ export function LibraryScreen({
 
   const sync = useSync(folder?.access === 'granted');
   const { nudge: nudgeSync, available: canSync } = sync;
-  useEffect(() => scanOnStart(canSync ? nudgeSync : undefined), [scanOnStart, canSync, nudgeSync]);
+  useEffect(() => {
+    if (canSync) watchSync(nudgeSync);
+  }, [watchSync, canSync, nudgeSync]);
   const [synced, setSynced] = useState<{ text: string; problem?: true } | null>(null);
   const syncNow = async () => {
     setSynced(null);
@@ -189,7 +274,10 @@ export function LibraryScreen({
       : {
           // Going on, gone wrong, or with files to look at: it stays until closed.
           lasting:
-            scan.status !== 'done' || !!scan.summary.stopped || scan.summary.failed.length > 0,
+            scan.status !== 'done' ||
+            !!scan.summary.stopped ||
+            scan.summary.failed.length > 0 ||
+            scan.summary.duplicates.length > 0,
         };
 
   // Calibre libraries in the folder (desktop only): looked for again when the folder changes.
@@ -200,6 +288,7 @@ export function LibraryScreen({
   });
   const [calibreDialog, setCalibreDialog] = useState(false);
   const [calibreSummary, setCalibreSummary] = useState<CalibreImportSummary | null>(null);
+  const [syncFolderDialog, setSyncFolderDialog] = useState(false);
   const [exported, setExported] = useState<{ text: string; problem?: true } | null>(null);
 
   /** Every book's annotations, as a zip of Markdown files or one JSON file. */
@@ -258,7 +347,11 @@ export function LibraryScreen({
               type="button"
               // Without lasting access the picked files are a snapshot: rescanning means picking again.
               onClick={() =>
-                scanning ? stopScan() : void (remembersAccess ? rescan() : reconnect())
+                scanning
+                  ? stopScan()
+                  : void (remembersAccess
+                      ? rescan()
+                      : reconnect().then((ok) => (ok ? rescan() : undefined)))
               }
               className={toolButtonClass}
             >
@@ -293,10 +386,17 @@ export function LibraryScreen({
               buttonClassName={`${toolButtonClass} aria-expanded:bg-stone-100 dark:aria-expanded:bg-stone-800`}
               items={[
                 ...(canSync
-                  ? [{ label: 'Sync now', icon: <SyncIcon />, onSelect: () => void syncNow() }]
+                  ? [
+                      { label: 'Sync now', icon: <SyncIcon />, onSelect: () => void syncNow() },
+                      {
+                        label: 'Clean up sync folder…',
+                        icon: <FolderIcon />,
+                        onSelect: () => setSyncFolderDialog(true),
+                      },
+                    ]
                   : []),
-                ...(onShowStats
-                  ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: onShowStats }]
+                ...(showStats
+                  ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: showStats }]
                   : []),
                 {
                   label: 'Export all annotations as Markdown…',
@@ -374,14 +474,11 @@ export function LibraryScreen({
             </p>
           )}
           {books && books.length > 0 ? (
-            <BookGrid
-              books={books}
-              // Removed books aren't opened or edited: restore them first.
-              onOpenBook={status === 'removed' ? undefined : onOpenBook}
-              onEditBook={status === 'removed' ? undefined : setEditing}
-              selected={selecting ? selected : undefined}
-              onSelect={select}
-            />
+            view?.layout === 'list' ? (
+              <BookList {...shelf} />
+            ) : (
+              <BookGrid {...shelf} />
+            )
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
               {!books || !folder ? (
@@ -434,11 +531,24 @@ export function LibraryScreen({
                 <p className="text-lg font-medium">Looking for books…</p>
               ) : (
                 <>
-                  <p className="text-lg font-medium">No books found</p>
+                  <p className="text-lg font-medium">
+                    {scanned ? 'No books found' : 'No books yet'}
+                  </p>
                   {folder.access === 'granted' && (
                     <p className="text-sm text-stone-500 dark:text-stone-400">
-                      Add EPUB files to “{folder.folder?.name}”, then rescan.
+                      {scanned
+                        ? `Add EPUB files to “${folder.folder?.name}”, then rescan.`
+                        : `Yuga looks for books in “${folder.folder?.name}” only when you ask it to.`}
                     </p>
+                  )}
+                  {folder.access === 'granted' && !scanned && (
+                    <button
+                      type="button"
+                      onClick={() => void rescan()}
+                      className={primaryButtonClass}
+                    >
+                      Scan for books
+                    </button>
                   )}
                 </>
               )}
@@ -504,6 +614,7 @@ export function LibraryScreen({
         />
       )}
       {editing && <EditBookDialog bookId={editing} onClose={() => setEditing(null)} />}
+      {syncFolderDialog && <SyncFolderDialog onClose={() => setSyncFolderDialog(false)} />}
       {collectionDialog && (
         <CollectionDialog
           {...collectionDialog}
@@ -635,6 +746,28 @@ function LibraryToolbar({
           </optgroup>
         </select>
       </PickerButton>
+      <div role="group" aria-label="Layout" className="flex shrink-0">
+        {(
+          [
+            ['grid', 'Thumbnail view', <GridIcon key="grid" />],
+            ['list', 'Details view', <ListIcon key="list" />],
+          ] as const
+        ).map(([layout, label, icon]) => (
+          <button
+            key={layout}
+            type="button"
+            aria-label={label}
+            title={label}
+            aria-pressed={view.layout === layout}
+            onClick={() => onChange({ layout })}
+            className={`${toolButtonClass} aria-pressed:bg-stone-100 dark:aria-pressed:bg-stone-800 ${
+              layout === 'grid' ? 'rounded-r-none' : '-ml-px rounded-l-none'
+            }`}
+          >
+            {icon}
+          </button>
+        ))}
+      </div>
       <button
         type="button"
         aria-pressed={selecting}
@@ -725,11 +858,12 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
     <div className="py-2 text-sm">
       <p>
         {stopped
-          ? `Scan stopped${parts.length ? `: ${parts.join(' · ')}` : ''}. Yuga won’t rescan on its own until you click Rescan.`
+          ? `Scan stopped${parts.length ? `: ${parts.join(' · ')}` : ''}. Click Rescan to finish.`
           : parts.length
             ? `${parts.join(' · ')}.`
             : 'Library is up to date.'}
       </p>
+      {duplicates.length > 0 && <DuplicateFiles duplicates={duplicates} />}
       {failed.length > 0 && (
         <details className="mt-1 text-xs">
           <summary className="cursor-pointer">Files that couldn’t be read</summary>
@@ -741,6 +875,100 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
             ))}
           </ul>
         </details>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The extra copies a scan left out, and deleting them from the disk: only
+ * exact copies, after asking. The book's own file always stays.
+ */
+const copies = (n: number) => (n === 1 ? '1 copy' : `${n.toLocaleString()} copies`);
+
+function DuplicateFiles({ duplicates }: { duplicates: DuplicateFile[] }) {
+  const library = useLibrary();
+  const exact = duplicates.filter((d) => d.exact);
+  const [step, setStep] = useState<'ask' | 'asking' | 'deleting' | 'done'>('ask');
+  const [result, setResult] = useState<{ text: string; problem?: true } | null>(null);
+  const canDelete = library.canDeleteBooks && exact.length > 0;
+
+  async function remove() {
+    setStep('deleting');
+    try {
+      const { deleted, failed } = await library.deleteDuplicateFiles(exact);
+      const [first] = failed;
+      setResult({
+        text: [
+          deleted && `Deleted ${copies(deleted)}.`,
+          first &&
+            `Couldn’t delete ${first.path}${failed.length > 1 ? ` and ${failed.length - 1} more` : ''}: ${first.reason}`,
+        ]
+          .filter(Boolean)
+          .join(' '),
+        ...(failed.length ? { problem: true as const } : {}),
+      });
+    } catch (e) {
+      setResult({ text: e instanceof Error ? e.message : String(e), problem: true });
+    }
+    setStep('done');
+  }
+
+  return (
+    <div className="mt-1 flex flex-col gap-2 text-xs">
+      <details>
+        <summary className="cursor-pointer">Duplicate files</summary>
+        <ul className="mt-1">
+          {duplicates.map((d) => (
+            <li key={d.ref}>{d.path}</li>
+          ))}
+        </ul>
+      </details>
+      {canDelete && step === 'ask' && (
+        <button
+          type="button"
+          onClick={() => setStep('asking')}
+          className={`${buttonClass} self-start text-red-700 dark:text-red-400`}
+        >
+          Delete {exact.length === 1 ? 'the copy' : `${exact.length.toLocaleString()} copies`} from
+          disk…
+        </button>
+      )}
+      {(step === 'asking' || step === 'deleting') && (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm">
+            Delete{' '}
+            {exact.length === 1 ? 'this copy' : `these ${exact.length.toLocaleString()} copies`}{' '}
+            from the library folder for good? Each is the same file as a book in the library, which
+            keeps its own file. This can’t be undone.
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={step === 'deleting'}
+              onClick={() => void remove()}
+              className="rounded-md bg-red-700 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+            >
+              {step === 'deleting' ? 'Deleting…' : 'Delete'}
+            </button>
+            <button
+              type="button"
+              disabled={step === 'deleting'}
+              onClick={() => setStep('ask')}
+              className={buttonClass}
+            >
+              Keep them
+            </button>
+          </div>
+        </div>
+      )}
+      {result && (
+        <p
+          aria-live="polite"
+          className={`text-sm ${result.problem ? 'text-red-700 dark:text-red-400' : ''}`}
+        >
+          {result.text}
+        </p>
       )}
     </div>
   );
