@@ -11,6 +11,7 @@ import {
   PlusIcon,
   SmartCollectionIcon,
 } from './LibraryIcons.tsx';
+import { useBack } from '../../components/useBack.ts';
 
 const fieldClass =
   'rounded-md border border-stone-300 bg-white px-2 py-1.5 text-sm dark:border-stone-600 dark:bg-stone-800';
@@ -45,6 +46,7 @@ export function CollectionDrawer({
   const { data: collections = [] } = useCollections();
   const nav = useRef<HTMLElement>(null);
   const current = collections.find((c) => c.id === active);
+  useBack(open ? onClose : null);
 
   const close = useRef(onClose);
   useEffect(() => {

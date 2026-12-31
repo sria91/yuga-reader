@@ -1,3 +1,4 @@
+import { exit, onBackButtonPress } from '@tauri-apps/api/app';
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type { Database, Row, SqlValue, Statement } from '@yuga/db';
@@ -125,6 +126,7 @@ export function createTauriAdapter(): PlatformAdapter {
     },
   };
 
+  const android = /Android/i.test(navigator.userAgent);
   return {
     info: () => invoke<PlatformInfo>('platform_info'),
     core,
@@ -141,7 +143,17 @@ export function createTauriAdapter(): PlatformAdapter {
       if (!(await textService('translate', text))) await openUrl(onlineTranslateUrl(text));
     },
     // Android's webview has no Web Speech API: its speech engine, natively.
-    speech: /Android/i.test(navigator.userAgent) ? androidSpeech : webSpeechEngine(),
+    speech: android ? androidSpeech : webSpeechEngine(),
+    ...(android && {
+      backButton: {
+        listen(onBack: () => void) {
+          const listener = onBackButtonPress(() => onBack());
+          return () => void listener.then((l) => l.unregister());
+        },
+        // Allowed in src-tauri/capabilities/default.json (core:app:allow-exit).
+        exit: () => exit(0),
+      },
+    }),
     // tauri-plugin-export: base64 crosses the same way everywhere, Android too.
     exportFile: ({ name, mime, data }) =>
       invoke<boolean>('plugin:export|save', { name, mime, data: base64(data) }),

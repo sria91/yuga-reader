@@ -29,6 +29,7 @@ pub fn list_books(root: &Path, mut on_found: impl FnMut(u32)) -> io::Result<List
             Ok(entries) => entries,
             Err(e) if first => return Err(e),
             Err(e) => {
+                listing.incomplete = true;
                 listing.skipped.push(Skipped {
                     path: rel,
                     reason: format!("Could not open the folder: {e}"),
@@ -228,6 +229,25 @@ mod tests {
     fn fails_when_the_folder_itself_is_gone() {
         let dir = tempfile::tempdir().unwrap();
         assert!(list_books(&dir.path().join("nope"), |_| {}).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn says_when_a_subfolder_could_not_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a.epub", b"x");
+        put(dir.path(), "Locked/b.epub", b"x");
+        let locked = dir.path().join("Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let listing = list_books(dir.path(), |_| {});
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let listing = listing.unwrap();
+        assert_eq!(paths(&listing), ["a.epub"]);
+        assert!(listing.incomplete);
+        assert_eq!(listing.skipped[0].path, "Locked");
+
+        assert!(!list_books(dir.path(), |_| {}).unwrap().incomplete);
     }
 
     #[cfg(unix)]

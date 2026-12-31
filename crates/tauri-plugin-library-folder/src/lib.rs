@@ -106,6 +106,9 @@ pub struct Skipped {
 pub struct Listing {
     pub files: Vec<SourceFile>,
     pub skipped: Vec<Skipped>,
+    /// Some folder couldn't be listed: books not listed may still be there.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

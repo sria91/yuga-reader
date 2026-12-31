@@ -4,7 +4,9 @@ import {
   useDeferredValue,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -22,6 +24,7 @@ import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import type { SyncResult } from '../../sync/engine.ts';
 import { useSync } from '../../sync/useSync.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
+import type { PlatformAdapter } from '../../platform/types.ts';
 import { BookGrid } from './BookGrid.tsx';
 import { useCollections } from '../../library/useCollections.ts';
 import { CollectionDialog, CollectionDrawer } from './Collections.tsx';
@@ -47,6 +50,7 @@ import {
   SyncIcon,
   StopIcon,
 } from './LibraryIcons.tsx';
+import { useBack } from '../../components/useBack.ts';
 
 const buttonClass =
   'rounded-md border border-stone-300 px-3 py-1.5 text-sm font-medium disabled:opacity-50 dark:border-stone-600';
@@ -55,6 +59,21 @@ const toolButtonClass = `${buttonClass} inline-flex items-center gap-1.5 max-sm:
 const toolLabel = 'max-sm:sr-only';
 const primaryButtonClass =
   'rounded-md bg-stone-900 px-4 py-2 text-sm font-medium text-stone-50 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900';
+
+/**
+ * Where the library was left, for coming back from a book or the statistics:
+ * the search, and how far down the page was scrolled. The sort, filter and
+ * collection are kept with the library view.
+ */
+interface ReturnPoint {
+  search: string;
+  scrollY: number;
+}
+const returnPoints = new WeakMap<PlatformAdapter, ReturnPoint>();
+/** How long to hold the place come back to while the page lays itself out. */
+const SCROLL_BACK_MS = 2000;
+/** The reader scrolling: scrolling back then stops. */
+const USER_SCROLLS = ['wheel', 'touchstart', 'keydown', 'mousedown'] as const;
 
 export function LibraryScreen({
   onOpenBook,
@@ -65,8 +84,17 @@ export function LibraryScreen({
 }) {
   const platform = usePlatform();
   const library = useLibrary();
-  const { folder, remembersAccess, scan, rescan, stopScan, chooseFolder, reconnect, scanOnStart } =
-    useLibraryFolder();
+  const {
+    folder,
+    remembersAccess,
+    scan,
+    rescan,
+    stopScan,
+    chooseFolder,
+    reconnect,
+    scanned,
+    watchSync,
+  } = useLibraryFolder();
 
   const { data: info } = useQuery({ queryKey: ['platform-info'], queryFn: () => platform.info() });
   const queryClient = useQueryClient();
@@ -74,7 +102,8 @@ export function LibraryScreen({
     queryKey: ['library-view'],
     queryFn: () => library.getLibraryView(),
   });
-  const [search, setSearch] = useState('');
+  const [returnPoint] = useState(() => returnPoints.get(platform));
+  const [search, setSearch] = useState(returnPoint?.search ?? '');
   const [editing, setEditing] = useState<string | null>(null);
   // Typing stays responsive in a large library: the grid catches up.
   const deferredSearch = useDeferredValue(search.trim());
@@ -90,6 +119,45 @@ export function LibraryScreen({
     queryKey: ['books', 'duplicate-count'],
     queryFn: async () => (await library.listBooks({ status: 'duplicates' })).length,
   });
+  // Leaving the library remembers where it was, and coming back goes there.
+  const remember = () => returnPoints.set(platform, { search, scrollY: window.scrollY });
+  const openBook =
+    onOpenBook &&
+    ((bookId: string) => {
+      remember();
+      onOpenBook(bookId);
+    });
+  const showStats =
+    onShowStats &&
+    (() => {
+      remember();
+      onShowStats();
+    });
+  const scrollBackTo = useRef(returnPoint?.scrollY ?? null);
+  const stopScrollingBack = useRef(() => {});
+  useLayoutEffect(() => {
+    const y = scrollBackTo.current;
+    if (y === null || !books) return;
+    scrollBackTo.current = null;
+    // The page lays itself out over a while (covers load, cards are measured,
+    // and the browser may shift the page to keep something in view): held
+    // there for a moment, or until the reader scrolls.
+    const until = performance.now() + SCROLL_BACK_MS;
+    let frame = 0;
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      for (const event of USER_SCROLLS) window.removeEventListener(event, stop);
+    };
+    stopScrollingBack.current = stop;
+    for (const event of USER_SCROLLS) window.addEventListener(event, stop, { passive: true });
+    const scroll = () => {
+      if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y);
+      if (performance.now() < until) frame = requestAnimationFrame(scroll);
+      else stop();
+    };
+    scroll();
+  }, [books]);
+  useEffect(() => () => stopScrollingBack.current(), []);
   const status = view?.status ?? 'all';
   const filtered = !!search.trim() || (view?.status ?? 'all') !== 'all' || !!view?.collection;
   const { data: collections } = useCollections();
@@ -121,6 +189,7 @@ export function LibraryScreen({
     setSelected(new Set());
     setAnchor(null);
   };
+  useBack(selecting ? stopSelecting : null);
   const selectAll = () => setSelected(new Set((books ?? []).map((b) => b.id)));
   const select = (index: number, range: boolean) => {
     if (!books?.[index]) return;
@@ -160,7 +229,9 @@ export function LibraryScreen({
 
   const sync = useSync(folder?.access === 'granted');
   const { nudge: nudgeSync, available: canSync } = sync;
-  useEffect(() => scanOnStart(canSync ? nudgeSync : undefined), [scanOnStart, canSync, nudgeSync]);
+  useEffect(() => {
+    if (canSync) watchSync(nudgeSync);
+  }, [watchSync, canSync, nudgeSync]);
   const [synced, setSynced] = useState<{ text: string; problem?: true } | null>(null);
   const syncNow = async () => {
     setSynced(null);
@@ -258,7 +329,11 @@ export function LibraryScreen({
               type="button"
               // Without lasting access the picked files are a snapshot: rescanning means picking again.
               onClick={() =>
-                scanning ? stopScan() : void (remembersAccess ? rescan() : reconnect())
+                scanning
+                  ? stopScan()
+                  : void (remembersAccess
+                      ? rescan()
+                      : reconnect().then((ok) => (ok ? rescan() : undefined)))
               }
               className={toolButtonClass}
             >
@@ -295,8 +370,8 @@ export function LibraryScreen({
                 ...(canSync
                   ? [{ label: 'Sync now', icon: <SyncIcon />, onSelect: () => void syncNow() }]
                   : []),
-                ...(onShowStats
-                  ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: onShowStats }]
+                ...(showStats
+                  ? [{ label: 'Reading statistics', icon: <StatsIcon />, onSelect: showStats }]
                   : []),
                 {
                   label: 'Export all annotations as Markdown…',
@@ -377,7 +452,7 @@ export function LibraryScreen({
             <BookGrid
               books={books}
               // Removed books aren't opened or edited: restore them first.
-              onOpenBook={status === 'removed' ? undefined : onOpenBook}
+              onOpenBook={status === 'removed' ? undefined : openBook}
               onEditBook={status === 'removed' ? undefined : setEditing}
               selected={selecting ? selected : undefined}
               onSelect={select}
@@ -434,11 +509,24 @@ export function LibraryScreen({
                 <p className="text-lg font-medium">Looking for books…</p>
               ) : (
                 <>
-                  <p className="text-lg font-medium">No books found</p>
+                  <p className="text-lg font-medium">
+                    {scanned ? 'No books found' : 'No books yet'}
+                  </p>
                   {folder.access === 'granted' && (
                     <p className="text-sm text-stone-500 dark:text-stone-400">
-                      Add EPUB files to “{folder.folder?.name}”, then rescan.
+                      {scanned
+                        ? `Add EPUB files to “${folder.folder?.name}”, then rescan.`
+                        : `Yuga looks for books in “${folder.folder?.name}” only when you ask it to.`}
                     </p>
+                  )}
+                  {folder.access === 'granted' && !scanned && (
+                    <button
+                      type="button"
+                      onClick={() => void rescan()}
+                      className={primaryButtonClass}
+                    >
+                      Scan for books
+                    </button>
                   )}
                 </>
               )}
@@ -725,7 +813,7 @@ function ScanSummaryView({ summary }: { summary: ScanSummary }) {
     <div className="py-2 text-sm">
       <p>
         {stopped
-          ? `Scan stopped${parts.length ? `: ${parts.join(' · ')}` : ''}. Yuga won’t rescan on its own until you click Rescan.`
+          ? `Scan stopped${parts.length ? `: ${parts.join(' · ')}` : ''}. Click Rescan to finish.`
           : parts.length
             ? `${parts.join(' · ')}.`
             : 'Library is up to date.'}

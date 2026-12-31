@@ -126,7 +126,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 - Metadata editing (title, authors, series, tags, cover replacement), kept in the library, not written into the files (ADR-0004).
 - Collections (manual and smart rules), sorting, filtering, multi-select bulk actions.
 - Full-text library search (FTS5) with instant results.
-- Folder watch (rescan on change), Calibre library import (desktop): books added from `metadata.db` without reading them, and Calibre's details and covers copied by hand (ADR-0006).
+- Folder watch (for sync files; books are rescanned only by hand), Calibre library import (desktop): books added from `metadata.db` without reading them, and Calibre's details and covers copied by hand (ADR-0006).
 - Remove from library and archive, without touching the files; duplicate detection by title and authors (ADR-0005).
 
 **Exit:** a 5,000-book library folder scans and stays responsive (see performance budgets, §6.8).

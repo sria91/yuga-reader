@@ -1,7 +1,7 @@
 import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it, vi } from 'vitest';
 import { calibreBook, createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
-import type { CalibreBook } from '../platform/types.ts';
+import { NOT_DOWNLOADED, type CalibreBook } from '../platform/types.ts';
 import {
   authorSortName,
   BookEditError,
@@ -211,6 +211,77 @@ describe('library scan', () => {
     expect(summary.added).toBe(1);
     expect(summary.failed).toEqual([{ path: 'a.epub', reason: 'device not ready' }]);
     expect(await titles(library)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('waits on an offline cloud drive once, not for every new file, and hides nothing', async () => {
+    const { platform, library } = await scanned({ 'pride.epub': 'pride' });
+    // Moved, and three new books: none of them on the device.
+    platform.source.move('pride.epub', 'Austen/pride.epub');
+    platform.source.put('a.epub', 'emma');
+    platform.source.put('b.epub', 'untitled');
+    const read = vi.spyOn(platform.source, 'read').mockImplementation(async () => {
+      throw new Error(NOT_DOWNLOADED);
+    });
+    const summary = await library.scan();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ added: 0, removed: 0 });
+    expect(summary.failed.map((f) => f.reason)).toEqual([
+      NOT_DOWNLOADED,
+      NOT_DOWNLOADED,
+      NOT_DOWNLOADED,
+    ]);
+    expect(await titles(library)).toEqual(['Pride and Prejudice']);
+
+    read.mockRestore();
+    expect(await library.scan()).toMatchObject({ added: 2, removed: 0, restored: 0 });
+  });
+
+  it('keeps a changed book it cannot read now, as it was', async () => {
+    const { platform, library } = await scanned({ 'emma.epub': 'emma', 'pride.epub': 'pride' });
+    platform.source.put('emma.epub', 'emma'); // changed on another device
+    vi.spyOn(platform.source, 'read').mockImplementationOnce(async () => {
+      throw new Error('device not ready');
+    });
+    expect(await library.scan()).toMatchObject({ removed: 0, unchanged: 2 });
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
+  });
+
+  it('hides no book when some folder could not be listed', async () => {
+    const { platform, library } = await scanned({ 'emma.epub': 'emma', 'pride.epub': 'pride' });
+    platform.source.files.delete('emma.epub');
+    const list = platform.source.list.bind(platform.source);
+    vi.spyOn(platform.source, 'list').mockImplementationOnce(async (onProgress) => ({
+      ...(await list(onProgress)),
+      skipped: [{ path: 'Austen', reason: 'Could not open the folder: offline' }],
+      incomplete: true,
+    }));
+    expect(await library.scan()).toMatchObject({ removed: 0 });
+    expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
+    // Listed in full again: gone.
+    expect(await library.scan()).toMatchObject({ removed: 1 });
+  });
+
+  it('reads a few books at once where the platform inspects them', async () => {
+    const files = {
+      'a.epub': 'pride',
+      'b.epub': 'emma',
+      'c.epub': 'untitled',
+      'd.epub': 'svgCover',
+    };
+    const platform = await createFakeLibraryPlatform(BOOKS, files);
+    const { source, core } = platform;
+    let running = 0;
+    let most = 0;
+    Object.assign(source, {
+      async inspect(ref: string) {
+        most = Math.max(most, ++running);
+        await new Promise((r) => setTimeout(r, 10));
+        running--;
+        return { ...(await core.inspect(source.files.get(ref)!.bytes)), cover: null };
+      },
+    });
+    expect(await createLibrary(platform).scan()).toMatchObject({ added: 4 });
+    expect(most).toBe(3);
   });
 
   it('commits new books in groups, and keeps the rest when one will not insert', async () => {

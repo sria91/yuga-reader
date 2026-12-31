@@ -13,6 +13,7 @@ import type {
   SkippedFile,
   SourceFile,
 } from '../platform/types.ts';
+import { isNotDownloaded } from '../platform/types.ts';
 import { createAnnotations, type Annotations } from './annotations.ts';
 import { createReadingStats, type ReadingStats } from './readingStats.ts';
 import { collectionFilter, createCollections, type Collections } from './collections.ts';
@@ -595,26 +596,45 @@ export function createLibrary(platform: PlatformAdapter): Library {
       if (pending.length >= FLUSH_BOOKS || Date.now() - flushedAt >= FLUSH_MS) await flush();
     }
 
-    // One book in memory at a time, plus the next one being read.
-    const readAt = (i: number) =>
-      i < toRead.length
-        ? inspectFile(toRead[i]!.ref).then(
+    // Read ahead: a few at once where the platform inspects books where they
+    // are (a cloud drive sends files faster several at a time), and one book
+    // in memory at a time, plus the next, where the bytes come here.
+    const ahead = source.inspect ? READ_AHEAD : 1;
+    // Once one file couldn't come down from the cloud drive, the rest
+    // wouldn't either: they aren't waited for.
+    let notDownloaded: unknown = null;
+    const reads: Promise<{ book: Awaited<ReturnType<typeof inspectFile>> } | { error: unknown }>[] =
+      [];
+    const readAt = (i: number) => {
+      if (i >= toRead.length || reads[i]) return;
+      reads[i] = notDownloaded
+        ? Promise.resolve({ error: notDownloaded })
+        : inspectFile(toRead[i]!.ref).then(
             (book) => ({ book }),
-            (error: unknown) => ({ error }),
-          )
-        : null;
-    let next = summary.stopped ? null : readAt(0);
+            (error: unknown) => {
+              if (isNotDownloaded(error)) notDownloaded ??= error;
+              return { error };
+            },
+          );
+    };
     for (const [i, file] of (summary.stopped ? [] : toRead).entries()) {
       onProgress?.({ phase: 'reading', done: fromCalibre.length + i, total });
+      for (let j = i; j < i + ahead; j++) readAt(j);
       // A slow read (a file still downloading) mustn't hold up stopping.
-      const read = await Promise.race([next!, stopped]);
+      const read = await Promise.race([reads[i]!, stopped]);
       if (read === STOPPED || signal?.aborted) {
         summary.stopped = true;
         break;
       }
-      next = readAt(i + 1);
+      delete reads[i];
       try {
-        if ('error' in read) throw read.error;
+        if ('error' in read) {
+          // A book whose file changed but can't be read now stays as it was,
+          // rather than go missing: it is still in the folder.
+          const atRef = present.get(file.ref);
+          if (atRef) claimed.add(atRef.id);
+          throw read.error;
+        }
         const { inspection, cover } = read.book;
         const known = byHash.get(inspection.contentHash);
         if (known && claimed.has(known.id)) {
@@ -653,8 +673,11 @@ export function createLibrary(platform: PlatformAdapter): Library {
     if (total && !summary.stopped) onProgress?.({ phase: 'reading', done: total, total });
 
     // A stopped scan hasn't looked for moved books among the files it didn't
-    // read, so it can't tell which books are gone.
-    const gone = summary.stopped ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
+    // read, so it can't tell which books are gone; nor can one that couldn't
+    // list every folder, or get every new file from the cloud drive (one may
+    // be a book that moved).
+    const unsure = summary.stopped || !!listing.incomplete || notDownloaded !== null;
+    const gone = unsure ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
     if (gone.length) {
       await db.batch(
         gone.map((r) => ({
@@ -1019,6 +1042,9 @@ export function createLibrary(platform: PlatformAdapter): Library {
 }
 
 const STOPPED = Symbol('stopped');
+
+/** How many books a scan reads at once, where the platform inspects them. */
+const READ_AHEAD = 3;
 
 /**
  * What stands for the content hash of a book added from Calibre without being

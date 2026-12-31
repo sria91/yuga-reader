@@ -5,7 +5,9 @@
 //!   read, not only the size the ZIP header claims;
 //! - manifest paths are percent-decoded and normalised, and a path that
 //!   leaves the archive root is rejected;
-//! - XML with a DTD is rejected, so entity-expansion attacks cannot run.
+//! - XML with a DTD that declares anything is rejected, so entity-expansion
+//!   attacks cannot run; a bare `<!DOCTYPE …>`, common in real books, is
+//!   dropped before parsing.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -13,7 +15,7 @@ use std::io::{Cursor, Read};
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::Serialize;
 
-use crate::container::{ContainerError, verify_epub_container};
+use crate::container::{ContainerError, open_archive, verify_epub_container};
 
 const NS_CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 const NS_OPF: &str = "http://www.idpf.org/2007/opf";
@@ -113,8 +115,7 @@ pub struct Epub<'a> {
 impl<'a> Epub<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, EpubError> {
         verify_epub_container(bytes)?;
-        let mut archive =
-            zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| ContainerError::NotZip)?;
+        let mut archive = open_archive(bytes)?;
 
         let container_name = "META-INF/container.xml";
         let container_xml = read_entry(&mut archive, container_name, MAX_XML_BYTES)?;
@@ -184,7 +185,34 @@ fn xml_text(name: &str, bytes: &[u8]) -> Result<String, EpubError> {
         name: name.to_owned(),
         reason: "not UTF-8".to_owned(),
     })?;
-    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned())
+    Ok(without_bare_doctype(
+        text.strip_prefix('\u{feff}').unwrap_or(text),
+    ))
+}
+
+/// `text` without its `<!DOCTYPE …>`, if that declares nothing (no internal
+/// subset: `<!DOCTYPE package PUBLIC "…" "…">`). External DTDs are never
+/// fetched, so dropping it changes nothing. One with an internal subset
+/// (`[…]`, where entities are declared) is kept, for the parser to refuse.
+fn without_bare_doctype(text: &str) -> String {
+    let Some(start) = text.find("<!DOCTYPE") else {
+        return text.to_owned();
+    };
+    let mut quote = None;
+    for (i, c) in text[start..].char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[') => break,
+            (None, '>') => {
+                let end = start + i + 1;
+                return format!("{}{}", &text[..start], &text[end..]);
+            }
+            _ => {}
+        }
+    }
+    text.to_owned()
 }
 
 fn parse_xml<'i>(name: &str, text: &'i str) -> Result<Document<'i>, EpubError> {
@@ -685,6 +713,19 @@ mod tests {
         assert_eq!(
             resolve_path("OEBPS", "./a/../b.jpg#frag"),
             Ok("OEBPS/b.jpg".into())
+        );
+    }
+
+    #[test]
+    fn reads_xml_with_a_doctype_that_declares_nothing() {
+        let opf = format!(
+            "<?xml version=\"1.0\"?>\n<!DOCTYPE package PUBLIC \"+//ISBN 0-9673008-1-9//DTD OEB 1.2 Package//EN\" \"http://openebook.org/dtds/oeb-1.2/oebpkg12.dtd\">{}",
+            EPUB3_OPF.trim_start_matches("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        );
+        assert!(read_metadata(&epub(&opf, &[])).is_ok());
+        assert_eq!(
+            without_bare_doctype("<!DOCTYPE container SYSTEM 'a>b.dtd'><container/>"),
+            "<container/>"
         );
     }
 

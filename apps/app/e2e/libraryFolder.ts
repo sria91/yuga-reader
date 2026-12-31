@@ -92,7 +92,7 @@ export async function libraryFolder(page: Page, testInfo: TestInfo) {
       }, path);
     },
 
-    /** From the empty library: choose the folder and wait for the first scan. */
+    /** From the empty library: choose the folder and wait for the scan of it. */
     async choose() {
       await withPicker(() => page.getByRole('button', { name: 'Choose folder' }).click());
       await expect(page.getByRole('status')).not.toHaveText(/Scanning/);

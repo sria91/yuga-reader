@@ -3,7 +3,11 @@ package dev.yuga.libraryfolder
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import androidx.activity.result.ActivityResult
@@ -19,6 +23,10 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /** Larger files are skipped rather than read into memory (MAX_BOOK_BYTES in lib.rs). */
 private const val MAX_BOOK_BYTES = 512L * 1024 * 1024
@@ -33,6 +41,20 @@ private const val NEEDS_WRITE =
 private const val PREFS = "yuga.library-folder"
 private const val TREE = "tree"
 private const val NAME = "name"
+/**
+ * How long a cloud drive may take to start sending a book, or go quiet in the
+ * middle of one, before the read gives up: offline, it may never answer. The
+ * message starts as NOT_DOWNLOADED in the app's platform/types.ts, so the
+ * scan stops waiting on the drive for the rest.
+ */
+private const val READ_STALL_MS = 20_000L
+private const val NOT_DOWNLOADED =
+  "Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online"
+/** How long a folder's listing may take, and how long to wait for one the provider is still loading. */
+private const val LIST_TIMEOUT_MS = 20_000L
+private const val LIST_LOADING_MS = 10_000L
+/** Books read at once: a cloud drive sends files faster several at a time (READ_AHEAD in library.ts). */
+private const val READERS = 3
 
 @InvokeArg
 class ReadArgs {
@@ -69,8 +91,13 @@ private fun syncParts(path: String): List<String> {
 class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   private val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
   private val resolver = activity.contentResolver
-  // Listing and copying can take a while: never on the main thread, one at a time.
+  // Listing and sync files can take a while: never on the main thread, one at a time.
   private val worker = Executors.newSingleThreadExecutor()
+  // Books are copied on their own threads, a few at once, so a slow download
+  // holds up neither the other books nor syncing.
+  private val readers = Executors.newFixedThreadPool(READERS)
+  // Gives up on reads and listings that stall (a cloud drive offline).
+  private val watchdog = Executors.newSingleThreadScheduledExecutor()
   private val openDir = File(activity.cacheDir, "open").also { dir ->
     // Copies Rust did not get to delete (a crash mid-read).
     worker.execute { dir.listFiles()?.forEach { it.delete() } }
@@ -183,17 +210,23 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     // Breadth-first over (document id, path relative to the folder).
     val pending = ArrayDeque(listOf(DocumentsContract.getTreeDocumentId(tree) to ""))
     var first = true
+    var incomplete = false
     while (pending.isNotEmpty()) {
       val (dirId, rel) = pending.removeFirst()
       val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId)
-      val cursor = try {
-        resolver.query(children, columns, null, null, null)
+      val (cursor, loaded) = try {
+        listChildren(children, columns)
       } catch (e: Exception) {
         if (first) throw e
+        incomplete = true
         skipped.put(skip(rel, "Could not open the folder: ${e.message}"))
         continue
       }
       first = false
+      if (!loaded) {
+        incomplete = true
+        skipped.put(skip(rel, "The cloud drive hasn’t listed all of this folder yet; rescan when it’s online"))
+      }
       cursor?.use {
         while (it.moveToNext()) {
           val id = it.getString(0) ?: continue
@@ -221,38 +254,86 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
     }
-    return JSObject().put("files", files).put("skipped", skipped)
+    return JSObject().put("files", files).put("skipped", skipped).put("incomplete", incomplete)
+  }
+
+  /**
+   * A folder's children, and whether the provider had all of them: a cloud
+   * drive may answer with what it has cached while it fetches the rest
+   * (EXTRA_LOADING), and is asked again for a while; offline, it may not
+   * answer at all, and is given up on after LIST_TIMEOUT_MS.
+   */
+  private fun listChildren(children: Uri, columns: Array<String>): Pair<Cursor?, Boolean> {
+    val until = SystemClock.elapsedRealtime() + LIST_LOADING_MS
+    while (true) {
+      val cancel = CancellationSignal()
+      val timer = watchdog.schedule({ cancel.cancel() }, LIST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      val cursor = try {
+        resolver.query(children, columns, null, null, null, cancel)
+      } catch (e: android.os.OperationCanceledException) {
+        throw IllegalStateException("The cloud drive didn’t answer; it may be offline")
+      } finally {
+        timer.cancel(false)
+      }
+      val loading = cursor?.extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true
+      if (!loading) return cursor to true
+      if (SystemClock.elapsedRealtime() >= until) return cursor to false
+      cursor?.close()
+      Thread.sleep(500)
+    }
   }
 
   private fun skip(path: String, reason: String) = JSObject().put("path", path).put("reason", reason)
 
-  /** Copies the book into the app's cache; Rust reads that file and deletes it. */
+  /**
+   * Copies the book into the app's cache; Rust reads that file and deletes it.
+   * A cloud drive that stops sending it for READ_STALL_MS (offline, say) is
+   * given up on, with NOT_DOWNLOADED.
+   */
   @Command
   fun read(invoke: Invoke) {
     val tree = tree() ?: return invoke.reject("No library folder is chosen")
     val args = invoke.parseArgs(ReadArgs::class.java)
-    worker.execute {
+    readers.execute {
       val out = File(openDir.apply { mkdirs() }, "${UUID.randomUUID()}.epub")
+      val cancel = CancellationSignal()
+      val file = AtomicReference<ParcelFileDescriptor?>(null)
+      val lastProgress = AtomicLong(SystemClock.elapsedRealtime())
+      val stalled = AtomicBoolean(false)
+      val check = watchdog.scheduleWithFixedDelay({
+        if (SystemClock.elapsedRealtime() - lastProgress.get() >= READ_STALL_MS && !stalled.getAndSet(true)) {
+          cancel.cancel()
+          // Unblocks a read waiting on the drive.
+          try { file.get()?.close() } catch (_: Exception) {}
+        }
+      }, 1, 1, TimeUnit.SECONDS)
       try {
         val doc = DocumentsContract.buildDocumentUriUsingTree(tree, args.ref)
-        val input = resolver.openInputStream(doc) ?: throw IllegalStateException("The file could not be opened")
-        input.use { src ->
+        val opened = resolver.openFileDescriptor(doc, "r", cancel)
+          ?: throw IllegalStateException("The file could not be opened")
+        file.set(opened)
+        lastProgress.set(SystemClock.elapsedRealtime())
+        ParcelFileDescriptor.AutoCloseInputStream(opened).use { src ->
           out.outputStream().use { dst ->
             val buffer = ByteArray(64 * 1024)
             var total = 0L
             while (true) {
               val n = src.read(buffer)
               if (n < 0) break
+              lastProgress.set(SystemClock.elapsedRealtime())
               total += n
               if (total > MAX_BOOK_BYTES) throw IllegalStateException("The file is larger than 512 MiB")
               dst.write(buffer, 0, n)
             }
           }
         }
+        if (stalled.get()) throw IllegalStateException(NOT_DOWNLOADED)
         invoke.resolve(JSObject().put("path", out.absolutePath))
       } catch (e: Exception) {
         out.delete()
-        invoke.reject(e.message ?: "The file could not be read")
+        invoke.reject(if (stalled.get()) NOT_DOWNLOADED else e.message ?: "The file could not be read")
+      } finally {
+        check.cancel(false)
       }
     }
   }

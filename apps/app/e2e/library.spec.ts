@@ -59,8 +59,38 @@ test('scans the chosen folder recursively and keeps it after reload', async ({
     await expect(page.getByText(/can’t keep access to a folder between visits/)).toBeVisible();
     await folder.regainAccess();
   }
-  // The scan on start (or after regaining access) finds nothing new.
+  // No scan on start, or on regaining access: only by hand, which finds nothing new.
+  await expect(page.getByRole('status')).toBeEmpty();
+  await folder.rescan();
   await expect(page.getByRole('status')).toHaveText('Library is up to date.');
+});
+
+test('the Library button goes back to the search and the place in it', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 640 });
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/scripted-content.epub');
+  await folder.put('c.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('Ada');
+  await expect(page.getByRole('article')).toHaveCount(3);
+
+  const last = page.getByRole('article').last().getByRole('button').first();
+  await last.scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
+  const shownAt = (await last.boundingBox())!.y;
+  await last.click();
+  await expect(page.getByTestId('reader-progress')).toHaveText(/\d/);
+  await page.getByRole('button', { name: 'Library' }).click();
+
+  await expect(page.getByRole('searchbox', { name: 'Search library' })).toHaveValue('Ada');
+  // The book is where it was on the screen.
+  await expect
+    .poll(async () => Math.round((await last.boundingBox())?.y ?? -1))
+    .toBe(Math.round(shownAt));
 });
 
 test('a rescan adds new books and hides removed ones, which come back at their place', async ({
@@ -274,19 +304,20 @@ test('selects several books and tags, collects and marks them at once', async ({
   await expect(page.getByRole('article')).toHaveCount(2);
 });
 
-test('picks up a book added to the folder without a rescan, where it can watch', async ({
-  page,
-}, testInfo) => {
+test('leaves books added to the folder until Rescan', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();
-  const watchable = await page.evaluate(() => 'FileSystemObserver' in window);
-  test.skip(!watchable, 'This browser can’t watch a folder: it rescans on returning instead.');
   await folder.put('a.epub', VOYAGE);
   await folder.choose();
   await expect(page.getByRole('article')).toHaveCount(1);
 
   await folder.put('More/b.epub', 'hostile/external-links.epub');
-  await expect(page.getByRole('article')).toHaveCount(2, { timeout: 10_000 });
+  // Long enough for a watched folder's change to have settled.
+  await page.waitForTimeout(3000);
+  await expect(page.getByRole('article')).toHaveCount(1);
+
+  await folder.rescan();
+  await expect(page.getByRole('article')).toHaveCount(2);
   await expect(page.getByRole('status')).toContainText('1 book added');
 });
 
@@ -351,6 +382,7 @@ test('a removed book stays out of the library through reloads and rescans until 
 
   await page.reload();
   if (!folder.remembersAccess) await folder.regainAccess();
+  await folder.rescan();
   await expect(page.getByRole('status')).toContainText('up to date', { timeout: 15_000 });
   await expect(page.getByRole('article')).toHaveCount(1);
 

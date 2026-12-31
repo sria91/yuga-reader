@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,6 +13,16 @@ import { syncOnce } from '../../sync/engine.ts';
 import { folderTransport } from '../../sync/folderTransport.ts';
 import { memoryCloudFolder } from '../../test/memoryCloudFolder.ts';
 import { LibraryScreen } from './LibraryScreen.tsx';
+
+/** Renders the library and scans its folder, as pressing Rescan does. */
+async function renderScanned(
+  ui: React.ReactElement,
+  platform: Awaited<ReturnType<typeof createFakeLibraryPlatform>>,
+) {
+  const rendered = await renderWithProviders(ui, platform);
+  await userEvent.click(await screen.findByRole('button', { name: 'Rescan' }));
+  return rendered;
+}
 
 const EMMA = {
   emma: { title: 'Emma', authors: [{ name: 'Jane Austen', sortName: null, role: 'aut' }] },
@@ -43,7 +53,7 @@ describe('LibraryScreen', () => {
 
   it('shows the scan’s result as a toast, which stays closed', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    const { unmount } = await renderWithProviders(<LibraryScreen />, platform);
+    const { unmount } = await renderScanned(<LibraryScreen />, platform);
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('1 book added.'));
     await userEvent.click(
       within(screen.getByRole('status')).getByRole('button', { name: 'Dismiss' }),
@@ -66,9 +76,14 @@ describe('LibraryScreen', () => {
     expect(platform.source.reads).toEqual([]);
   });
 
-  it('scans a chosen folder on start, and again on Rescan', async () => {
+  it('never scans on start, only on Rescan', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
     await renderWithProviders(<LibraryScreen />, platform);
+    expect(await screen.findByRole('button', { name: 'Scan for books' })).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(platform.source.reads).toEqual([]);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
     expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
 
     platform.source.put('pride.epub', 'pride');
@@ -84,14 +99,14 @@ describe('LibraryScreen', () => {
 
   it('says when a scan finds nothing new', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, {});
-    await renderWithProviders(<LibraryScreen />, platform);
+    await renderScanned(<LibraryScreen />, platform);
     expect(await screen.findByText('No books found')).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent('Library is up to date.'),
     );
   });
 
-  it('asks for permission again instead of scanning, then scans', async () => {
+  it('asks for permission again, then scans on Rescan', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
     platform.source.permission = 'prompt';
     await renderWithProviders(<LibraryScreen />, platform);
@@ -101,6 +116,7 @@ describe('LibraryScreen', () => {
     expect(platform.source.reads).toEqual([]);
 
     await userEvent.click(allow);
+    await userEvent.click(await screen.findByRole('button', { name: 'Rescan' }));
     expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
   });
 
@@ -127,7 +143,7 @@ describe('LibraryScreen', () => {
         'b.epub': 'pride',
         'c.epub': 'dune',
       });
-      await renderWithProviders(<LibraryScreen />, platform);
+      await renderScanned(<LibraryScreen />, platform);
       await screen.findByRole('button', { name: /^Dune/ });
       return platform;
     }
@@ -182,7 +198,7 @@ describe('LibraryScreen', () => {
 
     async function openEditor() {
       const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-      await renderWithProviders(<LibraryScreen />, platform);
+      await renderScanned(<LibraryScreen />, platform);
       await screen.findByRole('button', { name: /^Emma/ });
       await userEvent.click(screen.getByRole('button', { name: 'Edit details' }));
       const dialog = await screen.findByRole('dialog', { name: 'Edit book details' });
@@ -277,7 +293,7 @@ describe('LibraryScreen', () => {
         'b.epub': 'pride',
         'c.epub': 'dune',
       });
-      await renderWithProviders(<LibraryScreen />, platform);
+      await renderScanned(<LibraryScreen />, platform);
       await screen.findByRole('button', { name: /^Dune/ });
       return platform;
     }
@@ -423,6 +439,37 @@ describe('LibraryScreen', () => {
   });
 });
 
+describe('coming back to the library', () => {
+  it('finds the search and the place it was left at', async () => {
+    const platform = await createFakeLibraryPlatform(EMMA, {
+      'emma.epub': 'emma',
+      'pride.epub': 'pride',
+    });
+    const onOpenBook = vi.fn();
+    await renderScanned(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await screen.findByRole('button', { name: /^Pride/ });
+    await userEvent.type(screen.getByRole('searchbox'), 'aust');
+    await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(1));
+    Object.defineProperty(window, 'scrollY', { value: 640, configurable: true });
+    const scrollTo = vi.spyOn(window, 'scrollTo');
+    try {
+      await userEvent.click(screen.getByRole('button', { name: /^Emma/ }));
+      expect(onOpenBook).toHaveBeenCalled();
+      cleanup();
+      // The book's page was at the top.
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true });
+
+      await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+      expect(await screen.findByRole('searchbox')).toHaveValue('aust');
+      await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(1));
+      expect(scrollTo).toHaveBeenCalledWith(0, 640);
+    } finally {
+      scrollTo.mockRestore();
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true });
+    }
+  });
+});
+
 describe('selecting books', () => {
   const SHELF = {
     ...EMMA,
@@ -437,7 +484,7 @@ describe('selecting books', () => {
       'c.epub': 'dune',
     });
     const onOpenBook = vi.fn();
-    await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await renderScanned(<LibraryScreen onOpenBook={onOpenBook} />, platform);
     await screen.findByRole('button', { name: /^Dune/ });
     await userEvent.click(screen.getByRole('button', { name: 'Select' }));
     const bar = screen.getByRole('region', { name: 'Selected books' });
@@ -536,81 +583,29 @@ describe('selecting books', () => {
   });
 });
 
-describe('watching the folder', () => {
-  // A rescan waits for the folder to go quiet (QUIET_MS) first.
-  const settled = { timeout: 5000 };
+describe('changes to the folder', () => {
+  it('wait for Rescan, where the folder is watched or not', async () => {
+    for (const watchable of [true, false]) {
+      const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
+      platform.source.watchable = watchable;
+      const { unmount } = await renderScanned(<LibraryScreen />, platform);
+      await screen.findByRole('button', { name: /^Emma/ });
+      const reads = platform.source.reads.length;
 
-  it('rescans on its own when books are added to or removed from the folder', async () => {
-    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    await renderWithProviders(<LibraryScreen />, platform);
-    await screen.findByRole('button', { name: /^Emma/ });
+      platform.source.put('pride.epub', 'pride');
+      platform.source.change();
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((r) => setTimeout(r, 1600));
+      expect(platform.source.reads.length).toBe(reads);
+      expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
 
-    platform.source.put('Austen/pride.epub', 'pride');
-    platform.source.change();
-    platform.source.files.delete('emma.epub');
-    platform.source.change();
-    expect(
-      await screen.findByRole('button', { name: /^Pride and Prejudice/ }, settled),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^Emma/ })).not.toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(
-      '1 book added · 1 no longer in the folder.',
-    );
-  });
-
-  it('scans again when the folder changes during a scan', async () => {
-    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    await renderWithProviders(<LibraryScreen />, platform);
-    await screen.findByRole('button', { name: /^Emma/ });
-
-    // Held in the middle of a scan, until released.
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
-    const list = platform.source.list.bind(platform.source);
-    platform.source.list = async (onProgress) => {
-      platform.source.list = list;
-      await held;
-      return list(onProgress);
-    };
-    await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
-    expect(screen.getByRole('button', { name: 'Stop scan' })).toBeEnabled();
-    platform.source.put('pride.epub', 'pride');
-    platform.source.change();
-    await new Promise((r) => setTimeout(r, 1600));
-    release();
-    expect(
-      await screen.findByRole('button', { name: /^Pride and Prejudice/ }, settled),
-    ).toBeInTheDocument();
-  });
-
-  it('rescans on returning to the app where the folder cannot be watched', async () => {
-    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    platform.source.watchable = false;
-    await renderWithProviders(<LibraryScreen />, platform);
-    await screen.findByRole('button', { name: /^Emma/ });
-
-    platform.source.put('pride.epub', 'pride');
-    platform.source.change();
-    await new Promise((r) => setTimeout(r, 1600));
-    expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
-
-    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
-    document.dispatchEvent(new Event('visibilitychange'));
-    expect(await screen.findByRole('button', { name: /^Pride and Prejudice/ })).toBeInTheDocument();
-  });
-
-  it('never rescans a folder it can no longer read', async () => {
-    const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    await renderWithProviders(<LibraryScreen />, platform);
-    await screen.findByRole('button', { name: /^Emma/ });
-    const reads = platform.source.reads.length;
-
-    platform.source.permission = 'prompt';
-    platform.source.put('pride.epub', 'pride');
-    platform.source.change();
-    await new Promise((r) => setTimeout(r, 1800));
-    expect(platform.source.reads.length).toBe(reads);
-    expect(screen.queryByText(/Scan failed/)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
+      expect(
+        await screen.findByRole('button', { name: /^Pride and Prejudice/ }),
+      ).toBeInTheDocument();
+      unmount();
+    }
   });
 });
 
@@ -627,7 +622,7 @@ describe('archive, remove and duplicates', () => {
       'c.epub': 'copy',
     });
     const onOpenBook = vi.fn();
-    await renderWithProviders(<LibraryScreen onOpenBook={onOpenBook} />, platform);
+    await renderScanned(<LibraryScreen onOpenBook={onOpenBook} />, platform);
     await screen.findByRole('button', { name: /^Pride/ });
     return { platform, onOpenBook };
   }
@@ -720,7 +715,7 @@ describe('importing from Calibre', () => {
 
   it('offers no import where the folder has no Calibre library', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    await renderWithProviders(<LibraryScreen />, platform);
+    await renderScanned(<LibraryScreen />, platform);
     await screen.findByRole('button', { name: /^Emma/ });
     expect(screen.queryByRole('button', { name: 'Import from Calibre' })).not.toBeInTheDocument();
   });
@@ -794,25 +789,17 @@ describe('stopping', () => {
       'b-pride.epub': 'pride',
     });
     const release = holdRead(platform, 'b-pride.epub');
-    await renderWithProviders(<LibraryScreen />, platform);
+    await renderScanned(<LibraryScreen />, platform);
     expect(await screen.findByText('Scanning… reading 1 of 2')).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: 'Stop scan' }));
     expect(await screen.findByRole('button', { name: /^Emma/ })).toBeInTheDocument();
     expect(
-      await screen.findByText(
-        'Scan stopped: 1 book added. Yuga won’t rescan on its own until you click Rescan.',
-      ),
+      await screen.findByText('Scan stopped: 1 book added. Click Rescan to finish.'),
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Pride/ })).not.toBeInTheDocument();
     release();
-
-    // Changes to the folder wait for a rescan by hand.
     platform.source.put('c.epub', 'emma-copy');
-    platform.source.change();
-    await new Promise((r) => setTimeout(r, 1700));
-    expect(screen.getByRole('button', { name: 'Rescan' })).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent('Scan stopped');
 
     await userEvent.click(screen.getByRole('button', { name: 'Rescan' }));
     expect(await screen.findByRole('button', { name: /^Pride/ })).toBeInTheDocument();
@@ -911,7 +898,7 @@ describe('exporting every book’s annotations', () => {
   it('says when there is nothing to export', async () => {
     const user = userEvent.setup();
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
-    await renderWithProviders(<LibraryScreen />, platform);
+    await renderScanned(<LibraryScreen />, platform);
     await screen.findByRole('button', { name: /^Emma/ });
     await user.click(screen.getByRole('button', { name: 'More' }));
     await user.click(screen.getByRole('menuitem', { name: /as JSON/ }));
@@ -939,7 +926,7 @@ describe('sync', () => {
     Object.assign(platform.source, { syncFiles: cloud.device() });
     cloud.deliver();
     const user = userEvent.setup();
-    await renderWithProviders(<LibraryScreen />, platform);
+    await renderScanned(<LibraryScreen />, platform);
     expect(
       await screen.findByRole('button', { name: /^Emma \(annotated\)/ }, { timeout: 5000 }),
     ).toBeInTheDocument();
@@ -952,7 +939,7 @@ describe('sync', () => {
   it('offers no sync where the platform can’t write the folder', async () => {
     const platform = await createFakeLibraryPlatform(EMMA, { 'emma.epub': 'emma' });
     const user = userEvent.setup();
-    await renderWithProviders(<LibraryScreen />, platform);
+    await renderScanned(<LibraryScreen />, platform);
     await screen.findByRole('button', { name: /^Emma/ });
     await user.click(screen.getByRole('button', { name: 'More' }));
     expect(screen.queryByRole('menuitem', { name: 'Sync now' })).not.toBeInTheDocument();

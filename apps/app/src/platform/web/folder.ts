@@ -261,6 +261,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
           onProgress?.(listing.files.length);
         } catch (e) {
           if (!rel) throw e;
+          listing.incomplete = true;
           listing.skipped.push({ path: rel, reason: `Could not open the folder: ${message(e)}` });
         }
       }

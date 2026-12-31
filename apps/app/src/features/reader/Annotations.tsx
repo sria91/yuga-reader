@@ -10,6 +10,7 @@ import { byPassage } from '../../library/passages.ts';
 import { Menu } from '../../components/Menu.tsx';
 import { toolbarPosition } from './toolbarPosition.ts';
 import { usePanel } from './usePanel.ts';
+import { useBack } from '../../components/useBack.ts';
 
 const STYLE_LABELS: Record<HighlightStyle, string> = {
   yellow: 'Yellow',
@@ -99,6 +100,7 @@ export function HighlightToolbar({
   onDelete?: () => void;
   onClose: () => void;
 }) {
+  useBack(onClose);
   const close = useRef(onClose);
   useEffect(() => {
     close.current = onClose;

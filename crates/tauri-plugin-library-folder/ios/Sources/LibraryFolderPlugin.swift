@@ -10,6 +10,12 @@ private let maxBookBytes: Int64 = 512 * 1024 * 1024
 private let bookmarkKey = "yuga.libraryFolder.bookmark"
 private let nameKey = "yuga.libraryFolder.name"
 private let unpacked = "An unpacked EPUB folder (as Apple Books keeps them); zip it to read it here"
+/// How long a file provider may take to bring a book down before the read
+/// gives up: offline, it may never. The message starts as NOT_DOWNLOADED in
+/// the app's platform/types.ts, so the scan stops waiting on it for the rest.
+private let readTimeout: TimeInterval = 20
+private let notDownloaded =
+  "Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online"
 
 struct ReadArgs: Decodable {
   let ref: String
@@ -69,6 +75,8 @@ struct Skipped: Encodable {
 struct Listing: Encodable {
   var files: [SourceFile] = []
   var skipped: [Skipped] = []
+  /// Some folder couldn't be listed: books not listed may still be there.
+  var incomplete = false
 }
 struct CopiedTo: Encodable { let path: String }
 
@@ -82,6 +90,9 @@ private func isEpubName(_ name: String) -> Bool {
 class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
   private var pendingPick: Invoke?
   private let queue = DispatchQueue(label: "dev.yuga.library-folder")
+  /// Books are copied apart from the listing and sync files, a few at once (the
+  /// scan asks for three): a file provider brings them down faster that way.
+  private let readQueue = DispatchQueue(label: "dev.yuga.library-folder.read", attributes: .concurrent)
   private let defaults = UserDefaults.standard
   private let openDir = FileManager.default.temporaryDirectory.appendingPathComponent("open")
 
@@ -190,11 +201,19 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     let rootPath = root.resolvingSymlinksInPath().pathComponents
     var listing = Listing()
     var failed: Error?
+    var unlisted: [Skipped] = []
     guard
       let walker = FileManager.default.enumerator(
         at: root, includingPropertiesForKeys: keys, options: [],
         errorHandler: { url, error in
-          if url == root { failed = error }
+          if url == root {
+            failed = error
+          } else {
+            let path = Array(url.resolvingSymlinksInPath().pathComponents.dropFirst(rootPath.count))
+              .joined(separator: "/")
+            unlisted.append(
+              Skipped(path: path, reason: "Could not open the folder: \(error.localizedDescription)"))
+          }
           return true
         })
     else { throw CocoaError(.fileReadUnknown) }
@@ -239,6 +258,10 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
       listing.files.append(SourceFile(ref: path, path: path, size: size, modifiedMs: modified))
     }
     if let failed { throw failed }
+    if !unlisted.isEmpty {
+      listing.incomplete = true
+      listing.skipped.append(contentsOf: unlisted)
+    }
     return listing
   }
 
@@ -246,7 +269,7 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
   @objc public func read(_ invoke: Invoke) {
     let args: ReadArgs
     do { args = try invoke.parseArgs(ReadArgs.self) } catch { return invoke.reject(error.localizedDescription) }
-    queue.async {
+    readQueue.async {
       do {
         let out = try self.withRoot { root in try self.copyBook(root: root, ref: args.ref) }
         invoke.resolve(CopiedTo(path: out.path))
@@ -268,8 +291,15 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     // Resolved paths: a symlink in the folder that points out of it is refused too.
     let rootPath = root.resolvingSymlinksInPath().path + "/"
     guard file.resolvingSymlinksInPath().path.hasPrefix(rootPath) else { throw outside }
-    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    let values = try file.resourceValues(forKeys: [
+      .isRegularFileKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey,
+    ])
     guard values.isRegularFile == true else { throw outside }
+    if values.ubiquitousItemDownloadingStatus == .notDownloaded {
+      try? FileManager.default.startDownloadingUbiquitousItem(at: file)
+      throw NSError(
+        domain: "LibraryFolder", code: 4, userInfo: [NSLocalizedDescriptionKey: notDownloaded])
+    }
     if Int64(values.fileSize ?? 0) > maxBookBytes {
       throw NSError(
         domain: "LibraryFolder", code: 3,
@@ -278,16 +308,41 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
 
     try FileManager.default.createDirectory(at: openDir, withIntermediateDirectories: true)
     let out = openDir.appendingPathComponent("\(UUID().uuidString).epub")
-    // Coordinated: a file provider (iCloud Drive) may need to bring the file down first.
+    // Coordinated: a file provider (iCloud Drive) may need to bring the file down
+    // first; one that hasn't within readTimeout (offline, say) is given up on.
     var coordinationError: NSError?
     var copyError: Error?
-    NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) {
+    let coordinator = NSFileCoordinator()
+    let lock = NSLock()
+    var started = false
+    var timedOut = false
+    DispatchQueue.global().asyncAfter(deadline: .now() + readTimeout) {
+      lock.lock()
+      defer { lock.unlock() }
+      if !started {
+        timedOut = true
+        coordinator.cancel()
+      }
+    }
+    coordinator.coordinate(readingItemAt: file, options: [], error: &coordinationError) {
       readable in
+      lock.lock()
+      let go = !timedOut
+      started = go
+      lock.unlock()
+      guard go else { return }
       do { try FileManager.default.copyItem(at: readable, to: out) } catch { copyError = error }
     }
-    if let error = coordinationError ?? copyError {
+    lock.lock()
+    let gaveUp = timedOut
+    lock.unlock()
+    if gaveUp || coordinationError != nil || copyError != nil {
       try? FileManager.default.removeItem(at: out)
-      throw error
+      if gaveUp {
+        throw NSError(
+          domain: "LibraryFolder", code: 4, userInfo: [NSLocalizedDescriptionKey: notDownloaded])
+      }
+      throw (coordinationError ?? copyError)!
     }
     return out
   }

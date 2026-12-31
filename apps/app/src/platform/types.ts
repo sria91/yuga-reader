@@ -117,6 +117,23 @@ export interface SkippedFile {
 export interface FolderListing {
   files: SourceFile[];
   skipped: SkippedFile[];
+  /**
+   * Some folder couldn't be listed (a cloud drive offline, say): books not
+   * listed may still be there, so the scan hides none.
+   */
+  incomplete?: boolean;
+}
+
+/**
+ * How a book's read fails when its file isn't on the device and the cloud
+ * drive didn't send it in time (offline, say). The native code rejects with
+ * this message, so the scan stops waiting on the drive for the rest.
+ */
+export const NOT_DOWNLOADED =
+  'Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online';
+
+export function isNotDownloaded(error: unknown): boolean {
+  return (error instanceof Error ? error.message : String(error)).startsWith('Not downloaded yet');
 }
 
 /**
@@ -167,8 +184,8 @@ export interface LibrarySource {
    * `onSync` when the sync files may have (another device synced), for as
    * long as the app runs, following the folder when another is picked. A
    * later call replaces the listeners. Resolves to false where the platform
-   * can't watch (iOS, Android, most browsers): the app rescans and syncs on
-   * returning to the foreground instead.
+   * can't watch (iOS, Android, most browsers): the app syncs on returning to
+   * the foreground instead. Books are only rescanned by hand.
    */
   watch(onChange: () => void, onSync?: () => void): Promise<boolean>;
   /**
@@ -246,6 +263,15 @@ export interface PlatformAdapter {
    * mail client natively, in a new tab on the web.
    */
   openExternal(url: string): Promise<void>;
+  /**
+   * The system's back gesture or button, where there is one (Android): while
+   * listened to, it calls `onBack` instead of closing the app; the returned
+   * function stops listening. `exit` closes the app.
+   */
+  readonly backButton?: {
+    listen(onBack: () => void): () => void;
+    exit(): Promise<void>;
+  };
   /**
    * Shows the system dictionary's entry for the text, or else opens an online
    * dictionary with it (see textServices.ts).
