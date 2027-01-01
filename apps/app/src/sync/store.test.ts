@@ -154,6 +154,45 @@ describe('sync between devices', () => {
     expect(await b.library.sync.capture()).toBe(0);
   });
 
+  it('checks for thousands of waiting books in a query or two, not one each', async () => {
+    const b = await device(null, { 'a.epub': 'dune' });
+    const hlc = (n: number) => `0000000${String(n).padStart(2, '0')}.0000.zz`;
+    // Changes for books this device doesn't have, as after forgetting them.
+    await b.library.sync.apply(
+      Array.from({ length: 2000 }, (_, i) => ({
+        entity: 'book' as const,
+        key: i === 7 ? 'hash:emma' : `hash:gone-${i}`,
+        field: 'title',
+        hlc: hlc(10),
+        value: `Gone ${i}`,
+      })),
+    );
+    expect(await b.platform.db.select('SELECT count(*) AS n FROM sync_waiting')).toEqual([
+      { n: 2000 },
+    ]);
+    let queries = 0;
+    const select = b.platform.db.select.bind(b.platform.db);
+    b.platform.db.select = ((...args: Parameters<typeof select>) => {
+      queries++;
+      return select(...args);
+    }) as typeof select;
+    // A change that places nothing new still looks for them all.
+    await b.library.sync.apply([
+      { entity: 'book', key: 'hash:dune', field: 'title', hlc: hlc(11), value: 'Dune!' },
+    ]);
+    // The device, its clock, the field, and the waiting changes that can be placed: not 2,000.
+    expect(queries).toBeLessThanOrEqual(6);
+    expect((await b.library.getBookDetails(await b.id('dune')))!.title).toBe('Dune!');
+
+    // One of them turns up: it is placed, and the rest wait still.
+    b.platform.source.put('b.epub', 'emma');
+    await b.library.scan();
+    expect((await b.library.getBookDetails(await b.id('emma')))!.title).toBe('Gone 7');
+    expect(await b.platform.db.select('SELECT count(*) AS n FROM sync_waiting')).toEqual([
+      { n: 1999 },
+    ]);
+  });
+
   it('syncs collections, and deleting one', async () => {
     const server = memorySyncServer();
     const a = await device(server);

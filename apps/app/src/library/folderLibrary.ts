@@ -32,7 +32,8 @@ export async function loadLibrary(
 ): Promise<LoadedLibrary> {
   const device = await sync.node();
   const path = snapshotPath(device);
-  const listed = (await files.list()).some((f) => f.path === path);
+  const list = await files.list();
+  const listed = list.some((f) => f.path === path);
   let snapshot: LibrarySnapshot | null = null;
   if (listed) {
     const text = await files.read(path);
@@ -50,7 +51,7 @@ export async function loadLibrary(
   // Every device's files from where the snapshot left them; this device's own
   // from its last file then (none, without a snapshot: all of them).
   let cursor = withOwn(await sync.cursor(), device, snapshot?.own ?? 0);
-  const transport = folderTransport(files, device, { includeSelf: true });
+  const transport = folderTransport(files, device, { includeSelf: true, listed: list });
   let caughtUp = 0;
   for (;;) {
     const page = await transport.pull(cursor);

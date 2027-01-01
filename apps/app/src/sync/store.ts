@@ -72,6 +72,28 @@ const strings = (v: Json | undefined): string[] | null =>
   Array.isArray(v) && v.every((s) => typeof s === 'string') ? (v as string[]) : null;
 
 /** `<first> <rest>`: a member's or setting's key. */
+/**
+ * The waiting changes that may be placed now: those of a book, or for one,
+ * only once a book with its content hash is here, which `place` needs (as
+ * `bookOf`) before anything else; a collection's member also once the
+ * collection is. Checked in one query, not by `place` one by
+ * one: a device that forgot thousands of books keeps them all waiting, and
+ * over a phone's bridge to the database one query each takes many seconds.
+ */
+const WAITING_FOR_A_BOOK_HERE = `CASE w.entity
+  WHEN 'book' THEN EXISTS (SELECT 1 FROM books b WHERE b.content_hash = w.key)
+  WHEN 'reading' THEN EXISTS (SELECT 1 FROM books b WHERE b.content_hash = w.key)
+  WHEN 'member' THEN EXISTS (SELECT 1 FROM books b
+    WHERE b.content_hash = substr(w.key, instr(w.key, ' ') + 1))
+    AND EXISTS (SELECT 1 FROM collections c WHERE c.id = substr(w.key, 1, instr(w.key, ' ') - 1))
+  WHEN 'annotation' THEN EXISTS (SELECT 1 FROM sync_fields f
+    JOIN books b ON b.content_hash = json_extract(f.value_json, '$')
+    WHERE f.entity = 'annotation' AND f.key = w.key AND f.field = 'book')
+  WHEN 'session' THEN EXISTS (SELECT 1 FROM sync_fields f
+    JOIN books b ON b.content_hash = json_extract(f.value_json, '$.book')
+    WHERE f.entity = 'session' AND f.key = w.key AND f.field = 'session')
+  ELSE 1 END`;
+
 function splitKey(key: string): [string, string] {
   const i = key.indexOf(' ');
   return i < 0 ? [key, ''] : [key.slice(0, i), key.slice(i + 1)];
@@ -640,7 +662,8 @@ export function createSyncStore(db: Database, hooks: SyncHooks) {
     // A member may wait on a collection that waits too: a second pass places it.
     for (let pass = 0; pass < 2; pass++) {
       const waiting = (
-        await db.select<{ entity: string; key: string }>('SELECT entity, key FROM sync_waiting')
+        await db.select<{ entity: string; key: string }>(`SELECT entity, key FROM sync_waiting w
+           WHERE ${WAITING_FOR_A_BOOK_HERE}`)
       ).sort(byEntityOrder);
       if (!waiting.length) break;
       const state = await stateOf(waiting);

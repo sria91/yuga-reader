@@ -75,15 +75,28 @@ export interface FolderTransport extends SyncTransport {
 /**
  * `device` is this device's sync id (`SyncStore.node`). `includeSelf` pulls
  * this device's own files too, as a start does to catch up on changes sent
- * after its library was last saved.
+ * after its library was last saved. `listed`: the folder's files, listed just
+ * now, for the first call to use instead of listing again (on a cloud drive,
+ * each listing can take seconds).
  */
 export function folderTransport(
   files: SyncFiles,
   device: string,
-  { compactAt = COMPACT_AT, includeSelf = false } = {},
+  {
+    compactAt = COMPACT_AT,
+    includeSelf = false,
+    listed,
+  }: {
+    compactAt?: number | undefined;
+    includeSelf?: boolean | undefined;
+    listed?: { path: string }[] | undefined;
+  } = {},
 ): FolderTransport {
+  let fresh = listed;
   async function listing() {
-    const names = (await files.list()).flatMap((f) => parseName(f.path) ?? []);
+    const list = fresh ?? (await files.list());
+    fresh = undefined;
+    const names = list.flatMap((f) => parseName(f.path) ?? []);
     const byDevice = new Map<string, SyncFileName[]>();
     for (const n of names) byDevice.set(n.device, [...(byDevice.get(n.device) ?? []), n]);
     for (const list of byDevice.values()) list.sort((a, b) => a.to - b.to || a.from - b.from);

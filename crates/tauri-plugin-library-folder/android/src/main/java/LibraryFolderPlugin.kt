@@ -372,9 +372,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
       try {
         body(tree)
       } catch (e: Exception) {
-        // A covers folder moved or emptied elsewhere: found afresh next time.
-        coverFolders.clear()
-        coverListings.clear()
+        // A folder or file moved or emptied elsewhere: found afresh next time.
+        forgetSyncIds()
         invoke.reject(e.message ?: "The sync files could not be used")
       }
     }
@@ -448,28 +447,77 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   private val coverFolders = java.util.concurrent.ConcurrentHashMap<String, String>()
 
   private fun findSyncFolder(tree: Uri, parts: List<String>, create: Boolean): String? {
-    var dir = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, create) ?: return null
-    for (part in parts.dropLast(1)) dir = folderIn(tree, dir, part, create) ?: return null
+    var dir = syncBase(tree, create) ?: return null
+    parts.dropLast(1).firstOrNull()?.let { device ->
+      val key = "$tree\n$device"
+      dir = syncDirs[key] ?: (folderIn(tree, dir, device, create) ?: return null).also { syncDirs[key] = it }
+      for (part in parts.drop(1).dropLast(1)) dir = folderIn(tree, dir, part, create) ?: return null
+    }
     return dir
+  }
+
+  /**
+   * `.yuga-sync` and the device folders in it, by tree, found once: finding
+   * them lists the library folder, which on a cloud drive (hundreds of author
+   * folders in Google Drive) takes seconds a time, and opening the library
+   * reads a file after file from them.
+   */
+  private val syncDirs = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+  /** Each sync file's document, by tree and path, from the last `syncList`: read without listing again. */
+  private val syncIds = java.util.concurrent.ConcurrentHashMap<String, Child>()
+
+  private fun syncBase(tree: Uri, create: Boolean): String? {
+    val key = "$tree\n"
+    // Still there under its name (renamed or gone, it is found afresh): one document, not a listing.
+    syncDirs[key]?.let { if (nameOf(tree, it) == SYNC_DIR) return it else forgetSyncIds() }
+    return folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, create)?.also { syncDirs[key] = it }
+  }
+
+  /** A document's name, or null if it is gone. */
+  private fun nameOf(tree: Uri, id: String): String? = try {
+    resolver.query(
+      DocumentsContract.buildDocumentUriUsingTree(tree, id),
+      arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null,
+    )?.use { if (it.moveToFirst()) it.getString(0) else null }
+  } catch (_: Exception) {
+    null
+  }
+
+  private fun forgetSyncIds() {
+    syncDirs.clear()
+    syncIds.clear()
+    coverFolders.clear()
+    coverListings.clear()
   }
 
   @Command
   fun syncList(invoke: Invoke) = withSyncTree(invoke) { tree ->
     val files = JSArray()
-    val base = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, false)
+    val base = syncBase(tree, false)
     if (base != null) {
       val entries = mutableListOf<Pair<String, Long>>()
+      val ids = mutableMapOf<String, Child>()
+      // Device folders as listed now: one deleted elsewhere isn't written through again.
+      syncDirs.keys.removeAll { it.startsWith("$tree\n") && it != "$tree\n" }
       for ((name, child) in children(tree, base)) {
         // Hidden names are writes in progress.
         if (!PLAIN_NAME.matches(name)) continue
         if (child.dir) {
+          syncDirs["$tree\n$name"] = child.id
           for ((file, inner) in children(tree, child.id)) {
-            if (!inner.dir && PLAIN_NAME.matches(file) && file.endsWith(".json")) entries.add("$name/$file" to inner.size)
+            if (!inner.dir && PLAIN_NAME.matches(file) && file.endsWith(".json")) {
+              entries.add("$name/$file" to inner.size)
+              ids["$tree\n$name/$file"] = inner
+            }
           }
         } else if (name.endsWith(".json")) {
           entries.add(name to child.size)
+          ids["$tree\n$name"] = child
         }
       }
+      syncIds.keys.removeAll { it.startsWith("$tree\n") }
+      syncIds.putAll(ids)
       entries.sortedBy { it.first }.forEach { (path, size) -> files.put(JSObject().put("path", path).put("size", size)) }
     }
     invoke.resolve(JSObject().put("files", files))
@@ -477,9 +525,23 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun readSyncBytes(tree: Uri, path: String): ByteArray {
     val parts = syncParts(path)
+    // Listed just now, most likely: read by its id, and look it up again only if that fails.
+    syncIds["$tree\n$path"]?.let { known ->
+      try {
+        // Still the file of that name: renamed, it would be read as the wrong change range.
+        if (nameOf(tree, known.id) != parts.last()) throw IllegalStateException("Moved: $path")
+        return readSyncDoc(tree, path, known)
+      } catch (_: Exception) {
+        syncIds.remove("$tree\n$path")
+      }
+    }
     val dir = syncFolder(tree, parts, false) ?: throw IllegalStateException("No sync file $path")
     val file = filesIn(tree, dir, parts)[parts.last()]?.takeIf { !it.dir }
       ?: throw IllegalStateException("No sync file $path")
+    return readSyncDoc(tree, path, file)
+  }
+
+  private fun readSyncDoc(tree: Uri, path: String, file: Child): ByteArray {
     if (file.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: $path")
     val doc = DocumentsContract.buildDocumentUriUsingTree(tree, file.id)
     return (resolver.openInputStream(doc) ?: throw IllegalStateException("Could not open $path"))
@@ -532,6 +594,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
    */
   private fun writeSyncBytes(tree: Uri, path: String, bytes: ByteArray) {
     val parts = syncParts(path)
+    // Written anew, under a new id.
+    syncIds.remove("$tree\n$path")
     val name = parts.last()
     if (bytes.size > MAX_SYNC_FILE_BYTES) throw IllegalStateException("Sync file too large: $path")
     val dirId = syncFolder(tree, parts, true)!!
@@ -621,12 +685,11 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     val args = invoke.parseArgs(SyncDeviceArgs::class.java)
     withSyncTree(invoke) { tree ->
       require(PLAIN_NAME.matches(args.device)) { "Not a device: ${args.device}" }
-      val base = folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, false)
+      val base = syncBase(tree, false)
       val dir = base?.let { children(tree, it)[args.device] }?.takeIf { it.dir }
       // Providers delete a folder with everything in it.
       if (dir != null) delete(DocumentsContract.buildDocumentUriUsingTree(tree, dir.id))
-      coverFolders.clear()
-      coverListings.clear()
+      forgetSyncIds()
       invoke.resolve()
     }
   }
@@ -644,6 +707,7 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
         delete(DocumentsContract.buildDocumentUriUsingTree(tree, file.id))
         files.remove(parts.last())
       }
+      syncIds.remove("$tree\n${args.path}")
       invoke.resolve()
     }
   }
