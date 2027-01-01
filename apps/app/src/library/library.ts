@@ -105,6 +105,15 @@ type GoneBook = {
   cover_path: string | null;
 };
 
+/** The setting recording this device's last scan: a `LastScan`. */
+export const LAST_SCAN = 'last-scan';
+
+export interface LastScan {
+  at: string;
+  /** It saw every file in the folder: not stopped, every folder listed, every file downloaded. */
+  complete: boolean;
+}
+
 /** A file the scan left out: another copy of a book in the library. */
 export interface DuplicateFile {
   /** Relative to the folder, for display. */
@@ -304,10 +313,19 @@ export function onLocalChange(platform: PlatformAdapter, listener: () => void): 
   return () => void listeners.delete(listener);
 }
 
+const putSettingStatement = (key: string, value: unknown) => ({
+  sql: `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
+        ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
+  params: [key, JSON.stringify(value)],
+});
+
+/** Tells `onLocalChange` listeners of a change made outside `Library`. */
+export function localChanged(platform: PlatformAdapter): void {
+  for (const listener of localChangeListeners.get(platform) ?? []) listener();
+}
+
 export function createLibrary(platform: PlatformAdapter): Library {
-  const localChange = () => {
-    for (const listener of localChangeListeners.get(platform) ?? []) listener();
-  };
+  const localChange = () => localChanged(platform);
   const { core, db, storage, source } = platform;
   const collections = createCollections(db);
   const annotations = createAnnotations(db);
@@ -372,11 +390,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
   }
 
   async function putSetting(key: string, value: unknown) {
-    await db.execute(
-      `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
-       ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
-      [key, JSON.stringify(value)],
-    );
+    const { sql, params } = putSettingStatement(key, value);
+    await db.execute(sql, params);
   }
 
   /**
@@ -630,14 +645,33 @@ export function createLibrary(platform: PlatformAdapter): Library {
       failed: [...listing.skipped],
     };
 
+    // Books copied from another device's library (ADR-0013): found by path,
+    // as their ref (Android) and modified time here aren't known yet.
+    const copied = new Map(
+      rows
+        .filter((r) => !r.missing_at && (r.file_ref === null || r.file_mtime === null))
+        .map((r) => [r.file_path, r]),
+    );
+
     // Unchanged files are not read: a rescan of a large folder stays quick.
     const newOrChanged: SourceFile[] = [];
     const moved: Statement[] = [];
     for (const file of files) {
-      const row = present.get(file.ref);
-      if (row && row.file_size === file.size && row.file_mtime === file.modifiedMs) {
+      let row = present.get(file.ref);
+      const copy = copied.get(file.path);
+      if (!row && copy && !copy.file_ref && !claimed.has(copy.id)) row = copy;
+      if (
+        row &&
+        row.file_size === file.size &&
+        (row.file_mtime === file.modifiedMs || row.file_mtime === null)
+      ) {
         claimed.add(row.id);
-        if (row.file_path !== file.path)
+        if (row.file_ref !== file.ref || row.file_mtime !== file.modifiedMs)
+          moved.push(releaseRef(file.ref, row.id), {
+            sql: 'UPDATE books SET file_ref = ?, file_path = ?, file_mtime = ? WHERE id = ?',
+            params: [file.ref, file.path, file.modifiedMs, row.id],
+          });
+        else if (row.file_path !== file.path)
           moved.push({
             sql: 'UPDATE books SET file_path = ? WHERE id = ?',
             params: [file.path, row.id],
@@ -814,14 +848,19 @@ export function createLibrary(platform: PlatformAdapter): Library {
     // be a book that moved).
     const unsure = summary.stopped || !!listing.incomplete || notDownloaded !== null;
     const gone = unsure ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
-    if (gone.length) {
-      await db.batch(
-        gone.map((r) => ({
+    // Whether this device's library now holds the whole folder: another
+    // device may start from a copy of it instead of scanning (ADR-0013).
+    // Written with the books found gone, so it never says complete without them.
+    const lastScan: LastScan = { at: new Date().toISOString(), complete: !unsure };
+    if (gone.length)
+      await db.batch([
+        ...gone.map((r) => ({
           sql: `UPDATE books SET missing_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND missing_at IS NULL`,
           params: [r.id],
         })),
-      );
-    }
+        putSettingStatement(LAST_SCAN, lastScan),
+      ]);
+    else await putSetting(LAST_SCAN, lastScan);
     // Removed books come and go unreported: they are not in the library.
     const listed = (r: BookRow) => !r.deleted_at;
     summary.removed = gone.filter(listed).length;
@@ -1001,7 +1040,10 @@ export function createLibrary(platform: PlatformAdapter): Library {
         'SELECT file_ref FROM books WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL',
         [bookId],
       );
-      if (!row?.file_ref) throw new BookUnavailableError('This book is no longer in your library.');
+      if (!row) throw new BookUnavailableError('This book is no longer in your library.');
+      // Copied from another device's library, and not yet found here.
+      if (!row.file_ref)
+        throw new BookUnavailableError('Rescan to find this book in the folder on this device.');
       try {
         return await source.read(row.file_ref);
       } catch (e) {

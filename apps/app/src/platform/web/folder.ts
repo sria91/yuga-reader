@@ -237,6 +237,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
 
   return {
     remembersAccess: true,
+    refsArePaths: true,
     syncFiles,
     async folder() {
       const handle = await root();
@@ -461,6 +462,7 @@ function inputSource(): LibrarySource {
 
   return {
     remembersAccess: false,
+    refsArePaths: true,
     syncFiles,
     // The picked files are a snapshot: there is nothing to watch.
     watch: async () => false,

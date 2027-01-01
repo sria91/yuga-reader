@@ -11,8 +11,10 @@ import {
   defaultLibraryView,
   duplicateKey,
   ftsQuery,
+  LAST_SCAN,
   sortTitle,
   titleFromFileName,
+  type LastScan,
   type Library,
 } from './library.ts';
 
@@ -329,6 +331,27 @@ describe('library scan', () => {
     expect(await titles(library)).toEqual(['Emma', 'Pride and Prejudice']);
     // Listed in full again: gone.
     expect(await library.scan()).toMatchObject({ removed: 1 });
+  });
+
+  it('records whether its last scan saw the whole folder', async () => {
+    const { platform, library } = await scanned({ 'emma.epub': 'emma' });
+    const lastScan = async () =>
+      JSON.parse(
+        (
+          await platform.db.select<{ value_json: string }>(
+            'SELECT value_json FROM settings WHERE key = ?',
+            [LAST_SCAN],
+          )
+        )[0]!.value_json,
+      ) as LastScan;
+    expect(await lastScan()).toEqual({ at: expect.any(String), complete: true });
+    const list = platform.source.list.bind(platform.source);
+    vi.spyOn(platform.source, 'list').mockImplementationOnce(async (onProgress) => ({
+      ...(await list(onProgress)),
+      incomplete: true,
+    }));
+    await library.scan();
+    expect((await lastScan()).complete).toBe(false);
   });
 
   it('reads a few books at once where the platform inspects them', async () => {

@@ -73,6 +73,8 @@ export function createTauriAdapter(): PlatformAdapter {
     invoke<T>(`plugin:library-folder|${command}`, args);
   const source: LibrarySource = {
     remembersAccess: true,
+    // Relative paths on desktop and iOS; document ids on Android.
+    refsArePaths: !/Android/i.test(navigator.userAgent),
     folder: () => call<LibraryFolder | null>('folder'),
     pick: () => call<LibraryFolder | null>('pick'),
     access: () => call<FolderAccess>('access'),

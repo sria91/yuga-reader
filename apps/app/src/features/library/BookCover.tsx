@@ -1,21 +1,37 @@
 import { useEffect, useState } from 'react';
 import type { Library } from '../../library/library.ts';
 import { useLibrary } from '../../library/useLibrary.ts';
+import type { PlatformAdapter } from '../../platform/types.ts';
+import { usePlatform } from '../../platform/PlatformContext.tsx';
 
 /**
- * Recently shown covers, per library. The grid mounts only the cards in view,
- * so scrolling back up would otherwise read every cover from storage again.
+ * Recently shown covers, per platform: not per `Library`, as each component
+ * has its own (`useLibrary`). The grid mounts only the cards in view, so
+ * scrolling back up would otherwise read every cover from storage again, and
+ * on Android from a cloud drive that is a download each. Cover paths carry
+ * the book's id, so another folder's library never shows one of these.
  * Thumbnails are a few tens of kilobytes; 400 of them is a few screens' worth.
  */
 const CACHE_SIZE = 400;
-const caches = new WeakMap<Library, Map<string, Promise<Blob | null>>>();
+const caches = new WeakMap<PlatformAdapter, Map<string, Promise<Blob | null>>>();
 
-function cachedCover(library: Library, coverPath: string): Promise<Blob | null> {
-  let cache = caches.get(library);
-  if (!cache) caches.set(library, (cache = new Map()));
+function cachedCover(
+  platform: PlatformAdapter,
+  library: Library,
+  coverPath: string,
+): Promise<Blob | null> {
+  let cache = caches.get(platform);
+  if (!cache) caches.set(platform, (cache = new Map()));
   let blob = cache.get(coverPath);
   if (blob) cache.delete(coverPath);
-  else blob = library.readCover(coverPath).catch(() => null);
+  else {
+    const read = library.readCover(coverPath).catch(() => null);
+    // One that couldn't be read (the folder busy, or still downloading) is tried again next time.
+    void read.then((b) => {
+      if (!b && cache.get(coverPath) === read) cache.delete(coverPath);
+    });
+    blob = read;
+  }
   // Re-inserted: a Map iterates oldest first, so the first key is the least recently used.
   cache.set(coverPath, blob);
   if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
@@ -33,6 +49,7 @@ export function BookCover({
   /** Too small to show the title: a plain placeholder instead. */
   compact?: boolean;
 }) {
+  const platform = usePlatform();
   const library = useLibrary();
   const [url, setUrl] = useState<string | null>(null);
   /** Wider than the 2:3 slot: it fills the width; otherwise the height. */
@@ -42,7 +59,7 @@ export function BookCover({
     if (!coverPath) return;
     let objectUrl: string | null = null;
     let cancelled = false;
-    void cachedCover(library, coverPath).then((blob) => {
+    void cachedCover(platform, library, coverPath).then((blob) => {
       if (cancelled || !blob) return;
       objectUrl = URL.createObjectURL(blob);
       setUrl(objectUrl);
@@ -52,7 +69,7 @@ export function BookCover({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       setUrl(null);
     };
-  }, [library, coverPath]);
+  }, [platform, library, coverPath]);
 
   // The whole cover, fitted into the slot, never cropped: a wide or short one
   // sits at the bottom (in the list, the middle), like a book on a shelf. It
