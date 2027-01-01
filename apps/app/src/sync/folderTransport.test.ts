@@ -16,6 +16,27 @@ const tags = async (d: Awaited<ReturnType<typeof onCloud>>, book = 'dune') =>
   (await d.library.getBookDetails(await d.id(book)))!.tags;
 
 describe('sync through the library folder', () => {
+  it('uses a listing given to it once, then lists afresh', async () => {
+    const cloud = memoryCloudFolder();
+    const a = await onCloud(cloud);
+    await a.library.tagBooks([await a.id('dune')], 'Sci-Fi', true);
+    const files = cloud.device();
+    await a.sync();
+    cloud.deliver();
+    const listed = await files.list();
+    let lists = 0;
+    const list = files.list.bind(files);
+    files.list = () => {
+      lists++;
+      return list();
+    };
+    const transport = folderTransport(files, 'reader', { listed });
+    expect((await transport.pull(null)).ops.length).toBeGreaterThan(0);
+    expect(lists).toBe(0);
+    await transport.pull(null);
+    expect(lists).toBe(1);
+  });
+
   it('carries changes between devices as the cloud service delivers them', async () => {
     const cloud = memoryCloudFolder();
     const a = await onCloud(cloud);
