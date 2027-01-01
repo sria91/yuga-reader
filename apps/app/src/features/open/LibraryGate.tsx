@@ -42,6 +42,11 @@ export function LibraryGate({ children }: { children: ReactNode }) {
       setGeneration((g) => g + 1);
       if (opened.status === 'ready' && !opened.readOnly) saver.enable();
       setState(opened);
+      // Books not found here yet (copied from another device's library): they open once found.
+      if (opened.status === 'ready' && opened.unplaced)
+        void scanFolder(platform, createLibrary(platform), () =>
+          queryClient.invalidateQueries({ queryKey: ['books'] }),
+        );
     } catch (e) {
       setState({ status: 'failed', error: e instanceof Error ? e.message : String(e) });
     }

@@ -371,6 +371,9 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     worker.execute {
       try {
         body(tree)
+      } catch (e: MissingSyncFile) {
+        // Not there, as asked: the folders found stand.
+        invoke.reject(e.message)
       } catch (e: Exception) {
         // A folder or file moved or emptied elsewhere: found afresh next time.
         forgetSyncIds()
@@ -380,6 +383,9 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   private class Child(val id: String, val dir: Boolean, val size: Long)
+
+  /** A sync file that isn't there: an answer, not a sign that the folders found are stale. */
+  private class MissingSyncFile(path: String) : IllegalStateException("No sync file $path")
 
   /** The documents in a folder, by name. */
   private fun children(tree: Uri, dirId: String): Map<String, Child> {
@@ -535,10 +541,16 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
         syncIds.remove("$tree\n$path")
       }
     }
-    val dir = syncFolder(tree, parts, false) ?: throw IllegalStateException("No sync file $path")
-    val file = filesIn(tree, dir, parts)[parts.last()]?.takeIf { !it.dir }
-      ?: throw IllegalStateException("No sync file $path")
-    return readSyncDoc(tree, path, file)
+    val dir = syncFolder(tree, parts, false) ?: throw MissingSyncFile(path)
+    fun find() = filesIn(tree, dir, parts)[parts.last()]?.takeIf { !it.dir }
+    var file = find()
+    if (file == null && isCovers(parts)) {
+      // A covers folder's listing is kept: another device may have added to it since, or the
+      // provider listed only part of it then (Google Drive lists a large folder in parts).
+      coverListings.remove("$tree\n$dir")
+      file = find()
+    }
+    return readSyncDoc(tree, path, file ?: throw MissingSyncFile(path))
   }
 
   private fun readSyncDoc(tree: Uri, path: String, file: Child): ByteArray {

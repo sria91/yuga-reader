@@ -13,8 +13,12 @@ import { createLibrary, localChanged, type Library } from './library.ts';
 import { dumpLibrary, LIBRARY_FILE, type LibrarySnapshot } from './snapshot.ts';
 
 export type Opened =
-  /** The library is open. `readOnly`: changes can't be saved to the folder. */
-  | { status: 'ready'; readOnly: boolean }
+  /**
+   * The library is open. `readOnly`: changes can't be saved to the folder.
+   * `unplaced`: it has books not yet found in the folder on this device (a
+   * library copied from another device's, not scanned here yet): scan.
+   */
+  | { status: 'ready'; readOnly: boolean; unplaced?: true }
   /** The folder must be allowed again, from a click (`source.reconnect`). */
   | { status: 'needs-access' };
 
@@ -77,7 +81,10 @@ async function open(
   if (loaded.copiedFrom) localChanged(platform);
   // Its covers copied over, this time or, if that stopped, the next.
   if (!files.readOnly && (await copiedFrom(db))) covers = copyCoversLater(platform, library, files);
-  return { status: 'ready', readOnly: !!files.readOnly };
+  const [unplaced] = await db.select(
+    'SELECT 1 FROM books WHERE file_ref IS NULL AND missing_at IS NULL AND deleted_at IS NULL LIMIT 1',
+  );
+  return { status: 'ready', readOnly: !!files.readOnly, ...(unplaced && { unplaced: true }) };
 }
 
 let covers: Promise<void> = Promise.resolve();

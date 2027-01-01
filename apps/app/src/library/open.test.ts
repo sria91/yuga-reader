@@ -129,4 +129,27 @@ describe('openLibrary', () => {
     expect(self).not.toBe(from);
     expect(await nextFiles.listCovers(self)).toEqual(['x.jpg']);
   });
+
+  it('says a copied library must be scanned where refs aren’t paths (Android)', async () => {
+    const cloud = memoryCloudFolder();
+    const first = await createFakeLibraryPlatform(BOOKS, FILES);
+    const firstFiles = cloud.device();
+    Object.assign(first.source, { syncFiles: firstFiles });
+    await openLibrary(first);
+    const firstLibrary = createLibrary(first);
+    await firstLibrary.scan();
+    const { saveLibrary } = await import('./folderLibrary.ts');
+    await saveLibrary(first.db, firstLibrary.sync, firstFiles);
+
+    const next = await createFakeLibraryPlatform(BOOKS, FILES);
+    next.source.refsArePaths = false;
+    const nextFiles = cloud.device();
+    cloud.deliver();
+    Object.assign(next.source, { syncFiles: nextFiles });
+    expect(await openLibrary(next)).toEqual({ status: 'ready', readOnly: false, unplaced: true });
+    const nextLibrary = createLibrary(next);
+    await nextLibrary.scan();
+    await saveLibrary(next.db, nextLibrary.sync, nextFiles);
+    expect(await openLibrary(next)).toEqual({ status: 'ready', readOnly: false });
+  });
 });

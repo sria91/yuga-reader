@@ -14,8 +14,9 @@ import {
  * the folder can't be written (read-only `syncFiles`, or none), new covers
  * are kept in memory for as long as the app runs.
  *
- * A library copied from another device's reads the covers it lacks from
- * that device's folder, until they are copied over (`copyCovers`).
+ * A library copied from another device's reads its covers from that
+ * device's folder first (this device's own has none or few yet), until they
+ * are copied over (`copyCovers`).
  */
 export function folderStorage(
   source: LibrarySource,
@@ -43,12 +44,13 @@ export function folderStorage(
       if (kept) return kept.slice();
       const files = source.syncFiles;
       if (!files) throw new Error(`No file ${path}`);
+      // Copied from another device's library: most covers are still only in its folder.
+      const from = await copiedFrom(db);
+      if (!from) return files.readBytes(await inFolder(path));
       try {
-        return await files.readBytes(await inFolder(path));
-      } catch (error) {
-        const from = await copiedFrom(db);
-        if (!from) throw error;
-        return files.readBytes(`${from}/${path}`);
+        return await files.readBytes(`${from}/${path}`);
+      } catch {
+        return files.readBytes(await inFolder(path));
       }
     },
     async remove(path) {
