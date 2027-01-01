@@ -8,8 +8,8 @@ import { migrate } from '@yuga/db';
 import type { PlatformAdapter } from '../platform/types.ts';
 import { syncOnce } from '../sync/engine.ts';
 import { folderTransport } from '../sync/folderTransport.ts';
-import { loadLibrary, saveLibrary } from './folderLibrary.ts';
-import { createLibrary, type Library } from './library.ts';
+import { copiedFrom, copyCovers, loadLibrary, saveLibrary } from './folderLibrary.ts';
+import { createLibrary, localChanged, type Library } from './library.ts';
 import { dumpLibrary, LIBRARY_FILE, type LibrarySnapshot } from './snapshot.ts';
 
 export type Opened =
@@ -70,8 +70,34 @@ async function open(
     await migrate(db);
     return { status: 'ready', readOnly: access === 'granted' };
   }
-  await loadLibrary(db, library.sync, files);
+  const loaded = await loadLibrary(db, library.sync, files, {
+    refsArePaths: !!source.refsArePaths,
+  });
+  // Started from another device's library: saved as this one's.
+  if (loaded.copiedFrom) localChanged(platform);
+  // Its covers copied over, this time or, if that stopped, the next.
+  if (!files.readOnly && (await copiedFrom(db))) covers = copyCoversLater(platform, library, files);
   return { status: 'ready', readOnly: !!files.readOnly };
+}
+
+let covers: Promise<void> = Promise.resolve();
+
+/** Resolves once covers being copied from the library this one was copied from are in (tests). */
+export const coversCopied = () => covers;
+
+/** Copies them in the background: they are read from the other device's folder till then. */
+async function copyCoversLater(
+  platform: PlatformAdapter,
+  library: Library,
+  files: NonNullable<PlatformAdapter['source']['syncFiles']>,
+): Promise<void> {
+  await Promise.resolve();
+  try {
+    await copyCovers(platform.db, library.sync, files);
+    localChanged(platform);
+  } catch {
+    // Tried again at the next start: the setting saying where from stays.
+  }
 }
 
 /**

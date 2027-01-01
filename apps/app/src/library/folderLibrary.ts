@@ -5,15 +5,29 @@
  * loads the snapshot into an empty in-memory database and catches up on the
  * change files written since, this device's own included.
  */
-import { migrate, type Database } from '@yuga/db';
+import { migrate, type Database, type Statement } from '@yuga/db';
 import type { SyncFiles } from '../platform/types.ts';
 import { folderTransport } from '../sync/folderTransport.ts';
+import { formatHlc, parseHlc } from '../sync/hlc.ts';
+import { muted } from '../sync/mute.ts';
 import type { SyncStore } from '../sync/store.ts';
-import { dumpLibrary, LIBRARY_FILE, restoreLibrary, type LibrarySnapshot } from './snapshot.ts';
+import { LAST_SCAN, type LastScan } from './library.ts';
+import {
+  dumpLibrary,
+  LIBRARY_FILE,
+  NewerLibraryError,
+  restoreLibrary,
+  type LibrarySnapshot,
+} from './snapshot.ts';
 
 export interface LoadedLibrary {
   /** Whether this device had saved a library in the folder before. */
   found: boolean;
+  /**
+   * The device whose library this one started from, on its first start: one
+   * that had scanned the whole folder. Null if it had its own, or none could be copied.
+   */
+  copiedFrom: string | null;
   /** Changes read from change files written after the snapshot. */
   caughtUp: number;
 }
@@ -21,21 +35,43 @@ export interface LoadedLibrary {
 const snapshotPath = (device: string) => `${device}/${LIBRARY_FILE}`;
 
 /**
+ * The setting naming the device this one's library was copied from, while
+ * its covers are still read from that device's folder (`copyCovers`).
+ */
+export const COPIED_FROM = 'copied-from';
+
+export interface LoadOptions {
+  /**
+   * Whether `LibrarySource` refs are the books' paths (`refsArePaths`): a
+   * copied library keeps its books' places then, and a scan finds them
+   * without reading them. Otherwise the scan finds them by path.
+   */
+  refsArePaths?: boolean;
+}
+
+/**
  * Fills an empty database with this device's library from the folder: its
  * snapshot, then every change file after it. Without a snapshot (a new
- * device, or one that never saved), it starts from the change files alone.
+ * device, or one that never saved), it starts from another device's library
+ * that saw the whole folder (`copyLibrary`), or else from the change files alone.
  */
 export async function loadLibrary(
   db: Database,
   sync: SyncStore,
   files: SyncFiles,
+  options: LoadOptions = {},
 ): Promise<LoadedLibrary> {
   const device = await sync.node();
   const path = snapshotPath(device);
   const list = await files.list();
   const listed = list.some((f) => f.path === path);
   let snapshot: LibrarySnapshot | null = null;
-  if (listed) {
+  let copiedFrom: string | null = null;
+  if (!listed) {
+    const copied = await copyLibrary(db, files, list, device, options);
+    if (copied) copiedFrom = copied.from;
+    else await migrate(db);
+  } else {
     const text = await files.read(path);
     try {
       snapshot = JSON.parse(text) as LibrarySnapshot;
@@ -46,7 +82,6 @@ export async function loadLibrary(
     }
   }
   if (snapshot) await restoreLibrary(db, snapshot);
-  else await migrate(db);
 
   // Every device's files from where the snapshot left them; this device's own
   // from its last file then (none, without a snapshot: all of them).
@@ -60,7 +95,120 @@ export async function loadLibrary(
     await sync.setCursor(cursor);
     if (!page.more) break;
   }
-  return { found: snapshot !== null, caughtUp };
+  return { found: snapshot !== null, copiedFrom, caughtUp };
+}
+
+/**
+ * Starts a new device's library from another device's, so it need not read
+ * every book again: of the devices whose last scan saw the whole folder
+ * (`DeviceAbout.scanned`), the most recent. What was that device's alone
+ * goes: its place in sync, its changes still to send (it sends them), and
+ * where it found the files; the next scan finds them here by path, and
+ * takes a book's details as read if its file is the size it was.
+ *
+ * Resolves to null, leaving the database as it was, if there is none to copy
+ * or it can't be read.
+ */
+async function copyLibrary(
+  db: Database,
+  files: SyncFiles,
+  list: { path: string }[],
+  device: string,
+  options: LoadOptions,
+): Promise<{ from: string } | null> {
+  const others = new Set(
+    list
+      .map((f) => f.path.split('/'))
+      .filter(([id, name]) => id && id !== device && name === LIBRARY_FILE)
+      .map(([id]) => id!),
+  );
+  const complete: { id: string; at: string }[] = [];
+  for (const id of others) {
+    if (!list.some((f) => f.path === `${id}/${ABOUT_FILE}`)) continue;
+    try {
+      const about = JSON.parse(await files.read(`${id}/${ABOUT_FILE}`)) as Partial<DeviceAbout>;
+      if (about.scanned?.complete === true && typeof about.scanned.at === 'string')
+        complete.push({ id, at: about.scanned.at });
+    } catch {
+      // Unreadable (still downloading, say): not one to copy.
+    }
+  }
+  complete.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+
+  for (const { id } of complete) {
+    let snapshot: LibrarySnapshot;
+    try {
+      snapshot = JSON.parse(await files.read(snapshotPath(id))) as LibrarySnapshot;
+    } catch {
+      continue;
+    }
+    try {
+      await restoreLibrary(db, snapshot);
+    } catch (error) {
+      // A newer Yuga's, or not a library: refused before the database is touched, so try the next.
+      if (error instanceof NewerLibraryError || !(await touched(db))) continue;
+      throw error;
+    }
+    await db.batch(adoptCopy(snapshot, id, device, options));
+    return { from: id };
+  }
+  return null;
+}
+
+const touched = async (db: Database) =>
+  (await db.select("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1")).length > 0;
+
+/** The statements that make a restored copy of `from`'s library this device's own. */
+function adoptCopy(
+  snapshot: LibrarySnapshot,
+  from: string,
+  device: string,
+  { refsArePaths = false }: LoadOptions,
+): Statement[] {
+  const meta = snapshot.tables.sync_meta;
+  const value = (key: string) => {
+    if (!meta) return null;
+    const k = meta.columns.indexOf('key');
+    const v = meta.columns.indexOf('value');
+    const row = meta.rows.find((r) => r[k] === key);
+    return typeof row?.[v] === 'string' ? row[v] : null;
+  };
+  // Where it was in every device's files, its own up to its snapshot: read on from there.
+  let cursor: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(value('cursor') ?? '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+      cursor = parsed as Record<string, unknown>;
+  } catch {
+    // From the start.
+  }
+  cursor = { ...cursor, [from]: snapshot.own };
+  delete cursor[device];
+  const clock = parseHlc(value('clock') ?? '');
+
+  const put = (key: string, v: string): Statement => ({
+    sql: 'INSERT INTO sync_meta (key, value) VALUES (?, ?)',
+    params: [key, v],
+  });
+  return muted([
+    { sql: 'DELETE FROM sync_meta' },
+    put('cursor', JSON.stringify(cursor)),
+    ...(clock ? [put('clock', formatHlc({ ...clock, node: device }))] : []),
+    // Its changes not yet sent are its to send.
+    { sql: 'UPDATE sync_fields SET pending = 0 WHERE pending <> 0' },
+    { sql: 'DELETE FROM sync_dirty' },
+    // Its files' places: the same paths here, but not its refs (Android's are its own).
+    {
+      sql: `UPDATE books SET file_mtime = NULL, file_ref = ${refsArePaths ? 'file_path' : 'NULL'}`,
+    },
+    // This device hasn't scanned yet.
+    { sql: "DELETE FROM settings WHERE scope = 'global' AND key = ?", params: [LAST_SCAN] },
+    {
+      sql: `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
+            ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
+      params: [COPIED_FROM, JSON.stringify(from)],
+    },
+  ]);
 }
 
 function withOwn(cursor: string | null, device: string, own: number): string {
@@ -91,6 +239,8 @@ export async function saveLibrary(
   const snapshot: LibrarySnapshot = { ...(await dumpLibrary(db)), device, own };
   await files.write(snapshotPath(device), JSON.stringify(snapshot));
   const info: DeviceAbout = { v: 1, os: about.os, savedAt: new Date().toISOString() };
+  const scanned = await lastScan(db);
+  if (scanned) info.scanned = scanned;
   await files.write(`${device}/${ABOUT_FILE}`, JSON.stringify(info));
 }
 
@@ -103,4 +253,62 @@ export interface DeviceAbout {
   os: string;
   /** When it last saved its library. */
   savedAt: string;
+  /** Its last scan: a new device copies a library whose scan was `complete` (`loadLibrary`). */
+  scanned?: LastScan;
+}
+
+async function lastScan(db: Database): Promise<LastScan | null> {
+  const [row] = await db.select<{ value_json: string }>(
+    "SELECT value_json FROM settings WHERE scope = 'global' AND key = ?",
+    [LAST_SCAN],
+  );
+  try {
+    const value = row ? (JSON.parse(row.value_json) as Partial<LastScan>) : null;
+    return value && typeof value.at === 'string' && typeof value.complete === 'boolean'
+      ? { at: value.at, complete: value.complete }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Copies the covers of the library this one was copied from (`COPIED_FROM`)
+ * into this device's folder, those it lacks, then stops reading covers from
+ * there. For a folder this device can write; resolves to how many it copied.
+ */
+export async function copyCovers(db: Database, sync: SyncStore, files: SyncFiles): Promise<number> {
+  const from = await copiedFrom(db);
+  if (!from || files.readOnly) return 0;
+  const device = await sync.node();
+  const have = new Set(await files.listCovers(device));
+  let copied = 0;
+  for (const name of await files.listCovers(from)) {
+    if (have.has(name)) continue;
+    try {
+      await files.writeBytes(
+        `${device}/covers/${name}`,
+        await files.readBytes(`${from}/covers/${name}`),
+      );
+      copied++;
+    } catch {
+      // Gone there since, or unreadable: the book gets a cover at a rescan.
+    }
+  }
+  await db.execute("DELETE FROM settings WHERE scope = 'global' AND key = ?", [COPIED_FROM]);
+  return copied;
+}
+
+/** The device this library's covers are still read from, if any (`copyCovers`). */
+export async function copiedFrom(db: Database): Promise<string | null> {
+  const [row] = await db.select<{ value_json: string }>(
+    "SELECT value_json FROM settings WHERE scope = 'global' AND key = ?",
+    [COPIED_FROM],
+  );
+  try {
+    const value: unknown = row ? JSON.parse(row.value_json) : null;
+    return typeof value === 'string' && /^[0-9a-z]+$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
 }

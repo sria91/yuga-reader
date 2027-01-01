@@ -162,6 +162,12 @@ export interface LibrarySource {
    * Safari on the web): the folder must be chosen again each time.
    */
   readonly remembersAccess: boolean;
+  /**
+   * True where a file's ref is its path (desktop, iOS, the web): a book's ref
+   * can then be worked out from its path alone, as for a library copied from
+   * another device. Not on Android, whose refs are the provider's document ids.
+   */
+  readonly refsArePaths?: boolean;
   folder(): Promise<LibraryFolder | null>;
   /** Opens the OS folder picker. Null if the user cancels. */
   pick(): Promise<LibraryFolder | null>;

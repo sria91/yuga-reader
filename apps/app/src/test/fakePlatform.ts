@@ -96,6 +96,8 @@ export function memorySource() {
     permission: 'granted' as 'granted' | 'prompt',
     pickName: 'Books' as string | null,
     remembersAccess: true,
+    /** As on desktop and the web; false plays Android's document ids. */
+    refsArePaths: true,
     /** Paths read, in order: shows what a scan had to open. */
     reads: [] as string[],
     skipped: [] as { path: string; reason: string }[],

@@ -105,6 +105,15 @@ type GoneBook = {
   cover_path: string | null;
 };
 
+/** The setting recording this device's last scan: a `LastScan`. */
+export const LAST_SCAN = 'last-scan';
+
+export interface LastScan {
+  at: string;
+  /** It saw every file in the folder: not stopped, every folder listed, every file downloaded. */
+  complete: boolean;
+}
+
 /** A file the scan left out: another copy of a book in the library. */
 export interface DuplicateFile {
   /** Relative to the folder, for display. */
@@ -304,10 +313,13 @@ export function onLocalChange(platform: PlatformAdapter, listener: () => void): 
   return () => void listeners.delete(listener);
 }
 
+/** Tells `onLocalChange` listeners of a change made outside `Library`. */
+export function localChanged(platform: PlatformAdapter): void {
+  for (const listener of localChangeListeners.get(platform) ?? []) listener();
+}
+
 export function createLibrary(platform: PlatformAdapter): Library {
-  const localChange = () => {
-    for (const listener of localChangeListeners.get(platform) ?? []) listener();
-  };
+  const localChange = () => localChanged(platform);
   const { core, db, storage, source } = platform;
   const collections = createCollections(db);
   const annotations = createAnnotations(db);
@@ -630,14 +642,33 @@ export function createLibrary(platform: PlatformAdapter): Library {
       failed: [...listing.skipped],
     };
 
+    // Books copied from another device's library (ADR-0013): found by path,
+    // as their ref (Android) and modified time here aren't known yet.
+    const copied = new Map(
+      rows
+        .filter((r) => !r.missing_at && (r.file_ref === null || r.file_mtime === null))
+        .map((r) => [r.file_path, r]),
+    );
+
     // Unchanged files are not read: a rescan of a large folder stays quick.
     const newOrChanged: SourceFile[] = [];
     const moved: Statement[] = [];
     for (const file of files) {
-      const row = present.get(file.ref);
-      if (row && row.file_size === file.size && row.file_mtime === file.modifiedMs) {
+      let row = present.get(file.ref);
+      const copy = copied.get(file.path);
+      if (!row && copy && !copy.file_ref && !claimed.has(copy.id)) row = copy;
+      if (
+        row &&
+        row.file_size === file.size &&
+        (row.file_mtime === file.modifiedMs || row.file_mtime === null)
+      ) {
         claimed.add(row.id);
-        if (row.file_path !== file.path)
+        if (row.file_ref !== file.ref || row.file_mtime !== file.modifiedMs)
+          moved.push(releaseRef(file.ref, row.id), {
+            sql: 'UPDATE books SET file_ref = ?, file_path = ?, file_mtime = ? WHERE id = ?',
+            params: [file.ref, file.path, file.modifiedMs, row.id],
+          });
+        else if (row.file_path !== file.path)
           moved.push({
             sql: 'UPDATE books SET file_path = ? WHERE id = ?',
             params: [file.path, row.id],
@@ -813,6 +844,12 @@ export function createLibrary(platform: PlatformAdapter): Library {
     // list every folder, or get every new file from the cloud drive (one may
     // be a book that moved).
     const unsure = summary.stopped || !!listing.incomplete || notDownloaded !== null;
+    // Whether this device's library now holds the whole folder: another
+    // device may start from a copy of it instead of scanning (ADR-0013).
+    await putSetting(LAST_SCAN, {
+      at: new Date().toISOString(),
+      complete: !unsure,
+    } satisfies LastScan);
     const gone = unsure ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
     if (gone.length) {
       await db.batch(
@@ -1001,7 +1038,10 @@ export function createLibrary(platform: PlatformAdapter): Library {
         'SELECT file_ref FROM books WHERE id = ? AND deleted_at IS NULL AND missing_at IS NULL',
         [bookId],
       );
-      if (!row?.file_ref) throw new BookUnavailableError('This book is no longer in your library.');
+      if (!row) throw new BookUnavailableError('This book is no longer in your library.');
+      // Copied from another device's library, and not yet found here.
+      if (!row.file_ref)
+        throw new BookUnavailableError('Rescan to find this book in the folder on this device.');
       try {
         return await source.read(row.file_ref);
       } catch (e) {

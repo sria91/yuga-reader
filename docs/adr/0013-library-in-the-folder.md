@@ -36,11 +36,37 @@ folder can be read, the snapshot is loaded into it (migrated from its schema fir
 sync's triggers muted), then the change files written since are read, every device's from
 where the snapshot's cursor left them and this device's own from after `own`. Merging is
 idempotent, so reading a file twice changes nothing. Without a snapshot, the change files
-alone rebuild what sync carries, and a scan the rest.
+alone rebuild what sync carries, and a scan the rest, unless another device's library can be
+copied (below).
 
 Until the library is open the app shows "Opening your library…" and nothing that reads it.
 A folder that can't be read (a cloud drive offline) leaves it there, with Try again.
 Choosing another folder opens that folder's library, then scans it.
+
+### Starting from another device's library (`copyLibrary` in `library/folderLibrary.ts`)
+
+A scan records whether it saw the whole folder: not stopped, every folder listed, every
+new file downloaded (the `last-scan` setting). `about.json` carries it as `scanned`.
+
+A device without a snapshot of its own starts from a copy of another device's library
+instead of reading every book again: the most recent one whose last scan was `complete`.
+A partial scan is never copied, and neither is a snapshot from a newer Yuga or one that
+can't be read. What was the other device's alone goes:
+
+- its place in sync: the cursor is kept, with its own files read from after its snapshot;
+- its clock, which now carries this device's id;
+- its changes not yet sent, which it sends itself;
+- its `last-scan`;
+- where it found the files. Books keep their paths. Their refs stay where refs are paths
+  (`LibrarySource.refsArePaths`), and are cleared on Android, where they are document ids.
+  Their times are cleared too.
+
+The scan that follows finds each book by path. It takes a book's details as read when its
+file is the same size, so the scan opens only changed or new files.
+
+Covers are read from the other device's folder (the `copied-from` setting) until a
+background copy after opening brings them into this device's own folder. On a read-only
+folder they are only read from there.
 
 ### Saving
 

@@ -3,7 +3,7 @@ import { createFakeLibraryPlatform, createFakePlatform } from '../test/fakePlatf
 import { memoryCloudFolder } from '../test/memoryCloudFolder.ts';
 import { BOOKS, FILES } from '../test/syncDevice.ts';
 import { createLibrary } from './library.ts';
-import { openLibrary } from './open.ts';
+import { coversCopied, openLibrary } from './open.ts';
 
 const COVER = new Uint8Array([1, 2, 3]);
 const BOOKS_WITH_COVERS = {
@@ -103,5 +103,30 @@ describe('openLibrary', () => {
     Object.assign(reader.source, { syncFiles: readOnly });
     expect(await openLibrary(reader)).toEqual({ status: 'ready', readOnly: true });
     expect(await titles(reader)).toEqual(['Dune', 'Emma', 'The Hobbit']);
+  });
+
+  it('starts a new device from a library that saw the whole folder, and copies its covers', async () => {
+    const cloud = memoryCloudFolder();
+    const first = await createFakeLibraryPlatform(BOOKS, FILES);
+    const firstFiles = cloud.device();
+    Object.assign(first.source, { syncFiles: firstFiles });
+    await openLibrary(first);
+    const firstLibrary = createLibrary(first);
+    await firstLibrary.scan();
+    const from = await firstLibrary.sync.node();
+    await firstFiles.writeBytes(`${from}/covers/x.jpg`, COVER);
+    const { saveLibrary } = await import('./folderLibrary.ts');
+    await saveLibrary(first.db, firstLibrary.sync, firstFiles);
+
+    const next = await createFakeLibraryPlatform(BOOKS, FILES);
+    const nextFiles = cloud.device();
+    cloud.deliver();
+    Object.assign(next.source, { syncFiles: nextFiles });
+    expect(await openLibrary(next)).toEqual({ status: 'ready', readOnly: false });
+    expect(await titles(next)).toEqual(['Dune', 'Emma', 'The Hobbit']);
+    await coversCopied();
+    const self = await createLibrary(next).sync.node();
+    expect(self).not.toBe(from);
+    expect(await nextFiles.listCovers(self)).toEqual(['x.jpg']);
   });
 });
