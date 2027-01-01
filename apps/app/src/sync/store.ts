@@ -75,7 +75,8 @@ const strings = (v: Json | undefined): string[] | null =>
 /**
  * The waiting changes that may be placed now: those of a book, or for one,
  * only once a book with its content hash is here, which `place` needs (as
- * `bookOf`) before anything else. Checked in one query, not by `place` one by
+ * `bookOf`) before anything else; a collection's member also once the
+ * collection is. Checked in one query, not by `place` one by
  * one: a device that forgot thousands of books keeps them all waiting, and
  * over a phone's bridge to the database one query each takes many seconds.
  */
@@ -84,6 +85,7 @@ const WAITING_FOR_A_BOOK_HERE = `CASE w.entity
   WHEN 'reading' THEN EXISTS (SELECT 1 FROM books b WHERE b.content_hash = w.key)
   WHEN 'member' THEN EXISTS (SELECT 1 FROM books b
     WHERE b.content_hash = substr(w.key, instr(w.key, ' ') + 1))
+    AND EXISTS (SELECT 1 FROM collections c WHERE c.id = substr(w.key, 1, instr(w.key, ' ') - 1))
   WHEN 'annotation' THEN EXISTS (SELECT 1 FROM sync_fields f
     JOIN books b ON b.content_hash = json_extract(f.value_json, '$')
     WHERE f.entity = 'annotation' AND f.key = w.key AND f.field = 'book')

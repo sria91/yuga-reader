@@ -469,8 +469,19 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun syncBase(tree: Uri, create: Boolean): String? {
     val key = "$tree\n"
-    syncDirs[key]?.let { return it }
+    // Still there under its name (renamed or gone, it is found afresh): one document, not a listing.
+    syncDirs[key]?.let { if (nameOf(tree, it) == SYNC_DIR) return it else forgetSyncIds() }
     return folderIn(tree, DocumentsContract.getTreeDocumentId(tree), SYNC_DIR, create)?.also { syncDirs[key] = it }
+  }
+
+  /** A document's name, or null if it is gone. */
+  private fun nameOf(tree: Uri, id: String): String? = try {
+    resolver.query(
+      DocumentsContract.buildDocumentUriUsingTree(tree, id),
+      arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null,
+    )?.use { if (it.moveToFirst()) it.getString(0) else null }
+  } catch (_: Exception) {
+    null
   }
 
   private fun forgetSyncIds() {
@@ -487,6 +498,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     if (base != null) {
       val entries = mutableListOf<Pair<String, Long>>()
       val ids = mutableMapOf<String, Child>()
+      // Device folders as listed now: one deleted elsewhere isn't written through again.
+      syncDirs.keys.removeAll { it.startsWith("$tree\n") && it != "$tree\n" }
       for ((name, child) in children(tree, base)) {
         // Hidden names are writes in progress.
         if (!PLAIN_NAME.matches(name)) continue
@@ -515,6 +528,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     // Listed just now, most likely: read by its id, and look it up again only if that fails.
     syncIds["$tree\n$path"]?.let { known ->
       try {
+        // Still the file of that name: renamed, it would be read as the wrong change range.
+        if (nameOf(tree, known.id) != parts.last()) throw IllegalStateException("Moved: $path")
         return readSyncDoc(tree, path, known)
       } catch (_: Exception) {
         syncIds.remove("$tree\n$path")

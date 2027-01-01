@@ -180,7 +180,8 @@ describe('sync between devices', () => {
     await b.library.sync.apply([
       { entity: 'book', key: 'hash:dune', field: 'title', hlc: hlc(11), value: 'Dune!' },
     ]);
-    expect(queries).toBeLessThan(20);
+    // The device, its clock, the field, and the waiting changes that can be placed: not 2,000.
+    expect(queries).toBeLessThanOrEqual(6);
     expect((await b.library.getBookDetails(await b.id('dune')))!.title).toBe('Dune!');
 
     // One of them turns up: it is placed, and the rest wait still.
