@@ -12,13 +12,7 @@ import { formatHlc, parseHlc } from '../sync/hlc.ts';
 import { muted } from '../sync/mute.ts';
 import type { SyncStore } from '../sync/store.ts';
 import { LAST_SCAN, type LastScan } from './library.ts';
-import {
-  dumpLibrary,
-  LIBRARY_FILE,
-  NewerLibraryError,
-  restoreLibrary,
-  type LibrarySnapshot,
-} from './snapshot.ts';
+import { dumpLibrary, LIBRARY_FILE, restoreLibrary, type LibrarySnapshot } from './snapshot.ts';
 
 export interface LoadedLibrary {
   /** Whether this device had saved a library in the folder before. */
@@ -144,19 +138,16 @@ async function copyLibrary(
     }
     try {
       await restoreLibrary(db, snapshot);
-    } catch (error) {
-      // A newer Yuga's, or not a library: refused before the database is touched, so try the next.
-      if (error instanceof NewerLibraryError || !(await touched(db))) continue;
-      throw error;
+    } catch {
+      // A newer Yuga's, or not a library: its rows went in as one batch, so none are in; try
+      // the next (one at an older schema than got applied fails the same way), else start empty.
+      continue;
     }
     await db.batch(adoptCopy(snapshot, id, device, options));
     return { from: id };
   }
   return null;
 }
-
-const touched = async (db: Database) =>
-  (await db.select("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1")).length > 0;
 
 /** The statements that make a restored copy of `from`'s library this device's own. */
 function adoptCopy(
@@ -191,7 +182,8 @@ function adoptCopy(
     params: [key, v],
   });
   return muted([
-    { sql: 'DELETE FROM sync_meta' },
+    // Its id isn't in the snapshot; the devices it took over from stay taken over.
+    { sql: "DELETE FROM sync_meta WHERE key <> 'adopted'" },
     put('cursor', JSON.stringify(cursor)),
     ...(clock ? [put('clock', formatHlc({ ...clock, node: device }))] : []),
     // Its changes not yet sent are its to send.
@@ -239,7 +231,8 @@ export async function saveLibrary(
   const snapshot: LibrarySnapshot = { ...(await dumpLibrary(db)), device, own };
   await files.write(snapshotPath(device), JSON.stringify(snapshot));
   const info: DeviceAbout = { v: 1, os: about.os, savedAt: new Date().toISOString() };
-  const scanned = await lastScan(db);
+  // From the snapshot itself, so it says what the saved library saw.
+  const scanned = lastScan(snapshot);
   if (scanned) info.scanned = scanned;
   await files.write(`${device}/${ABOUT_FILE}`, JSON.stringify(info));
 }
@@ -257,13 +250,16 @@ export interface DeviceAbout {
   scanned?: LastScan;
 }
 
-async function lastScan(db: Database): Promise<LastScan | null> {
-  const [row] = await db.select<{ value_json: string }>(
-    "SELECT value_json FROM settings WHERE scope = 'global' AND key = ?",
-    [LAST_SCAN],
-  );
+function lastScan(snapshot: LibrarySnapshot): LastScan | null {
+  const settings = snapshot.tables.settings;
+  if (!settings) return null;
+  const [scope, key, json] = ['scope', 'key', 'value_json'].map((c) => settings.columns.indexOf(c));
+  const row = settings.rows.find((r) => r[scope!] === 'global' && r[key!] === LAST_SCAN);
   try {
-    const value = row ? (JSON.parse(row.value_json) as Partial<LastScan>) : null;
+    const value =
+      typeof row?.[json!] === 'string'
+        ? (JSON.parse(row[json!] as string) as Partial<LastScan>)
+        : null;
     return value && typeof value.at === 'string' && typeof value.complete === 'boolean'
       ? { at: value.at, complete: value.complete }
       : null;
@@ -275,7 +271,7 @@ async function lastScan(db: Database): Promise<LastScan | null> {
 /**
  * Copies the covers of the library this one was copied from (`COPIED_FROM`)
  * into this device's folder, those it lacks, then stops reading covers from
- * there. For a folder this device can write; resolves to how many it copied.
+ * there, once every one is in. For a folder this device can write; resolves to how many it copied.
  */
 export async function copyCovers(db: Database, sync: SyncStore, files: SyncFiles): Promise<number> {
   const from = await copiedFrom(db);
@@ -283,6 +279,7 @@ export async function copyCovers(db: Database, sync: SyncStore, files: SyncFiles
   const device = await sync.node();
   const have = new Set(await files.listCovers(device));
   let copied = 0;
+  let failed = 0;
   for (const name of await files.listCovers(from)) {
     if (have.has(name)) continue;
     try {
@@ -292,10 +289,12 @@ export async function copyCovers(db: Database, sync: SyncStore, files: SyncFiles
       );
       copied++;
     } catch {
-      // Gone there since, or unreadable: the book gets a cover at a rescan.
+      // Unreadable now (still downloading, say): read from there still, and tried again next start.
+      failed++;
     }
   }
-  await db.execute("DELETE FROM settings WHERE scope = 'global' AND key = ?", [COPIED_FROM]);
+  if (!failed)
+    await db.execute("DELETE FROM settings WHERE scope = 'global' AND key = ?", [COPIED_FROM]);
   return copied;
 }
 

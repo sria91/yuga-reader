@@ -289,6 +289,44 @@ describe('a new device', () => {
   });
 });
 
+describe('a new device, when things go wrong', () => {
+  it('starts empty when the library to copy can’t be restored', async () => {
+    const { b, from } = await scannedThenNew();
+    const path = `${from}/library.json`;
+    const snapshot = JSON.parse(await b.files.read(path)) as LibrarySnapshot;
+    snapshot.tables.books!.rows[0]![0] = null; // A book without an id: refused.
+    b.files.copy.set(path, JSON.stringify(snapshot));
+    const again = await b.restart({ refsArePaths: true });
+    expect(again.loaded.copiedFrom).toBeNull();
+    expect(await again.library.listBooks()).toEqual([]);
+    await again.library.scan();
+    expect(await tagsOf(again)).toEqual(['Sci-Fi']);
+  });
+
+  it('keeps the devices the copied library took over from', async () => {
+    const { cloud, a, b } = await scannedThenNew();
+    await a.library.sync.adopt('gone0000000001');
+    await a.save();
+    cloud.deliver();
+    const again = await b.restart({ refsArePaths: true });
+    expect(
+      await again.platform.db.select("SELECT value FROM sync_meta WHERE key = 'adopted'"),
+    ).toEqual([{ value: '["gone0000000001"]' }]);
+  });
+
+  it('keeps reading covers from there while some couldn’t be copied', async () => {
+    const { cloud, a, b, from } = await scannedThenNew();
+    await a.files.writeBytes(`${from}/covers/x.jpg`, new Uint8Array([7]));
+    cloud.deliver();
+    const again = await b.restart({ refsArePaths: true });
+    const files = { ...b.files, readBytes: async () => Promise.reject(new Error('offline')) };
+    expect(await copyCovers(again.platform.db, again.library.sync, files)).toBe(0);
+    expect(await copiedFrom(again.platform.db)).toBe(from);
+    expect(await copyCovers(again.platform.db, again.library.sync, b.files)).toBe(1);
+    expect(await copiedFrom(again.platform.db)).toBeNull();
+  });
+});
+
 describe('restoreLibrary', () => {
   it('brings a snapshot from an older schema up to date', async () => {
     const old = createMemoryDatabase();

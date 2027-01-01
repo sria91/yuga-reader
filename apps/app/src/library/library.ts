@@ -313,6 +313,12 @@ export function onLocalChange(platform: PlatformAdapter, listener: () => void): 
   return () => void listeners.delete(listener);
 }
 
+const putSettingStatement = (key: string, value: unknown) => ({
+  sql: `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
+        ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
+  params: [key, JSON.stringify(value)],
+});
+
 /** Tells `onLocalChange` listeners of a change made outside `Library`. */
 export function localChanged(platform: PlatformAdapter): void {
   for (const listener of localChangeListeners.get(platform) ?? []) listener();
@@ -384,11 +390,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
   }
 
   async function putSetting(key: string, value: unknown) {
-    await db.execute(
-      `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
-       ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
-      [key, JSON.stringify(value)],
-    );
+    const { sql, params } = putSettingStatement(key, value);
+    await db.execute(sql, params);
   }
 
   /**
@@ -844,21 +847,20 @@ export function createLibrary(platform: PlatformAdapter): Library {
     // list every folder, or get every new file from the cloud drive (one may
     // be a book that moved).
     const unsure = summary.stopped || !!listing.incomplete || notDownloaded !== null;
+    const gone = unsure ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
     // Whether this device's library now holds the whole folder: another
     // device may start from a copy of it instead of scanning (ADR-0013).
-    await putSetting(LAST_SCAN, {
-      at: new Date().toISOString(),
-      complete: !unsure,
-    } satisfies LastScan);
-    const gone = unsure ? [] : rows.filter((r) => !r.missing_at && !claimed.has(r.id));
-    if (gone.length) {
-      await db.batch(
-        gone.map((r) => ({
+    // Written with the books found gone, so it never says complete without them.
+    const lastScan: LastScan = { at: new Date().toISOString(), complete: !unsure };
+    if (gone.length)
+      await db.batch([
+        ...gone.map((r) => ({
           sql: `UPDATE books SET missing_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND missing_at IS NULL`,
           params: [r.id],
         })),
-      );
-    }
+        putSettingStatement(LAST_SCAN, lastScan),
+      ]);
+    else await putSetting(LAST_SCAN, lastScan);
     // Removed books come and go unreported: they are not in the library.
     const listed = (r: BookRow) => !r.deleted_at;
     summary.removed = gone.filter(listed).length;
