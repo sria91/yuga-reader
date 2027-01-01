@@ -80,7 +80,8 @@ async function open(
   // Started from another device's library: saved as this one's.
   if (loaded.copiedFrom) localChanged(platform);
   // Its covers copied over, this time or, if that stopped, the next.
-  if (!files.readOnly && (await copiedFrom(db))) covers = copyCoversLater(platform, library, files);
+  if (!files.readOnly && (await copiedFrom(db)).length)
+    covers = copyCoversLater(platform, library, files);
   const [unplaced] = await db.select(
     'SELECT 1 FROM books WHERE file_ref IS NULL AND missing_at IS NULL AND deleted_at IS NULL LIMIT 1',
   );

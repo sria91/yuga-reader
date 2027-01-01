@@ -29,8 +29,9 @@ export interface LoadedLibrary {
 const snapshotPath = (device: string) => `${device}/${LIBRARY_FILE}`;
 
 /**
- * The setting naming the device this one's library was copied from, while
- * its covers are still read from that device's folder (`copyCovers`).
+ * The setting naming the devices whose folders this library's covers are
+ * still read from (`copyCovers`): the one it was copied from, then those that
+ * one was still copying its covers from, and so on.
  */
 export const COPIED_FROM = 'copied-from';
 
@@ -177,6 +178,11 @@ function adoptCopy(
   delete cursor[device];
   const clock = parseHlc(value('clock') ?? '');
 
+  // Covers from its folder, and from those its own covers were still coming from.
+  const sources = [from, ...copiedFromValue(settingOf(snapshot, COPIED_FROM))].filter(
+    (d, i, all) => d !== device && all.indexOf(d) === i,
+  );
+
   const put = (key: string, v: string): Statement => ({
     sql: 'INSERT INTO sync_meta (key, value) VALUES (?, ?)',
     params: [key, v],
@@ -198,7 +204,7 @@ function adoptCopy(
     {
       sql: `INSERT INTO settings (scope, key, value_json) VALUES ('global', ?, ?)
             ON CONFLICT (scope, key) DO UPDATE SET value_json = excluded.value_json`,
-      params: [COPIED_FROM, JSON.stringify(from)],
+      params: [COPIED_FROM, JSON.stringify(sources)],
     },
   ]);
 }
@@ -250,16 +256,19 @@ export interface DeviceAbout {
   scanned?: LastScan;
 }
 
-function lastScan(snapshot: LibrarySnapshot): LastScan | null {
+/** A global setting's JSON in a snapshot, if it has one. */
+function settingOf(snapshot: LibrarySnapshot, name: string): string | null {
   const settings = snapshot.tables.settings;
   if (!settings) return null;
   const [scope, key, json] = ['scope', 'key', 'value_json'].map((c) => settings.columns.indexOf(c));
-  const row = settings.rows.find((r) => r[scope!] === 'global' && r[key!] === LAST_SCAN);
+  const row = settings.rows.find((r) => r[scope!] === 'global' && r[key!] === name);
+  return typeof row?.[json!] === 'string' ? (row[json!] as string) : null;
+}
+
+function lastScan(snapshot: LibrarySnapshot): LastScan | null {
+  const text = settingOf(snapshot, LAST_SCAN);
   try {
-    const value =
-      typeof row?.[json!] === 'string'
-        ? (JSON.parse(row[json!] as string) as Partial<LastScan>)
-        : null;
+    const value = text ? (JSON.parse(text) as Partial<LastScan>) : null;
     return value && typeof value.at === 'string' && typeof value.complete === 'boolean'
       ? { at: value.at, complete: value.complete }
       : null;
@@ -274,40 +283,48 @@ function lastScan(snapshot: LibrarySnapshot): LastScan | null {
  * there, once every one is in. For a folder this device can write; resolves to how many it copied.
  */
 export async function copyCovers(db: Database, sync: SyncStore, files: SyncFiles): Promise<number> {
-  const from = await copiedFrom(db);
-  if (!from || files.readOnly) return 0;
+  const sources = await copiedFrom(db);
+  if (!sources.length || files.readOnly) return 0;
   const device = await sync.node();
   const have = new Set(await files.listCovers(device));
   let copied = 0;
   let failed = 0;
-  for (const name of await files.listCovers(from)) {
-    if (have.has(name)) continue;
-    try {
-      await files.writeBytes(
-        `${device}/covers/${name}`,
-        await files.readBytes(`${from}/covers/${name}`),
-      );
-      copied++;
-    } catch {
-      // Unreadable now (still downloading, say): read from there still, and tried again next start.
-      failed++;
+  for (const from of sources)
+    for (const name of await files.listCovers(from)) {
+      if (have.has(name)) continue;
+      try {
+        await files.writeBytes(
+          `${device}/covers/${name}`,
+          await files.readBytes(`${from}/covers/${name}`),
+        );
+        have.add(name);
+        copied++;
+      } catch {
+        // Unreadable now (still downloading, say): read from there still, and tried again next start.
+        failed++;
+      }
     }
-  }
   if (!failed)
     await db.execute("DELETE FROM settings WHERE scope = 'global' AND key = ?", [COPIED_FROM]);
   return copied;
 }
 
-/** The device this library's covers are still read from, if any (`copyCovers`). */
-export async function copiedFrom(db: Database): Promise<string | null> {
+/** The devices this library's covers are still read from, in order; none once copied (`copyCovers`). */
+export async function copiedFrom(db: Database): Promise<string[]> {
   const [row] = await db.select<{ value_json: string }>(
     "SELECT value_json FROM settings WHERE scope = 'global' AND key = ?",
     [COPIED_FROM],
   );
+  return copiedFromValue(row?.value_json ?? null);
+}
+
+/** `COPIED_FROM`'s devices: a list, or one id as the first version saved it. */
+function copiedFromValue(json: string | null): string[] {
   try {
-    const value: unknown = row ? JSON.parse(row.value_json) : null;
-    return typeof value === 'string' && /^[0-9a-z]+$/.test(value) ? value : null;
+    const value: unknown = json ? JSON.parse(json) : [];
+    const list = Array.isArray(value) ? value : [value];
+    return list.filter((d): d is string => typeof d === 'string' && /^[0-9a-z]+$/.test(d));
   } catch {
-    return null;
+    return [];
   }
 }

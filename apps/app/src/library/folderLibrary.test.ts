@@ -218,7 +218,7 @@ describe('a new device', () => {
     expect(
       await again.platform.db.select('SELECT 1 FROM settings WHERE key = ?', [LAST_SCAN]),
     ).toEqual([]);
-    expect(await copiedFrom(again.platform.db)).toBe(from);
+    expect(await copiedFrom(again.platform.db)).toEqual([from]);
     expect((await placesOf(again)).map((p) => [p.file_ref, p.file_mtime])).toEqual(
       (await placesOf(a)).map((p) => [p.file_path, null]),
     );
@@ -283,7 +283,7 @@ describe('a new device', () => {
     expect(await copyCovers(again.platform.db, again.library.sync, b.files)).toBe(1);
     const self = await again.library.sync.node();
     expect(await b.files.listCovers(self)).toEqual(['x.jpg']);
-    expect(await copiedFrom(again.platform.db)).toBeNull();
+    expect(await copiedFrom(again.platform.db)).toEqual([]);
     await b.files.removeDevice(from);
     expect(await storage.read('covers/x.jpg')).toEqual(new Uint8Array([7]));
   });
@@ -321,9 +321,37 @@ describe('a new device, when things go wrong', () => {
     const again = await b.restart({ refsArePaths: true });
     const files = { ...b.files, readBytes: async () => Promise.reject(new Error('offline')) };
     expect(await copyCovers(again.platform.db, again.library.sync, files)).toBe(0);
-    expect(await copiedFrom(again.platform.db)).toBe(from);
+    expect(await copiedFrom(again.platform.db)).toEqual([from]);
     expect(await copyCovers(again.platform.db, again.library.sync, b.files)).toBe(1);
-    expect(await copiedFrom(again.platform.db)).toBeNull();
+    expect(await copiedFrom(again.platform.db)).toEqual([]);
+  });
+});
+
+describe('a device copying a copy', () => {
+  it('reads covers from every device they are still coming from', async () => {
+    const { cloud, a, b, from } = await scannedThenNew();
+    await a.files.writeBytes(`${from}/covers/x.jpg`, new Uint8Array([7]));
+    cloud.deliver();
+    // The second device copies the first's library, scans, and saves, its covers not yet copied.
+    const second = await b.restart({ refsArePaths: true });
+    await second.library.scan();
+    await second.save();
+    const middle = await second.library.sync.node();
+
+    const c = await onCloud(cloud);
+    cloud.deliver();
+    const third = await c.restart({ refsArePaths: true });
+    expect(third.loaded.copiedFrom).toBe(middle);
+    expect(await copiedFrom(third.platform.db)).toEqual([middle, from]);
+    const device = { get: async () => third.library.sync.node(), set: async () => {} };
+    const storage = folderStorage(
+      { ...third.platform.source, syncFiles: c.files },
+      device,
+      third.platform.db,
+    );
+    expect(await storage.read('covers/x.jpg')).toEqual(new Uint8Array([7]));
+    expect(await copyCovers(third.platform.db, third.library.sync, c.files)).toBe(1);
+    expect(await copiedFrom(third.platform.db)).toEqual([]);
   });
 });
 

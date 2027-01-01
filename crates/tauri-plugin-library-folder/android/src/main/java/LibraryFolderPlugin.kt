@@ -397,9 +397,16 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     )
     val found = mutableMapOf<String, Child>()
     // A folder that can't be listed is an error, never empty: a device that saw none of its own
-    // files would start its numbering over and write over them.
-    val cursor = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId), columns, null, null, null)
-      ?: throw IllegalStateException("Could not list the sync files")
+    // files would start its numbering over and write over them. So is one a cloud drive is still
+    // listing (Google Drive, on a device it hasn't cached the folder on yet): a device that saw no
+    // other devices' files would start a library of its own instead of copying theirs, and one
+    // that didn't see a folder would make a second of that name.
+    val (cursor, loaded) = listChildren(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId), columns)
+    if (cursor == null) throw IllegalStateException("Could not list the sync files")
+    if (!loaded) {
+      cursor.close()
+      throw IllegalStateException("The cloud drive is still listing the library folder. Try again in a moment.")
+    }
     cursor.use {
       while (it.moveToNext()) {
         val id = it.getString(0) ?: continue

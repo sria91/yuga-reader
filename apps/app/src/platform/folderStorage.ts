@@ -45,13 +45,13 @@ export function folderStorage(
       const files = source.syncFiles;
       if (!files) throw new Error(`No file ${path}`);
       // Copied from another device's library: most covers are still only in its folder.
-      const from = await copiedFrom(db);
-      if (!from) return files.readBytes(await inFolder(path));
-      try {
-        return await files.readBytes(`${from}/${path}`);
-      } catch {
-        return files.readBytes(await inFolder(path));
-      }
+      for (const from of await copiedFrom(db))
+        try {
+          return await files.readBytes(`${from}/${path}`);
+        } catch {
+          // Not there (yet): the next, then this device's own.
+        }
+      return files.readBytes(await inFolder(path));
     },
     async remove(path) {
       unsaved.delete(checked(path));
