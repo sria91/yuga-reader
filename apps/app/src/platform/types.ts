@@ -89,6 +89,19 @@ export interface BookStorage {
   remove(path: string): Promise<void>;
 }
 
+/**
+ * Copies of covers kept on the device (the system's cache folder), so one
+ * shown once isn't read from the library folder again: on a cloud drive that
+ * is a download. Never the only copy; the system may empty it at any time.
+ */
+export interface CoverCache {
+  /** Null if there is no copy. */
+  read(path: string): Promise<Uint8Array | null>;
+  write(path: string, bytes: Uint8Array): Promise<void>;
+  /** Succeeds if there is no copy. */
+  remove(path: string): Promise<void>;
+}
+
 /** The library folder, as the user sees it. */
 export interface LibraryFolder {
   /** Display name only, e.g. "Books". Never a path the app can act on. */

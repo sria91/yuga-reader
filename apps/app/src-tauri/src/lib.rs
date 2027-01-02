@@ -1,5 +1,6 @@
 mod book_protocol;
 mod core_cmds;
+mod cover_cache;
 mod db;
 mod device;
 mod durable;
@@ -58,6 +59,8 @@ pub fn run() {
                 library: data_dir.join("library"),
             });
             app.manage(storage::Storage::new(data_dir.join("library")));
+            // Copies of covers only: the system may empty it (cover_cache.rs).
+            app.manage(cover_cache::CoverCache::new(app.path().app_cache_dir()?));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -72,6 +75,9 @@ pub fn run() {
             db::db_open,
             db::db_drop_legacy,
             storage::storage_read,
+            cover_cache::cover_cache_read,
+            cover_cache::cover_cache_write,
+            cover_cache::cover_cache_remove,
             device::device_get,
             device::device_set,
         ])
