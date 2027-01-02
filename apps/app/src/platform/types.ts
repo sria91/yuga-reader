@@ -24,9 +24,14 @@ export interface Contributor {
   role: string | null;
 }
 
+/** What a book file is, from its bytes. */
+export type BookFormat = 'epub' | 'pdf';
+
 /** Mirrors `yuga_core::BookMetadata`. */
 export interface BookMetadata {
-  epubVersion: string;
+  format: BookFormat;
+  /** The OPF's version; null for a PDF. */
+  epubVersion: string | null;
   identifier: string | null;
   title: string | null;
   authors: Contributor[];
@@ -36,7 +41,9 @@ export interface BookMetadata {
   description: string | null;
   series: { name: string; index: number | null } | null;
   layout: 'reflowable' | 'fixed';
+  /** Declared by an EPUB; a PDF's cover is rendered from its first page. */
   cover: { path: string; mediaType: string } | null;
+  /** Chapters in the spine; a PDF's pages. */
   spineLen: number;
 }
 
@@ -64,7 +71,7 @@ export interface SourceInspection extends BookInspection {
 
 /** yuga-core: native over IPC, or compiled to WASM on the web. */
 export interface CoreApi {
-  /** Rejects with the parser's message if the bytes are not a readable EPUB. */
+  /** Rejects with the parser's message if the bytes are not a readable EPUB or PDF. */
   inspect(bytes: Uint8Array): Promise<BookInspection>;
   /** The cover image bytes, or null if the book has none. */
   extractCover(bytes: Uint8Array): Promise<Uint8Array | null>;
@@ -110,7 +117,7 @@ export interface LibraryFolder {
   name: string;
 }
 
-/** An EPUB file found in the library folder. */
+/** A book file (EPUB or PDF) found in the library folder. */
 export interface SourceFile {
   /**
    * Identifies the file to `LibrarySource.read`. Opaque: a relative path on
@@ -165,7 +172,7 @@ export type FolderAccess = 'granted' | 'prompt' | 'none';
  * choice: only `pick()` changes it, so nothing can point reads elsewhere.
  *
  * Every implementation lists recursively and:
- * - matches names ending in `.epub` in any case;
+ * - matches names ending in `.epub` or `.pdf` in any case;
  * - skips hidden files and folders (leading `.`);
  * - never follows symlinks;
  * - reports, instead of listing, files over `MAX_BOOK_BYTES` and folders
@@ -195,7 +202,7 @@ export interface LibrarySource {
   read(ref: string): Promise<Uint8Array>;
   /**
    * Deletes a book's file from the folder for good, for a removed book the
-   * user asked to delete: only an `.epub` file the scan could list, never a
+   * user asked to delete: only an `.epub` or `.pdf` file the scan could list, never a
    * folder, a symlink or a sync file. Succeeds if the file is already gone;
    * rejects where the folder can't be changed. Missing where the platform
    * can't write the folder (Firefox and Safari on the web).
@@ -280,7 +287,10 @@ export function syncPath(path: string): string[] {
   return parts;
 }
 
-/** One EPUB in a Calibre library, with Calibre's details; null or empty where Calibre has none. */
+/**
+ * One EPUB or PDF in a Calibre library, with Calibre's details; null or empty where Calibre has
+ * none. A book in both formats is two, the PDF's key ending in `:pdf`.
+ */
 export interface CalibreBook {
   /** Calibre's id for the book (its uuid), which survives Calibre moving the book's folder. */
   key: string;
@@ -302,7 +312,7 @@ export interface CalibreBook {
 export interface CalibreSource {
   /** Folders holding a Calibre library (a `metadata.db`), relative; "" is the library folder itself. */
   libraries(): Promise<string[]>;
-  /** Every EPUB in those libraries. Calibre's database is only read. */
+  /** Every EPUB and PDF in those libraries. Calibre's database is only read. */
   books(): Promise<CalibreBook[]>;
 }
 

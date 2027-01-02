@@ -28,7 +28,7 @@ pub fn core_inspect(request: Request<'_>) -> CommandResult<BookInspection> {
 #[tauri::command]
 pub fn core_extract_cover(request: Request<'_>) -> CommandResult<Response> {
     let bytes = body_bytes(&request)?;
-    let cover = yuga_core::Epub::open(&bytes)?.cover()?;
+    let cover = yuga_core::Book::open(&bytes)?.cover()?;
     Ok(Response::new(cover.map(|c| c.bytes).unwrap_or_default()))
 }
 

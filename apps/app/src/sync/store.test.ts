@@ -278,6 +278,7 @@ describe('sync between devices', () => {
       status: 'all',
       collection: null,
       layout: 'grid',
+      format: null,
     });
     const dune = await a.id('dune');
     await a.library.stats.record({

@@ -1,6 +1,6 @@
 # Yuga Reader
 
-A multiplatform EPUB library manager and e-reader for Windows, macOS, Linux, iOS, Android and the web.
+A multiplatform EPUB and PDF library manager and e-reader for Windows, macOS, Linux, iOS, Android and the web.
 
 - **Plan:** [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md)
 - **Decisions:** [docs/adr/](docs/adr/)
@@ -15,12 +15,12 @@ SQLite (rusqlite) / wa-sqlite + OPFS · pnpm workspaces · Cargo workspace
 ```
 apps/app/            React frontend (web PWA + Tauri UI)
 apps/app/src-tauri/  Tauri 2 shell (desktop + mobile)
-crates/core/         Rust library logic (EPUB parsing, hashing, search)
+crates/core/         Rust library logic (EPUB and PDF parsing, hashing, search)
 crates/core-wasm/    WASM bindings of core for the web build
 packages/core-wasm/  Generated JS package of those bindings (`pnpm build:wasm`)
 packages/reader/     foliate-js wrapper and reader API
 packages/db/         SQL schema and migrations (shared by native and web)
-packages/test-corpus/ EPUB fixtures for tests
+packages/test-corpus/ EPUB and PDF fixtures for tests
 server/              Sync server (Phase 4)
 ```
 

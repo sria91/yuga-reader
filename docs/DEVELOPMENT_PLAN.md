@@ -10,7 +10,7 @@
 
 ### Goals (v1.0)
 
-- Read, organise and search a personal EPUB library (thousands of books) from one folder, in place (ADR-0003).
+- Read, organise and search a personal EPUB and PDF library (thousands of books) from one folder, in place (ADR-0003, ADR-0015).
 - High-quality reading: reflowable and fixed-layout EPUB 2/3, RTL and vertical text, themes, typography controls.
 - Annotations: highlights, notes, bookmarks; export to Markdown/JSON.
 - Offline-first on every platform; optional account-based sync of progress and annotations.
@@ -20,7 +20,6 @@
 
 - DRM (Adobe ADEPT / Readium LCP). Revisit after v1.0; LCP would require Readium.
 - A storefront or book marketplace.
-- PDF reading (foliate-js can be extended later).
 
 ---
 
@@ -114,7 +113,7 @@ Each phase ends with a demo build on **all six targets**. A phase is not done un
 
 ### Phase 1 — Core reading MVP (weeks 3–6)
 
-- `crates/core`: EPUB container/OPF parsing, metadata, cover extraction and thumbnailing, content hashing.
+- `crates/core`: EPUB container/OPF parsing, PDF details (ADR-0015), metadata, cover extraction and thumbnailing, content hashing.
 - Library folder: pick one folder; a recursive scan (on start, after picking, and on Rescan) adds new books and hides missing ones, which keep their reading position (ADR-0003).
 - Library grid/list with cover, title, author, progress.
 - `packages/reader`: foliate-js integration — open book, paginate/scroll, TOC navigation, progress, saving and restoring position by CFI.

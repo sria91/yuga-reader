@@ -26,7 +26,7 @@ import { useLibraryFolder, type ScanState } from '../../library/useScan.ts';
 import type { SyncResult } from '../../sync/engine.ts';
 import { useSync } from '../../sync/useSync.ts';
 import { usePlatform } from '../../platform/PlatformContext.tsx';
-import type { PlatformAdapter } from '../../platform/types.ts';
+import type { BookFormat, PlatformAdapter } from '../../platform/types.ts';
 import { BookGrid } from './BookGrid.tsx';
 import { BookList } from './BookList.tsx';
 import { useCollections } from '../../library/useCollections.ts';
@@ -529,8 +529,8 @@ export function LibraryScreen({
                 <>
                   <p className="text-lg font-medium">Choose your library folder</p>
                   <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
-                    Yuga reads the EPUB books in a folder and its subfolders, where they are.
-                    Nothing is copied.
+                    Yuga reads the EPUB and PDF books in a folder and its subfolders, where they
+                    are. Nothing is copied.
                   </p>
                   <button
                     type="button"
@@ -579,7 +579,7 @@ export function LibraryScreen({
                   {folder.access === 'granted' && (
                     <p className="text-sm text-stone-500 dark:text-stone-400">
                       {scanned
-                        ? `Add EPUB files to “${folder.folder?.name}”, then rescan.`
+                        ? `Add EPUB or PDF files to “${folder.folder?.name}”, then rescan.`
                         : `Yuga looks for books in “${folder.folder?.name}” only when you ask it to.`}
                     </p>
                   )}
@@ -681,6 +681,8 @@ const SORT_LABELS: Record<BookSort, string> = {
   recent: 'Recently read',
 };
 
+const FORMAT_LABELS: Record<BookFormat, string> = { epub: 'EPUB books', pdf: 'PDF books' };
+
 const STATUS_LABELS: Record<BookStatusFilter, string> = {
   all: 'All books',
   unread: 'Unread',
@@ -727,8 +729,9 @@ function LibraryToolbar({
   /** How many books look like duplicates, for the Show menu. */
   duplicates: number;
 }) {
-  const statusLabel =
-    view.status === 'duplicates' && duplicates
+  const statusLabel = view.format
+    ? FORMAT_LABELS[view.format]
+    : view.status === 'duplicates' && duplicates
       ? `${STATUS_LABELS.duplicates} (${duplicates.toLocaleString()})`
       : STATUS_LABELS[view.status];
   return (
@@ -764,12 +767,20 @@ function LibraryToolbar({
         label="Show"
         shown={statusLabel}
         // Some books are hidden: say so on the icon too.
-        marked={view.status !== 'all'}
+        marked={view.status !== 'all' || view.format !== null}
       >
         <select
           aria-label="Show"
-          value={view.status}
-          onChange={(e) => onChange({ status: e.target.value as BookStatusFilter })}
+          // One choice: a format shows all of its books.
+          value={view.format ? `format:${view.format}` : view.status}
+          onChange={(e) => {
+            const value = e.target.value;
+            onChange(
+              value.startsWith('format:')
+                ? { status: 'all', format: value.slice('format:'.length) as BookFormat }
+                : { status: value as BookStatusFilter, format: null },
+            );
+          }}
           className={pickerClass}
         >
           {(['all', 'unread', 'reading', 'finished'] as const).map((value) => (
@@ -777,6 +788,13 @@ function LibraryToolbar({
               {STATUS_LABELS[value]}
             </option>
           ))}
+          <optgroup label="Format">
+            {(['epub', 'pdf'] as const).map((format) => (
+              <option key={format} value={`format:${format}`}>
+                {FORMAT_LABELS[format]}
+              </option>
+            ))}
+          </optgroup>
           <optgroup label="Tidy up">
             {(['duplicates', 'archived', 'removed'] as const).map((value) => (
               <option key={value} value={value}>

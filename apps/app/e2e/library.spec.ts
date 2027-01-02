@@ -505,14 +505,16 @@ test('deletes a removed book from the disk, where the browser can write the fold
   await expect(page.getByRole('article')).toContainText('Outbound Links');
 });
 
-test('reports files that are not EPUBs', async ({ page }, testInfo) => {
+test('reports files that are not books', async ({ page }, testInfo) => {
   const folder = await libraryFolder(page, testInfo);
   await folder.open();
-  await folder.put('notes.epub', Buffer.from('%PDF-1.7 not a book'));
+  await folder.put('notes.epub', Buffer.from('plain text, not a book'));
+  await folder.put('scan.pdf', Buffer.from('%PDF-1.7 cut short'));
   await folder.choose();
-  await expect(page.getByRole('status')).toContainText('1 couldn’t be read');
+  await expect(page.getByRole('status')).toContainText('2 couldn’t be read');
   await page.getByText('Files that couldn’t be read').click();
   await expect(page.getByText('notes.epub: not a ZIP archive')).toBeVisible();
+  await expect(page.getByText(/scan\.pdf: not a readable PDF/)).toBeVisible();
 });
 
 test('refuses a file dropped on the window instead of navigating to it', async ({ page }) => {

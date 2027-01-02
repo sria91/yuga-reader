@@ -213,6 +213,7 @@ describe('LibraryScreen', () => {
           status: 'reading',
           collection: null,
           layout: 'grid',
+          format: null,
         }),
       );
     });

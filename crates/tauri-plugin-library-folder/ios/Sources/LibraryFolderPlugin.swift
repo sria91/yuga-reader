@@ -101,6 +101,11 @@ private func isEpubName(_ name: String) -> Bool {
   name.count > 5 && name.lowercased().hasSuffix(".epub")
 }
 
+/// A book the library reads: an EPUB or a PDF.
+private func isBookName(_ name: String) -> Bool {
+  isEpubName(name) || (name.count > 4 && name.lowercased().hasSuffix(".pdf"))
+}
+
 /// The library folder as a security-scoped bookmark: the user picks a folder
 /// (On My iPhone, iCloud Drive, a file provider) and the bookmark keeps
 /// access across launches. Every use is wrapped in start/stop accessing.
@@ -245,7 +250,7 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
       }
       if name.hasPrefix(".") {
         // An iCloud file not on this device yet: ".Name.epub.icloud".
-        if name.hasSuffix(".icloud"), isEpubName(String(name.dropFirst().dropLast(7))) {
+        if name.hasSuffix(".icloud"), isBookName(String(name.dropFirst().dropLast(7))) {
           try? FileManager.default.startDownloadingUbiquitousItem(at: url)
           let real = (parts.dropLast() + [String(name.dropFirst().dropLast(7))]).joined(separator: "/")
           listing.skipped.append(Skipped(path: real, reason: "Downloading from iCloud; rescan when it’s done"))
@@ -260,7 +265,7 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
         }
         continue
       }
-      guard values.isRegularFile == true, isEpubName(name) else { continue }
+      guard values.isRegularFile == true, isBookName(name) else { continue }
       if let status = values.ubiquitousItemDownloadingStatus, status == .notDownloaded {
         try? FileManager.default.startDownloadingUbiquitousItem(at: url)
         listing.skipped.append(Skipped(path: path, reason: "Downloading from iCloud; rescan when it’s done"))
@@ -324,7 +329,8 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     }
 
     try FileManager.default.createDirectory(at: openDir, withIntermediateDirectories: true)
-    let out = openDir.appendingPathComponent("\(UUID().uuidString).epub")
+    // Named for no format: the book may be an EPUB or a PDF.
+    let out = openDir.appendingPathComponent("\(UUID().uuidString).book")
     // Coordinated: a file provider (iCloud Drive) may need to bring the file down
     // first; one that hasn't within readTimeout (offline, say) is given up on.
     var coordinationError: NSError?
@@ -597,7 +603,7 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
       domain: "LibraryFolder", code: 2,
       userInfo: [NSLocalizedDescriptionKey: "Not a book in the library folder: `\(ref)`"])
     let parts = ref.split(separator: "/", omittingEmptySubsequences: false)
-    if ref.isEmpty || !ref.lowercased().hasSuffix(".epub")
+    if ref.isEmpty || !isBookName(String(ref.split(separator: "/").last ?? ""))
       || parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") })
     {
       throw outside

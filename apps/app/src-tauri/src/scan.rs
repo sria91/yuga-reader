@@ -51,9 +51,10 @@ pub async fn library_inspect(
 }
 
 fn inspect(bytes: &[u8]) -> CommandResult<SourceInspection> {
-    let mut epub = yuga_core::Epub::open(bytes)?;
-    // A broken cover never keeps a book out of the library.
-    let cover = epub
+    let mut book = yuga_core::Book::open(bytes)?;
+    // A broken cover never keeps a book out of the library. A PDF has none
+    // here: the app renders its first page.
+    let cover = book
         .cover()
         .ok()
         .flatten()
@@ -69,7 +70,7 @@ fn inspect(bytes: &[u8]) -> CommandResult<SourceInspection> {
         });
     Ok(SourceInspection {
         content_hash: yuga_core::content_hash(bytes),
-        metadata: epub.into_metadata(),
+        metadata: book.into_metadata(),
         cover,
     })
 }
@@ -97,7 +98,23 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_is_not_an_epub() {
+    fn inspects_a_pdf_without_a_cover() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packages/test-corpus/core/synthetic.pdf"
+        ))
+        .unwrap();
+        let inspection = inspect(&bytes).unwrap();
+        assert_eq!(inspection.metadata.format, yuga_core::BookFormat::Pdf);
+        assert_eq!(
+            inspection.metadata.title.as_deref(),
+            Some("The Synthetic Atlas")
+        );
+        assert!(inspection.cover.is_none());
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_book() {
         assert!(matches!(inspect(b"not a book"), Err(CommandError::Epub(_))));
     }
 }

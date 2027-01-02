@@ -3,7 +3,8 @@
  * tools (or to bring back later). A passage's highlights (a colour, an
  * underline) go out as one, as the reader shows them.
  */
-import type { HighlightStyle } from '@yuga/reader';
+import { pageName, type HighlightStyle } from '@yuga/reader';
+import type { BookFormat } from '../platform/types.ts';
 import type { Annotation } from './annotations.ts';
 import { byPassage } from './passages.ts';
 import { zip } from './zip.ts';
@@ -11,6 +12,10 @@ import { zip } from './zip.ts';
 export interface ExportBook {
   id: string;
   title: string;
+  /** A PDF's passages say their page. */
+  format?: BookFormat;
+  /** A PDF's printed page numbers (`OpenedBook.pageLabels`), if known: else pages count from 1. */
+  pageLabels?: string[];
   authors: string[];
   annotations: Annotation[];
 }
@@ -59,6 +64,12 @@ function passagesOf(annotations: Annotation[]): Passage[] {
   });
 }
 
+/** A PDF passage's page, from 1: page `i` is the CFI's step `/6/{2(i+1)}`. */
+export function pageOf(cfi: string): number | null {
+  const step = /^epubcfi\(\/6\/(\d+)/.exec(cfi)?.[1];
+  return step ? Number(step) / 2 : null;
+}
+
 const day = (d: Date) => d.toISOString().slice(0, 10);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -76,6 +87,10 @@ export function bookMarkdown(book: ExportBook, exportedAt = new Date()): string 
   const highlights = passages.filter((p) => p.kind === 'highlight');
   const bookmarks = passages.filter((p) => p.kind === 'bookmark');
   const notes = highlights.filter((p) => p.note).length;
+  const page = (p: Passage) => {
+    const n = book.format === 'pdf' ? pageOf(p.cfi) : null;
+    return n ? `p. ${pageName(n, book.pageLabels)}` : null;
+  };
   const lines = [`# ${literalLine(book.title)}`, ''];
   if (book.authors.length) lines.push(book.authors.join(', '), '');
   lines.push(
@@ -87,12 +102,17 @@ export function bookMarkdown(book: ExportBook, exportedAt = new Date()): string 
   );
   for (const p of highlights) {
     lines.push('', '---', '', quote(p.text), '');
-    lines.push(`*${p.styles.map((s) => STYLE_NAMES[s]).join(' · ')}*`);
+    lines.push(
+      `*${[...p.styles.map((s) => STYLE_NAMES[s]), ...(page(p) ? [page(p)] : [])].join(' · ')}*`,
+    );
     if (p.note) lines.push('', p.note);
   }
   if (bookmarks.length) {
     lines.push('', '## Bookmarks', '');
-    for (const p of bookmarks) lines.push(`- ${p.text ? `${p.text}…` : 'A bookmarked page'}`);
+    for (const p of bookmarks) {
+      const at = page(p);
+      lines.push(`- ${p.text ? `${p.text}…` : 'A bookmarked page'}${at ? ` (${at})` : ''}`);
+    }
   }
   return `${lines.join('\n')}\n`;
 }
@@ -111,6 +131,11 @@ export function annotationsJson(books: ExportBook[], exportedAt = new Date()): s
           kind: p.kind,
           text: p.text,
           cfi: p.cfi,
+          ...(b.format === 'pdf' &&
+            pageOf(p.cfi) && {
+              page: pageOf(p.cfi),
+              ...(b.pageLabels && { pageLabel: pageName(pageOf(p.cfi)!, b.pageLabels) }),
+            }),
           ...(p.kind === 'highlight' && { styles: p.styles, note: p.note }),
           createdAt: p.createdAt,
           updatedAt: p.updatedAt,

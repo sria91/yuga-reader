@@ -8,8 +8,8 @@
 //! - iOS: a security-scoped bookmark (`ios/`);
 //! - Android: a persisted Storage Access Framework tree URI (`android/`).
 //!
-//! Listing rules, the same everywhere: recursive; names ending in `.epub` in
-//! any case; hidden files and folders skipped; symlinks never followed; files
+//! Listing rules, the same everywhere: recursive; names ending in `.epub` or
+//! `.pdf` in any case; hidden files and folders skipped; symlinks never followed; files
 //! over [`MAX_BOOK_BYTES`] and folders named `*.epub` reported as skipped.
 //!
 //! `sync_list`, `sync_read`, `sync_write`, `sync_read_bytes`, `sync_write_bytes`
@@ -141,14 +141,15 @@ pub struct CalibreSeries {
     pub index: Option<f64>,
 }
 
-/// One EPUB in a Calibre library ([`calibre`], desktop only), with Calibre's details for it. Fields Calibre
+/// One EPUB or PDF in a Calibre library ([`calibre`], desktop only), with Calibre's details for it. Fields Calibre
 /// leaves empty are `None` (or empty lists).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalibreBook {
     /// Calibre's own id for the book: its `uuid`, which survives Calibre
-    /// renaming and moving the book's folder.
+    /// renaming and moving the book's folder; `<uuid>:pdf` for its PDF, a book
+    /// of its own beside the EPUB.
     pub key: String,
-    /// The EPUB, relative to the library folder: what a scan records as its path.
+    /// The EPUB or PDF, relative to the library folder: what a scan records as its path.
     pub file: String,
     /// `cover.jpg` beside it, relative to the library folder, if Calibre has one.
     pub cover: Option<String>,
@@ -374,7 +375,7 @@ async fn read<R: Runtime>(
 }
 
 /// Deletes a book file from the folder for good (a removed book the user
-/// asked to delete): only an EPUB the scan could list, never anything else.
+/// asked to delete): only an EPUB or PDF the scan could list, never anything else.
 #[tauri::command]
 async fn delete_book<R: Runtime>(
     _app: AppHandle<R>,

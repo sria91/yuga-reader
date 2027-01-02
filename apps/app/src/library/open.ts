@@ -10,6 +10,7 @@ import { syncOnce } from '../sync/engine.ts';
 import { folderTransport } from '../sync/folderTransport.ts';
 import { copiedFrom, copyCovers, loadLibrary, saveLibrary } from './folderLibrary.ts';
 import { createLibrary, localChanged, type Library } from './library.ts';
+import { drawPdfCoversLater } from './pdfCovers.ts';
 import { dumpLibrary, LIBRARY_FILE, type LibrarySnapshot } from './snapshot.ts';
 
 export type Opened =
@@ -82,6 +83,8 @@ async function open(
   // Its covers copied over, this time or, if that stopped, the next.
   if (!files.readOnly && (await copiedFrom(db)).length)
     covers = copyCoversLater(platform, library, files);
+  // PDFs whose covers weren't drawn yet (or were by another device, and lost).
+  if (!files.readOnly) void drawPdfCoversLater(platform, library);
   const [unplaced] = await db.select(
     'SELECT 1 FROM books WHERE file_ref IS NULL AND missing_at IS NULL AND deleted_at IS NULL LIMIT 1',
   );

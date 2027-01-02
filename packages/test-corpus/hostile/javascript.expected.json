@@ -1,0 +1,10 @@
+{
+  "title": "Hostile PDF Script",
+  "authors": ["Ada Example"],
+  "layout": "fixed",
+  "chapters": 1,
+  "hasCover": false,
+  "expect": "the OpenAction JavaScript never runs",
+  "source": "packages/test-corpus/scripts/make_synthetic.py",
+  "licence": "Synthetic (CC0)"
+}

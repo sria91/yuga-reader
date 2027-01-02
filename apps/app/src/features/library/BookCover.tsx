@@ -100,3 +100,14 @@ export function BookCover({
     </div>
   );
 }
+
+/** Marks a PDF book, which an EPUB of the same work may sit beside. */
+export function FormatMark({ className = '' }: { className?: string }) {
+  return (
+    <span
+      className={`inline-block rounded bg-stone-900/85 px-1.5 py-px text-[10px] leading-4 font-bold tracking-wide text-white shadow-sm ${className}`}
+    >
+      PDF
+    </span>
+  );
+}

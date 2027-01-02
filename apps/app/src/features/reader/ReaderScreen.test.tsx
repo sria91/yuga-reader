@@ -51,12 +51,15 @@ vi.mock('@yuga/reader', async (importOriginal) => ({
           { label: 'Chapter Two', href: 'ch2.xhtml', children: [] },
         ],
         layout: 'reflowable',
+        format: 'epub',
       };
     },
     next: async () => {},
     prev: async () => {},
     goTo: async (t) => void fake.goTo.push(t),
     goToFraction: async () => {},
+    goToPage: async (p) => void fake.goTo.push(`page ${p}`),
+    zoom: () => 100,
     applySettings: (s) => {
       fake.calls.push('applySettings');
       fake.applied.push({ ...s });

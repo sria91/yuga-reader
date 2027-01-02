@@ -124,9 +124,9 @@ pub fn read_library(db: &Path, prefix: &str) -> rusqlite::Result<Vec<CalibreBook
     )?;
 
     let mut stmt = tx.prepare(
-        "SELECT b.id, b.title, b.path, b.has_cover, b.series_index, d.name, b.uuid
+        "SELECT b.id, b.title, b.path, b.has_cover, b.series_index, d.name, b.uuid, upper(d.format)
          FROM books b JOIN data d ON d.book = b.id
-         WHERE upper(d.format) = 'EPUB' ORDER BY b.id",
+         WHERE upper(d.format) IN ('EPUB', 'PDF') ORDER BY b.id, upper(d.format)",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -137,6 +137,7 @@ pub fn read_library(db: &Path, prefix: &str) -> rusqlite::Result<Vec<CalibreBook
             r.get::<_, Option<f64>>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
 
@@ -144,7 +145,7 @@ pub fn read_library(db: &Path, prefix: &str) -> rusqlite::Result<Vec<CalibreBook
         |map: &HashMap<i64, Vec<String>>, id: i64| map.get(&id).and_then(|v| v.first()).cloned();
     let mut books = Vec::new();
     for row in rows {
-        let (id, title, path, has_cover, index, name, uuid) = row?;
+        let (id, title, path, has_cover, index, name, uuid, format) = row?;
         // Calibre's own placeholders aren't details worth keeping.
         let title = title
             .map(|t| t.trim().to_string())
@@ -166,9 +167,15 @@ pub fn read_library(db: &Path, prefix: &str) -> rusqlite::Result<Vec<CalibreBook
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| format!("{prefix}#{id}"));
+        // Each format a book of its own (ADR-0015); the EPUB keeps the plain key.
+        let (key, extension) = if format == "PDF" {
+            (format!("{key}:pdf"), "pdf")
+        } else {
+            (key, "epub")
+        };
         books.push(CalibreBook {
             key,
-            file: format!("{folder}/{name}.epub"),
+            file: format!("{folder}/{name}.{extension}"),
             cover: has_cover.then(|| format!("{folder}/cover.jpg")),
             title,
             authors,
@@ -347,6 +354,7 @@ mod tests {
              INSERT INTO books_languages_link (book, lang_code, item_order) VALUES (1, 2, 1), (1, 1, 0);
              INSERT INTO data (book, format, uncompressed_size, name) VALUES
                (1, 'EPUB', 10, 'Emma - Jane Austen'), (1, 'MOBI', 10, 'Emma - Jane Austen'),
+               (1, 'PDF', 10, 'Emma - Jane Austen'),
                (2, 'EPUB', 10, 'Good Omens - Terry Pratchett'), (3, 'EPUB', 10, 'Unknown - Unknown'),
                (4, 'PDF', 10, 'Only a PDF - Smith, John');",
         )
@@ -354,11 +362,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_calibres_details_for_each_epub() {
+    fn reads_calibres_details_for_each_epub_and_pdf() {
         let dir = tempfile::tempdir().unwrap();
         sample(&library(dir.path()));
         let books = read_books(dir.path()).unwrap();
-        assert_eq!(books.len(), 3, "the PDF-only book is left out");
+        assert_eq!(books.len(), 5, "each EPUB and PDF; not the MOBI");
 
         assert_eq!(
             books[0],
@@ -378,15 +386,33 @@ mod tests {
                 language: Some("eng".into()),
             }
         );
-        let omens = &books[1];
+        // Emma's PDF: a book of its own, with the same details and cover.
+        let emma_pdf = &books[1];
+        assert_eq!(emma_pdf.key, "uuid-1:pdf");
+        assert_eq!(emma_pdf.file, "Jane Austen/Emma (1)/Emma - Jane Austen.pdf");
+        assert_eq!(
+            CalibreBook {
+                key: books[0].key.clone(),
+                file: books[0].file.clone(),
+                ..emma_pdf.clone()
+            },
+            books[0]
+        );
+        let omens = &books[2];
         assert_eq!(omens.authors, ["Terry Pratchett", "Neil Gaiman"]);
         assert_eq!(omens.cover, None);
         assert_eq!(omens.series, None);
         assert_eq!(omens.publisher.as_deref(), Some("Gollancz"));
         assert_eq!(omens.key, "#2", "no uuid: the id in the library");
         assert_eq!(omens.language, None);
-        let unknown = &books[2];
+        let unknown = &books[3];
         assert_eq!((unknown.title.as_deref(), unknown.authors.len()), (None, 0));
+        let only_pdf = &books[4];
+        assert_eq!(only_pdf.key, "uuid-4:pdf");
+        assert_eq!(
+            only_pdf.file,
+            "Someone/Only a PDF (4)/Only a PDF - Smith, John.pdf"
+        );
     }
 
     #[test]

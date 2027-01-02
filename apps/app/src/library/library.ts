@@ -5,6 +5,7 @@
 import type { SqlValue, Statement } from '@yuga/db';
 import { normalizeSettings, type ReaderSettings } from '@yuga/reader';
 import type {
+  BookFormat,
   BookInspection,
   BookMetadata,
   CalibreBook,
@@ -69,6 +70,8 @@ export interface LibraryView {
   collection: string | null;
   /** Covers in a grid, or a list of book details. */
   layout: LibraryLayout;
+  /** Only EPUBs, or only PDFs; null for both. */
+  format: BookFormat | null;
 }
 
 export type LibraryLayout = 'grid' | 'list';
@@ -78,6 +81,7 @@ export const defaultLibraryView: LibraryView = {
   status: 'all',
   collection: null,
   layout: 'grid',
+  format: null,
 };
 
 export interface BookQuery extends Partial<Omit<LibraryView, 'layout'>> {
@@ -91,6 +95,7 @@ export interface BookSummary {
   /** Primary authors (`aut`), in book order, joined with ", ". */
   authors: string | null;
   coverPath: string | null;
+  format: BookFormat;
   progressPct: number;
   addedAt: string;
   /** The book's series and its place in it, if it is in one. */
@@ -230,6 +235,13 @@ export interface Library {
   updateBook(bookId: string, edit: BookEdit): Promise<BookDetails>;
   /** Makes `image` (JPEG, PNG, GIF or WebP) the book's cover; returns the new cover path. */
   replaceCover(bookId: string, image: Uint8Array): Promise<string>;
+  /** PDF books in the folder with no cover yet, whose first page can become one. */
+  pdfsWithoutCover(): Promise<string[]>;
+  /**
+   * A PDF's cover, drawn from its first page: stored unless the book has one
+   * by now. Not an edit: the book's changed time stays. False if not stored.
+   */
+  setDrawnCover(bookId: string, image: Uint8Array): Promise<boolean>;
   /** Every tag in use, for suggestions. */
   listTags(): Promise<string[]>;
   /**
@@ -324,6 +336,9 @@ export function localChanged(platform: PlatformAdapter): void {
   for (const listener of localChangeListeners.get(platform) ?? []) listener();
 }
 
+/** Keeps covers stored in the same millisecond apart. */
+let coverCount = 0;
+
 export function createLibrary(platform: PlatformAdapter): Library {
   const localChange = () => localChanged(platform);
   const { core, db, storage, source } = platform;
@@ -398,18 +413,38 @@ export function createLibrary(platform: PlatformAdapter): Library {
    * Thumbnails `image` as the book's cover and removes the old one. Rejects
    * with `ImageError` if the image can't be decoded.
    */
-  async function storeCover(bookId: string, oldPath: string | null, image: Uint8Array) {
+  /**
+   * Stores `image` as the book's cover. `drawn`: a PDF's first page, kept only
+   * if the book has no cover by now, without changing when it was edited.
+   * Returns the cover's path, or null if not stored.
+   */
+  async function storeCover(
+    bookId: string,
+    oldPath: string | null,
+    image: Uint8Array,
+    drawn = false,
+  ): Promise<string | null> {
     const thumb = await core.thumbnail(image).catch(() => {
       throw new ImageError();
     });
-    // A new name each time: the old one may be cached by the grid.
-    const coverPath = `covers/${bookId}.${Date.now().toString(36)}.jpg`;
+    // A new name each time: the old one may be cached by the grid. Two in one
+    // millisecond (a drawn cover and a chosen one) still get their own.
+    const coverPath = `covers/${bookId}.${Date.now().toString(36)}${(coverCount++).toString(36)}.jpg`;
     await storage.write(coverPath, thumb);
     try {
-      await db.execute(`UPDATE books SET cover_path = ?, updated_at = ${NOW} WHERE id = ?`, [
-        coverPath,
-        bookId,
-      ]);
+      const changed = drawn
+        ? await db.execute('UPDATE books SET cover_path = ? WHERE id = ? AND cover_path IS NULL', [
+            coverPath,
+            bookId,
+          ])
+        : await db.execute(`UPDATE books SET cover_path = ?, updated_at = ${NOW} WHERE id = ?`, [
+            coverPath,
+            bookId,
+          ]);
+      if (drawn && !changed) {
+        await storage.remove(coverPath).catch(() => undefined);
+        return null;
+      }
     } catch (e) {
       await storage.remove(coverPath).catch(() => undefined);
       throw e;
@@ -538,8 +573,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
             publisher: change.publisher ?? null,
             publishedAt: null,
             description: change.description ?? null,
-            // Unknown until read; nothing depends on it yet.
-            layout: 'reflowable',
+            // Unknown until read, for an EPUB; a PDF is always pages.
+            ...formatOfName(file.path),
           },
         }),
         ...(change.tags
@@ -889,7 +924,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
     },
 
     async listBooks(query = {}) {
-      const { sort, status, collection } = normalizeView(query);
+      const { sort, status, collection, format } = normalizeView(query);
       const where = [
         status === 'removed' ? 'b.deleted_at IS NOT NULL' : 'b.deleted_at IS NULL',
         'b.missing_at IS NULL',
@@ -897,6 +932,10 @@ export function createLibrary(platform: PlatformAdapter): Library {
       if (status !== 'removed')
         where.push(status === 'archived' ? 'b.archived_at IS NOT NULL' : 'b.archived_at IS NULL');
       const params: SqlValue[] = [];
+      if (format) {
+        where.push('b.format = ?');
+        params.push(format);
+      }
       if (collection) {
         const filter = await collectionFilter(db, collection);
         if (!filter) return [];
@@ -919,13 +958,14 @@ export function createLibrary(platform: PlatformAdapter): Library {
         authors: string | null;
         author_sort: string | null;
         cover_path: string | null;
+        format: BookFormat;
         progress_pct: number | null;
         added_at: string;
         last_opened_at: string | null;
         series_name: string | null;
         series_idx: number | null;
       }>(
-        `SELECT b.id, b.title, b.sort_title, b.cover_path, b.added_at, rs.progress_pct,
+        `SELECT b.id, b.title, b.sort_title, b.cover_path, b.format, b.added_at, rs.progress_pct,
            rs.last_opened_at, s.name AS series_name, bs.idx AS series_idx,
            (SELECT group_concat(name, ', ') FROM (
               SELECT a.name FROM book_authors ba JOIN authors a ON a.id = ba.author_id
@@ -956,6 +996,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
         title: r.title,
         authors: r.authors,
         coverPath: r.cover_path,
+        format: r.format,
         progressPct: r.progress_pct ?? 0,
         addedAt: r.added_at,
         series: r.series_name === null ? null : { name: r.series_name, index: r.series_idx },
@@ -1089,6 +1130,21 @@ export function createLibrary(platform: PlatformAdapter): Library {
       return (await getBookDetails(bookId))!;
     },
 
+    async pdfsWithoutCover() {
+      const rows = await db.select<{ id: string }>(
+        `SELECT id FROM books
+          WHERE format = 'pdf' AND cover_path IS NULL AND file_ref IS NOT NULL
+            AND missing_at IS NULL AND deleted_at IS NULL
+          ORDER BY added_at, id`,
+      );
+      return rows.map((r) => r.id);
+    },
+    async setDrawnCover(bookId, image) {
+      if (image.byteLength > MAX_COVER_IMAGE_BYTES) return false;
+      const stored = await storeCover(bookId, null, image, true);
+      if (stored) localChange();
+      return stored !== null;
+    },
     async replaceCover(bookId, image) {
       if (image.byteLength > MAX_COVER_IMAGE_BYTES)
         throw new BookEditError('That image is too large (over 32 MB).');
@@ -1105,7 +1161,8 @@ export function createLibrary(platform: PlatformAdapter): Library {
         throw e;
       });
       localChange();
-      return path;
+      // Not drawn: always stored.
+      return path!;
     },
 
     importCalibre: (onProgress, signal) => importCalibre(onProgress, signal).finally(localChange),
@@ -1602,6 +1659,7 @@ function normalizeView(value: unknown): LibraryView {
       : defaultLibraryView.status,
     collection: typeof v.collection === 'string' && v.collection ? v.collection : null,
     layout: v.layout === 'list' ? 'list' : 'grid',
+    format: v.format === 'epub' || v.format === 'pdf' ? v.format : null,
   };
 }
 
@@ -1622,11 +1680,16 @@ export function duplicateKey(title: string, authors: string | null): string {
   return `${plain(title).replace(/^(the|a|an) /, '')}\u0000${names}`;
 }
 
-/** Books whose key another book shares, each group together, in the order given. */
-function likelyDuplicates<T extends { title: string; authors: string | null }>(rows: T[]): T[] {
+/**
+ * Books whose key another book of the same format shares, each group together, in the order
+ * given. An EPUB and a PDF of one work are two books, not copies (ADR-0015).
+ */
+function likelyDuplicates<T extends { title: string; authors: string | null; format: BookFormat }>(
+  rows: T[],
+): T[] {
   const groups = new Map<string, T[]>();
   for (const row of rows) {
-    const key = duplicateKey(row.title, row.authors);
+    const key = `${row.format}\u0000${duplicateKey(row.title, row.authors)}`;
     const group = groups.get(key);
     if (group) group.push(row);
     else groups.set(key, [row]);
@@ -1699,15 +1762,22 @@ function insertBook(b: {
   contentHash: string;
   metadata: Pick<
     BookMetadata,
-    'authors' | 'series' | 'language' | 'publisher' | 'publishedAt' | 'description' | 'layout'
+    | 'authors'
+    | 'series'
+    | 'language'
+    | 'publisher'
+    | 'publishedAt'
+    | 'description'
+    | 'layout'
+    | 'format'
   >;
 }): Statement[] {
   const m = b.metadata;
   const statements: Statement[] = [
     {
       sql: `INSERT INTO books (id, content_hash, title, sort_title, language, publisher, published_at,
-              description, cover_path, file_path, file_ref, file_size, file_mtime, layout)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              description, cover_path, file_path, file_ref, file_size, file_mtime, layout, format)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         b.bookId,
         b.contentHash,
@@ -1723,6 +1793,7 @@ function insertBook(b: {
         b.file.size,
         b.file.modifiedMs,
         m.layout,
+        m.format,
       ],
     },
     { sql: 'INSERT INTO reading_state (book_id) VALUES (?)', params: [b.bookId] },
@@ -1780,10 +1851,17 @@ export function sortTitle(title: string, language: string | null): string {
 export function titleFromFileName(path: string): string {
   return (
     (path.split('/').pop() ?? '')
-      .replace(/\.epub$/i, '')
+      .replace(/\.(epub|pdf)$/i, '')
       .replace(/[_]+/g, ' ')
       .trim() || 'Untitled'
   );
+}
+
+/** A book not read yet (Calibre's): its format by its name, as the scan listed it. */
+function formatOfName(path: string): Pick<BookMetadata, 'format' | 'layout'> {
+  return /\.pdf$/i.test(path)
+    ? { format: 'pdf', layout: 'fixed' }
+    : { format: 'epub', layout: 'reflowable' };
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });

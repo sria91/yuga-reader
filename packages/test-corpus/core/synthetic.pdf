@@ -1,0 +1,92 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Lang (en) /Outlines 11 0 R /PageMode /UseOutlines /PageLabels << /Nums [0 << /S /r >> 1 << /S /D >>] >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 3 /Kids [5 0 R 7 0 R 9 0 R] >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Title (The Synthetic Atlas) /Author (Ada Example; Ben Sample) /Subject (A three-page synthetic PDF for tests.) /CreationDate (D:20260101000000Z) >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R /Annots [15 0 R] >>
+endobj
+6 0 obj
+<< /Length 268 >>
+stream
+BT
+/F1 24 Tf 1 0 0 1 72 720 Tm (Chapter One) Tj
+/F1 12 Tf 1 0 0 1 72 680 Tm (The atlas begins at a lighthouse on a grey shore.) Tj
+/F1 12 Tf 1 0 0 1 72 660 Tm (Its keeper draws maps of every ship that passes.) Tj
+/F1 12 Tf 1 0 0 1 72 620 Tm (Go to chapter three) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 205 >>
+stream
+BT
+/F1 24 Tf 1 0 0 1 72 720 Tm (Chapter Two) Tj
+/F1 12 Tf 1 0 0 1 72 680 Tm (A storm scatters the maps across the harbour.) Tj
+/F1 12 Tf 1 0 0 1 72 660 Tm (The keeper gathers them again, one by one.) Tj
+ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 10 0 R >>
+endobj
+10 0 obj
+<< /Length 204 >>
+stream
+BT
+/F1 24 Tf 1 0 0 1 72 720 Tm (Chapter Three) Tj
+/F1 12 Tf 1 0 0 1 72 680 Tm (Under the last map lies a hidden compass.) Tj
+/F1 12 Tf 1 0 0 1 72 660 Tm (It points home, whichever way it is turned.) Tj
+ET
+endstream
+endobj
+11 0 obj
+<< /Type /Outlines /First 12 0 R /Last 14 0 R /Count 3 >>
+endobj
+12 0 obj
+<< /Title (Chapter One) /Parent 11 0 R /Dest [5 0 R /XYZ 0 792 0] /Next 13 0 R >>
+endobj
+13 0 obj
+<< /Title (Chapter Two) /Parent 11 0 R /Dest [7 0 R /XYZ 0 792 0] /Prev 12 0 R /Next 14 0 R >>
+endobj
+14 0 obj
+<< /Title (Chapter Three) /Parent 11 0 R /Dest [9 0 R /XYZ 0 792 0] /Prev 13 0 R >>
+endobj
+15 0 obj
+<< /Type /Annot /Subtype /Link /Rect [70 615 190 635] /Border [0 0 0] /Dest [9 0 R /XYZ 0 792 0] >>
+endobj
+xref
+0 16
+0000000000 65535 f 
+0000000015 00000 n 
+0000000169 00000 n 
+0000000238 00000 n 
+0000000335 00000 n 
+0000000502 00000 n 
+0000000645 00000 n 
+0000000964 00000 n 
+0000001090 00000 n 
+0000001346 00000 n 
+0000001473 00000 n 
+0000001729 00000 n 
+0000001803 00000 n 
+0000001901 00000 n 
+0000002012 00000 n 
+0000002112 00000 n 
+trailer
+<< /Size 16 /Root 1 0 R /Info 4 0 R >>
+startxref
+2228
+%%EOF

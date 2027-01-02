@@ -258,10 +258,11 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
           if (name.startsWith(".")) continue
           val path = if (rel.isEmpty()) name else "$rel/$name"
           val epub = name.length > 5 && name.endsWith(".epub", ignoreCase = true)
+          val pdf = name.length > 4 && name.endsWith(".pdf", ignoreCase = true)
           if (it.getString(2) == Document.MIME_TYPE_DIR) {
             if (epub) skipped.put(skip(path, "An unpacked EPUB folder (as Apple Books keeps them); zip it to read it here"))
             else pending.addLast(id to path)
-          } else if (epub) {
+          } else if (epub || pdf) {
             val size = if (it.isNull(3)) 0L else it.getLong(3)
             if (size > MAX_BOOK_BYTES) {
               skipped.put(skip(path, "Larger than 512 MiB"))
@@ -319,7 +320,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     val tree = tree() ?: return invoke.reject("No library folder is chosen")
     val args = invoke.parseArgs(ReadArgs::class.java)
     readers.execute {
-      val out = File(openDir.apply { mkdirs() }, "${UUID.randomUUID()}.epub")
+      // Named for no format: the book may be an EPUB or a PDF.
+      val out = File(openDir.apply { mkdirs() }, "${UUID.randomUUID()}.book")
       val cancel = CancellationSignal()
       val file = AtomicReference<ParcelFileDescriptor?>(null)
       val lastProgress = AtomicLong(SystemClock.elapsedRealtime())
@@ -755,7 +757,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
         }
         if (found == null) return@execute invoke.resolve()
         val (name, mime) = found
-        if (mime == Document.MIME_TYPE_DIR || name.startsWith(".") || !name.lowercase().endsWith(".epub"))
+        val book = name.lowercase().let { it.endsWith(".epub") || it.endsWith(".pdf") }
+        if (mime == Document.MIME_TYPE_DIR || name.startsWith(".") || !book)
           throw IllegalStateException("Not a book in the library folder")
         if (!DocumentsContract.deleteDocument(resolver, doc)) throw IllegalStateException("Could not delete the book")
         invoke.resolve()

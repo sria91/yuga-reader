@@ -1,7 +1,7 @@
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { BookSummary } from '../../library/library.ts';
-import { BookCover } from './BookCover.tsx';
+import { BookCover, FormatMark } from './BookCover.tsx';
 
 /** Narrowest card (8rem) and the gap between cards (1.5rem), in CSS pixels. */
 const MIN_CARD = 128;
@@ -135,6 +135,7 @@ function BookCard({
       >
         <span className="relative block">
           <BookCover coverPath={book.coverPath} title={book.title} />
+          {book.format === 'pdf' && <FormatMark className="absolute bottom-1.5 left-1.5" />}
           {selected !== undefined && (
             <span
               aria-hidden="true"

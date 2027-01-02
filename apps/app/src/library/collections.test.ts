@@ -185,6 +185,7 @@ describe('managing collections', () => {
       status: 'all',
       collection: c.id,
       layout: 'grid',
+      format: null,
     });
     expect((await library.getLibraryView()).collection).toBe(c.id);
 
