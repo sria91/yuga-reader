@@ -22,6 +22,7 @@ import app.tauri.plugin.Plugin
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,9 +38,9 @@ private const val MAX_SYNC_FILE_BYTES = 64L * 1024 * 1024
 private const val SYNC_MIME = "application/octet-stream"
 private val PLAIN_NAME = Regex("^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
 private const val NEEDS_WRITE =
-  "To sync on this device, choose the library folder again (Change folder) and allow Yuga to change it."
+  "To sync on this device, choose the library folder again (Change folder) and allow Yuga Reader to change it."
 private const val NEEDS_WRITE_TO_DELETE =
-  "To delete books on this device, choose the library folder again (Change folder) and allow Yuga to change it."
+  "To delete books on this device, choose the library folder again (Change folder) and allow Yuga Reader to change it."
 private const val PREFS = "yuga.library-folder"
 private const val TREE = "tree"
 private const val NAME = "name"
@@ -50,8 +51,15 @@ private const val NAME = "name"
  * scan stops waiting on the drive for the rest.
  */
 private const val READ_STALL_MS = 20_000L
+/**
+ * A cloud drive such as Google Drive downloads the whole file before it sends
+ * the first byte, so a large book is given this long per byte more to start:
+ * 1 MiB a second, the slowest download worth waiting for.
+ */
+private const val OPEN_MS_PER_BYTE = 1_000.0 / (1024 * 1024)
 private const val NOT_DOWNLOADED =
   "Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online"
+private const val SCAN_STOPPED = "The scan was stopped"
 /** How long a folder's listing may take, and how long to wait for one the provider is still loading. */
 private const val LIST_TIMEOUT_MS = 20_000L
 private const val LIST_LOADING_MS = 10_000L
@@ -61,6 +69,8 @@ private const val READERS = 3
 @InvokeArg
 class ReadArgs {
   lateinit var ref: String
+  /** A scan's read, which cancelScanReads gives up. */
+  var scan: Boolean = false
 }
 
 @InvokeArg
@@ -120,6 +130,8 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
   // Books are copied on their own threads, a few at once, so a slow download
   // holds up neither the other books nor syncing.
   private val readers = Executors.newFixedThreadPool(READERS)
+  /** How to stop each scan read not yet done (cancelScanReads). */
+  private val scanReads: MutableSet<() -> Unit> = ConcurrentHashMap.newKeySet()
   // Gives up on reads and listings that stall (a cloud drive offline).
   private val watchdog = Executors.newSingleThreadScheduledExecutor()
   private val openDir = File(activity.cacheDir, "open").also { dir ->
@@ -308,36 +320,61 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** The document's size as its provider lists it, or 0 if it doesn't say. */
+  private fun sizeOf(doc: Uri): Long =
+    try {
+      resolver.query(doc, arrayOf(Document.COLUMN_SIZE), null, null, null)?.use { c ->
+        if (c.moveToFirst() && !c.isNull(0)) c.getLong(0).coerceAtLeast(0) else 0L
+      } ?: 0L
+    } catch (_: Exception) {
+      0L
+    }
+
   private fun skip(path: String, reason: String) = JSObject().put("path", path).put("reason", reason)
 
   /**
    * Copies the book into the app's cache; Rust reads that file and deletes it.
    * A cloud drive that stops sending it for READ_STALL_MS (offline, say) is
-   * given up on, with NOT_DOWNLOADED.
+   * given up on, with NOT_DOWNLOADED. A scan's read (`scan`) is given up on,
+   * too, when the scan stops (cancelScanReads), waiting or downloading.
    */
   @Command
   fun read(invoke: Invoke) {
     val tree = tree() ?: return invoke.reject("No library folder is chosen")
     val args = invoke.parseArgs(ReadArgs::class.java)
+    val cancel = CancellationSignal()
+    val file = AtomicReference<ParcelFileDescriptor?>(null)
+    val stopped = AtomicBoolean(false)
+    val stop = {
+      if (!stopped.getAndSet(true)) {
+        cancel.cancel()
+        // Unblocks a read waiting on the drive.
+        try { file.get()?.close() } catch (_: Exception) {}
+      }
+    }
+    if (args.scan) scanReads.add(stop)
     readers.execute {
       // Named for no format: the book may be an EPUB or a PDF.
       val out = File(openDir.apply { mkdirs() }, "${UUID.randomUUID()}.book")
-      val cancel = CancellationSignal()
-      val file = AtomicReference<ParcelFileDescriptor?>(null)
       val lastProgress = AtomicLong(SystemClock.elapsedRealtime())
       val stalled = AtomicBoolean(false)
-      val check = watchdog.scheduleWithFixedDelay({
-        if (SystemClock.elapsedRealtime() - lastProgress.get() >= READ_STALL_MS && !stalled.getAndSet(true)) {
-          cancel.cancel()
-          // Unblocks a read waiting on the drive.
-          try { file.get()?.close() } catch (_: Exception) {}
-        }
-      }, 1, 1, TimeUnit.SECONDS)
+      var check: java.util.concurrent.ScheduledFuture<*>? = null
       try {
+        // Stopped while waiting its turn: never started.
+        if (stopped.get()) throw IllegalStateException(SCAN_STOPPED)
         val doc = DocumentsContract.buildDocumentUriUsingTree(tree, args.ref)
+        // Until the drive sends the first byte, it may be downloading all of it.
+        val openAllowance = READ_STALL_MS + (sizeOf(doc) * OPEN_MS_PER_BYTE).toLong()
+        val started = AtomicBoolean(false)
+        check = watchdog.scheduleWithFixedDelay({
+          val allowed = if (started.get()) READ_STALL_MS else openAllowance
+          if (SystemClock.elapsedRealtime() - lastProgress.get() >= allowed && !stalled.getAndSet(true)) stop()
+        }, 1, 1, TimeUnit.SECONDS)
         val opened = resolver.openFileDescriptor(doc, "r", cancel)
           ?: throw IllegalStateException("The file could not be opened")
         file.set(opened)
+        // Stopped as it opened: closed here, as the stop found nothing to close.
+        if (stopped.get()) opened.close()
         lastProgress.set(SystemClock.elapsedRealtime())
         ParcelFileDescriptor.AutoCloseInputStream(opened).use { src ->
           out.outputStream().use { dst ->
@@ -347,21 +384,36 @@ class LibraryFolderPlugin(private val activity: Activity) : Plugin(activity) {
               val n = src.read(buffer)
               if (n < 0) break
               lastProgress.set(SystemClock.elapsedRealtime())
+              started.set(true)
               total += n
               if (total > MAX_BOOK_BYTES) throw IllegalStateException("The file is larger than 512 MiB")
               dst.write(buffer, 0, n)
             }
           }
         }
-        if (stalled.get()) throw IllegalStateException(NOT_DOWNLOADED)
+        if (stopped.get()) throw IllegalStateException(if (stalled.get()) NOT_DOWNLOADED else SCAN_STOPPED)
         invoke.resolve(JSObject().put("path", out.absolutePath))
       } catch (e: Exception) {
         out.delete()
-        invoke.reject(if (stalled.get()) NOT_DOWNLOADED else e.message ?: "The file could not be read")
+        invoke.reject(
+          when {
+            stalled.get() -> NOT_DOWNLOADED
+            stopped.get() -> SCAN_STOPPED
+            else -> e.message ?: "The file could not be read"
+          },
+        )
       } finally {
-        check.cancel(false)
+        check?.cancel(false)
+        scanReads.remove(stop)
       }
     }
+  }
+
+  /** Gives up the scan's reads, waiting or under way: the scan was stopped. */
+  @Command
+  fun cancelScanReads(invoke: Invoke) {
+    for (stop in scanReads.toList()) stop()
+    invoke.resolve()
   }
 
   // --- Sync files ---------------------------------------------------------------

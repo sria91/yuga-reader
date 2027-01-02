@@ -49,6 +49,9 @@ struct AccessResult {
 struct ReadArgs<'a> {
     #[serde(rename = "ref")]
     file_ref: &'a str,
+    /// A scan's read, which `cancel_scan_reads` gives up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scan: bool,
 }
 
 #[derive(Deserialize)]
@@ -206,12 +209,33 @@ impl<R: Runtime> LibraryFolder<R> {
     }
 
     pub fn delete_book(&self, file_ref: &str) -> Result<()> {
-        self.call::<serde::de::IgnoredAny>("deleteBook", ReadArgs { file_ref })?;
+        self.call::<serde::de::IgnoredAny>(
+            "deleteBook",
+            ReadArgs {
+                file_ref,
+                scan: false,
+            },
+        )?;
         Ok(())
     }
 
     pub fn read(&self, file_ref: &str) -> Result<Vec<u8>> {
-        let copied: CopiedTo = self.call("read", ReadArgs { file_ref })?;
+        self.read_as(file_ref, false)
+    }
+
+    /// As `read`, for a scan: `cancel_scan_reads` gives it up, waiting or downloading.
+    pub fn read_for_scan(&self, file_ref: &str) -> Result<Vec<u8>> {
+        self.read_as(file_ref, true)
+    }
+
+    /// Gives up the scan's reads not yet done: the scan was stopped.
+    pub fn cancel_scan_reads(&self) -> Result<()> {
+        self.call::<serde::de::IgnoredAny>("cancelScanReads", ())?;
+        Ok(())
+    }
+
+    fn read_as(&self, file_ref: &str, scan: bool) -> Result<Vec<u8>> {
+        let copied: CopiedTo = self.call("read", ReadArgs { file_ref, scan })?;
         let bytes = std::fs::read(&copied.path);
         let _ = std::fs::remove_file(&copied.path);
         let bytes = bytes?;

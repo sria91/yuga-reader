@@ -657,7 +657,23 @@ export function createLibrary(platform: PlatformAdapter): Library {
     signal?: AbortSignal,
   ): Promise<ScanSummary> {
     const stopped = abortion(signal);
-    const listing = await source.list((found) => onProgress?.({ phase: 'listing', found }));
+    // Books still coming from a cloud drive for this scan aren't waited for
+    // once it stops: the platform gives them up, so opening one isn't held up.
+    void stopped.then(() => source.cancelInspections?.().catch(() => undefined));
+    // Listing a cloud drive's folders can take minutes: stopping doesn't wait for it.
+    const listingDone = source.list((found) => onProgress?.({ phase: 'listing', found }));
+    listingDone.catch(() => undefined);
+    const listing = await Promise.race([listingDone, stopped]);
+    if (listing === STOPPED)
+      return {
+        added: 0,
+        restored: 0,
+        removed: 0,
+        unchanged: 0,
+        duplicates: [],
+        failed: [],
+        stopped: true,
+      };
     const files = [...listing.files].sort((x, y) => compareText(x.path, y.path));
 
     // Books removed from the library too: their files are still followed, so
@@ -717,7 +733,14 @@ export function createLibrary(platform: PlatformAdapter): Library {
 
     // Books a Calibre library in the folder lists are added from its
     // metadata.db, without being read (ADR-0006); the rest are read.
-    const calibre = newOrChanged.length ? await calibreBooksByPath(summary.failed) : new Map();
+    // Calibre's metadata.db may come from a cloud drive: stopping doesn't wait for it either.
+    const calibre = newOrChanged.length
+      ? await Promise.race([
+          calibreBooksByPath(summary.failed),
+          stopped.then(() => new Map<string, CalibreBook>()),
+        ])
+      : new Map<string, CalibreBook>();
+    if (signal?.aborted) summary.stopped = true;
     const fromCalibre = newOrChanged.filter((f) => calibre.has(pathKey(f.path)));
     const toRead = newOrChanged.filter((f) => !calibre.has(pathKey(f.path)));
     const total = newOrChanged.length;
@@ -1156,7 +1179,7 @@ export function createLibrary(platform: PlatformAdapter): Library {
       const path = await storeCover(bookId, book.cover_path, image).catch((e: unknown) => {
         if (e instanceof ImageError)
           throw new BookEditError(
-            'Yuga can’t read that image. Choose a JPEG, PNG, GIF or WebP file.',
+            'Yuga Reader can’t read that image. Choose a JPEG, PNG, GIF or WebP file.',
           );
         throw e;
       });

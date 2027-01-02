@@ -42,9 +42,22 @@ pub async fn library_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = app
             .state::<LibraryFolder<Wry>>()
-            .read(&file_ref)
+            .read_for_scan(&file_ref)
             .map_err(|e| CommandError::Invalid(e.to_string()))?;
         inspect(&bytes)
+    })
+    .await
+    .map_err(|e| CommandError::Invalid(e.to_string()))?
+}
+
+/// `invoke('library_cancel_scan_reads')`: the scan was stopped, so the books
+/// it is still waiting for (a cloud drive downloading them) are given up.
+#[tauri::command]
+pub async fn library_cancel_scan_reads(app: AppHandle<Wry>) -> CommandResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<LibraryFolder<Wry>>()
+            .cancel_scan_reads()
+            .map_err(|e| CommandError::Invalid(e.to_string()))
     })
     .await
     .map_err(|e| CommandError::Invalid(e.to_string()))?

@@ -56,7 +56,7 @@ export default defineConfig({
         },
         manifest: {
           name: 'Yuga Reader',
-          short_name: 'Yuga',
+          short_name: 'Yuga Reader',
           description: 'EPUB and PDF library and reader',
           theme_color: '#1c1917',
           background_color: '#fafaf9',

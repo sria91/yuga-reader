@@ -216,6 +216,12 @@ export interface LibrarySource {
    */
   inspect?(ref: string): Promise<SourceInspection>;
   /**
+   * The scan was stopped: gives up the `inspect`s still waiting or under way
+   * (a cloud drive downloading the books), which then reject. Other reads,
+   * such as a book being opened, go on.
+   */
+  cancelInspections?(): Promise<void>;
+  /**
    * Calls `onChange` whenever a book in the folder may have changed, and
    * `onSync` when the sync files may have (another device synced), for as
    * long as the app runs, following the folder when another is picked. A

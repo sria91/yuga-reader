@@ -30,7 +30,7 @@ export function App() {
       {askedToExit.shown && (
         <ToastRegion>
           <Toast autoHideMs={BACK_AGAIN_MS} onClose={askedToExit.dismiss}>
-            <p className="py-2 text-sm">Swipe back again to close Yuga</p>
+            <p className="py-2 text-sm">Swipe back again to close Yuga Reader</p>
           </Toast>
         </ToastRegion>
       )}

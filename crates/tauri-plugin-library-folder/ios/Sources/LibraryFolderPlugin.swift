@@ -14,11 +14,48 @@ private let unpacked = "An unpacked EPUB folder (as Apple Books keeps them); zip
 /// gives up: offline, it may never. The message starts as NOT_DOWNLOADED in
 /// the app's platform/types.ts, so the scan stops waiting on it for the rest.
 private let readTimeout: TimeInterval = 20
+/// A file provider brings the whole file down before it can be read, so a large
+/// book is given this long per byte more: 1 MiB a second, the slowest worth waiting for.
+private let secondsPerByte: TimeInterval = 1.0 / (1024 * 1024)
 private let notDownloaded =
   "Not downloaded yet: the cloud drive didn’t send it in time. Rescan when it’s online"
 
 struct ReadArgs: Decodable {
   let ref: String
+  /// A scan's read, which cancelScanReads gives up.
+  let scan: Bool?
+}
+
+private let scanStopped = "The scan was stopped"
+
+/// How to give up one read: stopping cancels its file coordination, waiting or
+/// bringing the file down (cancelScanReads).
+final class ReadStop {
+  private let lock = NSLock()
+  private var coordinator: NSFileCoordinator?
+  private(set) var stopped = false
+
+  /// Called with the read's coordinator; false if stopped already.
+  func coordinating(_ c: NSFileCoordinator) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    coordinator = c
+    return !stopped
+  }
+
+  func stop() {
+    lock.lock()
+    stopped = true
+    let c = coordinator
+    lock.unlock()
+    c?.cancel()
+  }
+
+  var isStopped: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return stopped
+  }
 }
 
 /// The folder of sync files in the library folder, and their limit (lib.rs, ADR-0012).
@@ -115,6 +152,9 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
   /// Books are copied apart from the listing and sync files, a few at once (the
   /// scan asks for three): a file provider brings them down faster that way.
   private let readQueue = DispatchQueue(label: "dev.yuga.library-folder.read", attributes: .concurrent)
+  /// The scan's reads not yet done, to give up when it stops.
+  private var scanReads: [ObjectIdentifier: ReadStop] = [:]
+  private let scanReadsLock = NSLock()
   private let defaults = UserDefaults.standard
   private let openDir = FileManager.default.temporaryDirectory.appendingPathComponent("open")
 
@@ -291,17 +331,39 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
   @objc public func read(_ invoke: Invoke) {
     let args: ReadArgs
     do { args = try invoke.parseArgs(ReadArgs.self) } catch { return invoke.reject(error.localizedDescription) }
+    let stop = ReadStop()
+    let scan = args.scan == true
+    if scan { setScanRead(stop, stop) }
     readQueue.async {
+      defer {
+        if scan { self.setScanRead(stop, nil) }
+      }
       do {
-        let out = try self.withRoot { root in try self.copyBook(root: root, ref: args.ref) }
+        if stop.isStopped { throw NSError(domain: "LibraryFolder", code: 5, userInfo: [NSLocalizedDescriptionKey: scanStopped]) }
+        let out = try self.withRoot { root in try self.copyBook(root: root, ref: args.ref, stop: stop) }
         invoke.resolve(CopiedTo(path: out.path))
       } catch {
-        invoke.reject(error.localizedDescription)
+        invoke.reject(stop.isStopped ? scanStopped : error.localizedDescription)
       }
     }
   }
 
-  private func copyBook(root: URL, ref: String) throws -> URL {
+  private func setScanRead(_ key: ReadStop, _ value: ReadStop?) {
+    scanReadsLock.lock()
+    scanReads[ObjectIdentifier(key)] = value
+    scanReadsLock.unlock()
+  }
+
+  /// Gives up the scan's reads, waiting or under way: the scan was stopped.
+  @objc public func cancelScanReads(_ invoke: Invoke) {
+    scanReadsLock.lock()
+    let reads = Array(scanReads.values)
+    scanReadsLock.unlock()
+    for read in reads { read.stop() }
+    invoke.resolve()
+  }
+
+  private func copyBook(root: URL, ref: String, stop: ReadStop) throws -> URL {
     let outside = NSError(
       domain: "LibraryFolder", code: 2,
       userInfo: [NSLocalizedDescriptionKey: "Not a file in the library folder: `\(ref)`"])
@@ -332,14 +394,19 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
     // Named for no format: the book may be an EPUB or a PDF.
     let out = openDir.appendingPathComponent("\(UUID().uuidString).book")
     // Coordinated: a file provider (iCloud Drive) may need to bring the file down
-    // first; one that hasn't within readTimeout (offline, say) is given up on.
+    // first; one that hasn't within readTimeout, and a second per MiB (offline,
+    // say), is given up on.
     var coordinationError: NSError?
     var copyError: Error?
     let coordinator = NSFileCoordinator()
+    guard stop.coordinating(coordinator) else {
+      throw NSError(domain: "LibraryFolder", code: 5, userInfo: [NSLocalizedDescriptionKey: scanStopped])
+    }
     let lock = NSLock()
     var started = false
     var timedOut = false
-    DispatchQueue.global().asyncAfter(deadline: .now() + readTimeout) {
+    let allowance = readTimeout + TimeInterval(values.fileSize ?? 0) * secondsPerByte
+    DispatchQueue.global().asyncAfter(deadline: .now() + allowance) {
       lock.lock()
       defer { lock.unlock() }
       if !started {
@@ -353,12 +420,16 @@ class LibraryFolderPlugin: Plugin, UIDocumentPickerDelegate {
       let go = !timedOut
       started = go
       lock.unlock()
-      guard go else { return }
+      guard go, !stop.isStopped else { return }
       do { try FileManager.default.copyItem(at: readable, to: out) } catch { copyError = error }
     }
     lock.lock()
     let gaveUp = timedOut
     lock.unlock()
+    if stop.isStopped {
+      try? FileManager.default.removeItem(at: out)
+      throw NSError(domain: "LibraryFolder", code: 5, userInfo: [NSLocalizedDescriptionKey: scanStopped])
+    }
     if gaveUp || coordinationError != nil || copyError != nil {
       try? FileManager.default.removeItem(at: out)
       if gaveUp {

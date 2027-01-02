@@ -330,7 +330,7 @@ describe('LibraryScreen', () => {
       await userEvent.upload(screen.getByLabelText('Change cover…'), svg);
       await userEvent.click(screen.getByRole('button', { name: 'Save' }));
       expect(await screen.findByRole('alert')).toHaveTextContent(
-        'The details were saved, but not the cover: Yuga can’t read that image.',
+        'The details were saved, but not the cover: Yuga Reader can’t read that image.',
       );
       expect(screen.getByRole('dialog')).toBeInTheDocument();
     });

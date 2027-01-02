@@ -458,7 +458,7 @@ export function LibraryScreen({
         <div className="flex flex-wrap items-center gap-3 border-b border-stone-200 px-6 py-3 text-sm dark:border-stone-700">
           <p className="flex-1">
             {remembersAccess
-              ? `Yuga needs your permission again to read “${folder.folder.name}”.`
+              ? `Yuga Reader needs your permission again to read “${folder.folder.name}”.`
               : 'This browser can’t keep access to a folder between visits, so choose it again each time.'}
           </p>
           <button type="button" onClick={() => void reconnect()} className={primaryButtonClass}>
@@ -529,8 +529,8 @@ export function LibraryScreen({
                 <>
                   <p className="text-lg font-medium">Choose your library folder</p>
                   <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
-                    Yuga reads the EPUB and PDF books in a folder and its subfolders, where they
-                    are. Nothing is copied.
+                    Yuga Reader reads the EPUB and PDF books in a folder and its subfolders, where
+                    they are. Nothing is copied.
                   </p>
                   <button
                     type="button"
@@ -580,7 +580,7 @@ export function LibraryScreen({
                     <p className="text-sm text-stone-500 dark:text-stone-400">
                       {scanned
                         ? `Add EPUB or PDF files to “${folder.folder?.name}”, then rescan.`
-                        : `Yuga looks for books in “${folder.folder?.name}” only when you ask it to.`}
+                        : `Yuga Reader looks for books in “${folder.folder?.name}” only when you ask it to.`}
                     </p>
                   )}
                   {folder.access === 'granted' && !scanned && (
@@ -699,7 +699,7 @@ const VIEW_NOTES: Partial<Record<BookStatusFilter, string>> = {
     'Books with the same title and authors. Select the copies you don’t need, then archive or remove them.',
   archived: 'Archived books are kept out of the library and its collections, with their progress.',
   removed:
-    'Removed books are ignored by Yuga, though their files stay in the folder. Select books to restore them.',
+    'Removed books are ignored by Yuga Reader, though their files stay in the folder. Select books to restore them.',
 };
 
 const EMPTY_VIEWS: Partial<Record<BookStatusFilter, string>> = {

@@ -1520,6 +1520,61 @@ describe('stopping', () => {
     expect((await library.scan()).stopped).toBeUndefined();
   });
 
+  it('stops while a cloud drive is still listing the folder, changing nothing', async () => {
+    const { platform, library } = await scanned({ 'a.epub': 'pride' });
+    // A listing that never ends, as on a slow cloud drive.
+    platform.source.list = () => new Promise(() => {});
+    const controller = new AbortController();
+    const scan = library.scan(undefined, controller.signal);
+    controller.abort();
+    expect(await scan).toMatchObject({ added: 0, removed: 0, stopped: true });
+    expect((await library.listBooks()).map((b) => b.title)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('gives up the books a stopped scan is still waiting for from the drive', async () => {
+    const platform = await createFakeLibraryPlatform(BOOKS, {
+      'a.epub': 'pride',
+      'b.epub': 'emma',
+    });
+    const cancelled = vi.fn(async () => {});
+    const controller = new AbortController();
+    Object.assign(platform.source, {
+      // Downloads that never end, as a large book on a slow drive.
+      inspect: () => {
+        controller.abort();
+        return new Promise(() => {});
+      },
+      cancelInspections: cancelled,
+    });
+    const library = createLibrary(platform);
+    expect(await library.scan(undefined, controller.signal)).toMatchObject({
+      added: 0,
+      stopped: true,
+    });
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    // A scan that isn't stopped gives nothing up.
+    cancelled.mockClear();
+    Object.assign(platform.source, { inspect: undefined });
+    await library.scan();
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+
+  it('stops while Calibre’s details are still coming from a cloud drive', async () => {
+    const platform = await createFakeLibraryPlatform(BOOKS, { 'a.epub': 'pride' });
+    platform.source.calibreLibrary = { libraries: [''], books: [] };
+    const controller = new AbortController();
+    platform.source.calibre!.books = () => {
+      controller.abort();
+      return new Promise(() => {});
+    };
+    const library = createLibrary(platform);
+    expect(await library.scan(undefined, controller.signal)).toMatchObject({
+      added: 0,
+      stopped: true,
+    });
+    expect(platform.source.reads).toEqual([]);
+  });
+
   it('stops an import between covers, keeping the details and covers done', async () => {
     const { platform, library, ids } = await scanned({
       'pride.epub': 'pride',

@@ -34,7 +34,7 @@ describe('the back gesture', () => {
   it('closes the app from the library only when made twice in a row', async () => {
     const { back, exit } = await android();
     back();
-    expect(await screen.findByText('Swipe back again to close Yuga')).toBeInTheDocument();
+    expect(await screen.findByText('Swipe back again to close Yuga Reader')).toBeInTheDocument();
     expect(exit).not.toHaveBeenCalled();
     back();
     expect(exit).toHaveBeenCalledTimes(1);
@@ -75,7 +75,7 @@ describe('the back gesture', () => {
     await waitFor(() =>
       expect(screen.queryByRole('region', { name: 'Selected books' })).not.toBeInTheDocument(),
     );
-    expect(screen.queryByText('Swipe back again to close Yuga')).not.toBeInTheDocument();
+    expect(screen.queryByText('Swipe back again to close Yuga Reader')).not.toBeInTheDocument();
     expect(exit).not.toHaveBeenCalled();
   });
 });
