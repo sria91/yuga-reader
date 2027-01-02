@@ -69,6 +69,9 @@ export function BookGrid({
     estimateSize: () => cardWidth * 1.5 + CAPTION + GAP,
     overscan: 3,
     scrollMargin: offset,
+    // Rows measured on the next frame, as the grid's own size is: measured at once, a row that
+    // grows (the window widened) grows the page in the same frame (a "ResizeObserver loop").
+    useAnimationFrameWithResizeObserver: true,
   });
   // Column count changes regroup the books into rows: measure them afresh.
   useLayoutEffect(() => virtualizer.measure(), [virtualizer, columns]);

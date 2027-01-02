@@ -7,6 +7,7 @@ import type {
   DeviceIdStore,
   CalibreBook,
   CoreApi,
+  CoverCache,
   FolderAccess,
   FolderListing,
   LibraryFolder,
@@ -136,6 +137,15 @@ export function createTauriAdapter(): PlatformAdapter {
     get: () => invoke<string | null>('device_get'),
     set: (id) => invoke<void>('device_set', { id }),
   };
+  // In the system's cache folder (cover_cache.rs); an empty answer is no copy.
+  const coverCache: CoverCache = {
+    read: async (path) => {
+      const bytes = new Uint8Array(await invoke<ArrayBuffer>('cover_cache_read', { path }));
+      return bytes.byteLength ? bytes : null;
+    },
+    write: (path, bytes) => invoke<void>('cover_cache_write', bytes, { headers: { path } }),
+    remove: (path) => invoke<void>('cover_cache_remove', { path }),
+  };
   const android = /Android/i.test(navigator.userAgent);
   return {
     info: () => invoke<PlatformInfo>('platform_info'),
@@ -145,7 +155,7 @@ export function createTauriAdapter(): PlatformAdapter {
     dropLegacy: () => invoke<void>('db_drop_legacy'),
     readLegacyCover: async (path) =>
       new Uint8Array(await invoke<ArrayBuffer>('storage_read', { path })),
-    storage: folderStorage(source, device, db),
+    storage: folderStorage(source, device, db, coverCache),
     source,
     device,
     // Scoped to http(s) and mailto in src-tauri/capabilities/default.json.

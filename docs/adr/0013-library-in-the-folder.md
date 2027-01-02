@@ -19,7 +19,11 @@ library folder, which their cloud drive already keeps and backs up.
 
 - **In the app:** access to the folder (as before: a path, a bookmark, a tree URI or a
   handle) and this device's sync id: `<app data>/device.json` natively, `localStorage` on
-  the web. Nothing else.
+  the web. Nothing else of the library.
+- **In the system's cache folder** (natively, `cover_cache.rs`): copies of covers once read
+  or written, so scrolling doesn't read them from the folder again, which on a cloud drive is
+  a download each. Never the only copy: the system may empty it at any time, and then covers
+  are read from the folder again. The web reads a folder on the computer, so it keeps none.
 - **In `.yuga-sync/<device>/`**, written only by that device:
   - its change files, as in ADR-0012;
   - `library.json`, a snapshot of its library: every table except the search index (rebuilt

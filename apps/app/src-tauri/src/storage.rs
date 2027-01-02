@@ -5,7 +5,7 @@
 //! strict shape (`covers/<file>`) before touching the filesystem.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::State;
 use tauri::ipc::Response;
@@ -24,22 +24,27 @@ impl Storage {
     }
 
     fn resolve(&self, path: &str) -> CommandResult<PathBuf> {
-        let invalid = || CommandError::Invalid(format!("invalid storage path `{path}`"));
-        let (area, file) = path.split_once('/').ok_or_else(invalid)?;
-        let file_ok = !file.is_empty()
-            && !file.starts_with('.')
-            && file
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-        if !AREAS.contains(&area) || !file_ok {
-            return Err(invalid());
-        }
-        Ok(self.root.join(area).join(file))
+        storage_path(&self.root, path)
     }
 
     pub fn read(&self, path: &str) -> CommandResult<Vec<u8>> {
         Ok(fs::read(self.resolve(path)?)?)
     }
+}
+
+/// `root/covers/<file>` for a storage path (`covers/<file>`), refusing any other shape.
+pub fn storage_path(root: &Path, path: &str) -> CommandResult<PathBuf> {
+    let invalid = || CommandError::Invalid(format!("invalid storage path `{path}`"));
+    let (area, file) = path.split_once('/').ok_or_else(invalid)?;
+    let file_ok = !file.is_empty()
+        && !file.starts_with('.')
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !AREAS.contains(&area) || !file_ok {
+        return Err(invalid());
+    }
+    Ok(root.join(area).join(file))
 }
 
 #[tauri::command]
