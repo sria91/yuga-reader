@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from 'react';
 import type {
@@ -170,6 +171,36 @@ export function LibraryScreen({
   // Collections: beside the books on wide screens, a drawer on narrower ones.
   const showCollections = !!view && !!books && (books.length > 0 || filtered);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // The header and the toolbar stay at the top as the books scroll: the toolbar just below the
+  // header, whose height changes as it wraps; and keyboard focus scrolls books into view below both.
+  const headerRef = useRef<HTMLElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [headerHeight, setHeaderHeight] = useState(0);
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    const root = document.documentElement;
+    const measure = () => {
+      const height = header.getBoundingClientRect().height;
+      setHeaderHeight(height);
+      root.style.scrollPaddingTop = `${height + (toolbarRef.current?.offsetHeight ?? 0)}px`;
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return () => void (root.style.scrollPaddingTop = '');
+    // On the next frame, as BookGrid does: the page reflows with it (no "ResizeObserver loop").
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    });
+    observer.observe(header);
+    if (toolbarRef.current) observer.observe(toolbarRef.current);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      root.style.scrollPaddingTop = '';
+    };
+  });
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
   const drawerId = useId();
   /** The collection dialog: `{}` to create one, `{ collection }` to edit it. */
@@ -317,8 +348,14 @@ export function LibraryScreen({
   };
 
   return (
-    <div className="flex min-h-dvh flex-col bg-stone-50 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-stone-900 dark:bg-stone-900 dark:text-stone-100">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-6 py-4 dark:border-stone-700">
+    <div
+      className="flex min-h-dvh flex-col bg-stone-50 pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-stone-900 dark:bg-stone-900 dark:text-stone-100"
+      style={{ '--library-header': `${headerHeight}px` } as CSSProperties}
+    >
+      <header
+        ref={headerRef}
+        className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 bg-stone-50 px-6 pt-[calc(env(safe-area-inset-top)+1rem)] pb-4 dark:border-stone-700 dark:bg-stone-900"
+      >
         <div className="flex min-w-0 items-center gap-3">
           {showCollections && (
             <button
@@ -457,15 +494,20 @@ export function LibraryScreen({
             </h2>
           )}
           {view && books && (books.length > 0 || filtered) && (
-            <LibraryToolbar
-              view={view}
-              search={search}
-              onSearch={setSearch}
-              onChange={changeView}
-              selecting={selecting}
-              onSelecting={() => (selecting ? stopSelecting() : setSelecting(true))}
-              duplicates={duplicateCount ?? 0}
-            />
+            <div
+              ref={toolbarRef}
+              className="sticky top-(--library-header) z-10 bg-stone-50 pb-3 dark:bg-stone-900"
+            >
+              <LibraryToolbar
+                view={view}
+                search={search}
+                onSearch={setSearch}
+                onChange={changeView}
+                selecting={selecting}
+                onSelecting={() => (selecting ? stopSelecting() : setSelecting(true))}
+                duplicates={duplicateCount ?? 0}
+              />
+            </div>
           )}
 
           {VIEW_NOTES[status] && books && books.length > 0 && (
@@ -554,6 +596,10 @@ export function LibraryScreen({
               )}
             </div>
           )}
+          {/* In the row with the collections pane, which then stays below the header to the end. */}
+          <footer className="mt-auto px-6 py-3 text-xs text-stone-500 dark:text-stone-400">
+            {info ? `${info.kind} · ${info.os} · core ${info.coreVersion}` : 'Loading…'}
+          </footer>
         </main>
       </div>
 
@@ -624,10 +670,6 @@ export function LibraryScreen({
           }}
         />
       )}
-
-      <footer className="px-6 py-3 text-xs text-stone-500 dark:text-stone-400">
-        {info ? `${info.kind} · ${info.os} · core ${info.coreVersion}` : 'Loading…'}
-      </footer>
     </div>
   );
 }

@@ -112,11 +112,13 @@ export function CollectionDrawer({
           onClick={onClose}
         />
       )}
+      {/* Beside the books (wide screens), it stays below the library's header as they scroll,
+          scrolling itself if long (--library-header: LibraryScreen). Narrower, it slides over them. */}
       <nav
         ref={nav}
         id={id}
         aria-label="Collections"
-        className={`flex w-64 shrink-0 flex-col gap-1 overflow-y-auto border-r border-stone-200 p-3 dark:border-stone-700 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-72 max-lg:max-w-[85%] max-lg:bg-stone-50 max-lg:pt-[calc(env(safe-area-inset-top)+0.75rem)] max-lg:pb-[calc(env(safe-area-inset-bottom)+0.75rem)] max-lg:pl-[calc(env(safe-area-inset-left)+0.75rem)] max-lg:shadow-xl max-lg:transition-[translate,visibility] dark:max-lg:bg-stone-900 ${
+        className={`flex w-64 shrink-0 flex-col gap-1 overflow-y-auto border-r border-stone-200 p-3 lg:sticky lg:top-(--library-header) lg:h-[calc(100dvh-var(--library-header))] lg:self-start dark:border-stone-700 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-72 max-lg:max-w-[85%] max-lg:bg-stone-50 max-lg:pt-[calc(env(safe-area-inset-top)+0.75rem)] max-lg:pb-[calc(env(safe-area-inset-bottom)+0.75rem)] max-lg:pl-[calc(env(safe-area-inset-left)+0.75rem)] max-lg:shadow-xl max-lg:transition-[translate,visibility] dark:max-lg:bg-stone-900 ${
           open ? '' : 'max-lg:invisible max-lg:-translate-x-full'
         }`}
       >

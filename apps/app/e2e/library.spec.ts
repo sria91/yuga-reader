@@ -92,6 +92,49 @@ test('the Library button goes back to the search and the place in it', async ({
     .toBe(Math.round(shownAt));
 });
 
+test('keeps the header and the toolbar at the top as the books scroll', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 640 });
+  const folder = await libraryFolder(page, testInfo);
+  await folder.open();
+  await folder.put('a.epub', VOYAGE);
+  await folder.put('b.epub', 'hostile/scripted-content.epub');
+  await folder.put('c.epub', 'hostile/external-links.epub');
+  await folder.choose();
+  await expect(page.getByRole('article')).toHaveCount(3);
+
+  const header = page.getByRole('banner');
+  const search = page.getByRole('searchbox', { name: 'Search library' });
+  await page.getByRole('article').last().scrollIntoViewIfNeeded();
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(200);
+  await expect
+    .poll(async () => {
+      const bar = (await header.boundingBox())!;
+      const box = (await search.boundingBox())!;
+      // The header at the top; the search box just below it, above the books scrolled under both.
+      return { header: Math.round(bar.y), below: box.y >= bar.y + bar.height - 1 && box.y < 200 };
+    })
+    .toEqual({ header: 0, below: true });
+  await expect(search).toBeInViewport();
+  await expect(page.getByRole('button', { name: 'Thumbnail view' })).toBeInViewport();
+
+  // Wide, the collections pane beside the books stays below the header too.
+  await page.setViewportSize({ width: 1100, height: 420 });
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
+  const pane = page.getByRole('navigation', { name: 'Collections' });
+  await expect
+    .poll(async () => {
+      const bar = (await header.boundingBox())!;
+      const box = (await pane.boundingBox())!;
+      return Math.abs(box.y - (bar.y + bar.height)) < 2;
+    })
+    .toBe(true);
+  await expect(pane.getByRole('button', { name: /All books/ })).toBeInViewport();
+});
+
 test('a rescan adds new books and hides removed ones, which come back at their place', async ({
   page,
 }, testInfo) => {
