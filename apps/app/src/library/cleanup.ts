@@ -109,6 +109,7 @@ export async function tidyThisDevice(
   for (const name of await files.listCovers(device)) {
     if (used.has(`covers/${name}`)) continue;
     await files.remove(`${device}/covers/${name}`);
+    await platform.storage.forget?.(`covers/${name}`);
     coversRemoved++;
   }
   // Saved now: the library changed, and the snapshot is where it lives.

@@ -87,6 +87,8 @@ export interface BookStorage {
   read(path: string): Promise<Uint8Array>;
   /** Succeeds if the file does not exist. */
   remove(path: string): Promise<void>;
+  /** Drops any copy kept on the device, for a file removed from its folder some other way. */
+  forget?(path: string): Promise<void>;
 }
 
 /**

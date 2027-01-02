@@ -18,11 +18,23 @@ function memoryCache() {
   return cache;
 }
 
-async function storageWith(cache: CoverCache | null) {
+/** `gate`: while set, reads from the folder wait for it. */
+async function storageWith(
+  cache: CoverCache | null,
+  gate: { wait?: Promise<void> | undefined } = {},
+) {
   const platform = await createFakePlatform({});
   const files = memoryCloudFolder().device();
   const reads: string[] = [];
-  const counted = { ...files, readBytes: (p: string) => (reads.push(p), files.readBytes(p)) };
+  const counted = {
+    ...files,
+    readBytes: async (p: string) => {
+      reads.push(p);
+      const bytes = await files.readBytes(p);
+      await gate.wait;
+      return bytes;
+    },
+  };
   const db = createMemoryDatabase();
   await migrate(db);
   const device = { get: async () => 'dev1', set: async () => {} };
@@ -43,9 +55,10 @@ describe('covers kept on the device', () => {
 
   it('keeps a new cover as written, and forgets a removed one', async () => {
     const cache = memoryCache();
-    const { storage, reads } = await storageWith(cache);
+    const { storage, files, reads } = await storageWith(cache);
     await storage.write('covers/b.jpg', new Uint8Array([3]));
     await storage.write('covers/b.jpg', new Uint8Array([4]));
+    expect(await files.readBytes('dev1/covers/b.jpg')).toEqual(new Uint8Array([4]));
     expect(await storage.read('covers/b.jpg')).toEqual(new Uint8Array([4]));
     expect(reads).toEqual([]);
     await storage.remove('covers/b.jpg');
@@ -64,5 +77,43 @@ describe('covers kept on the device', () => {
     expect(await storage.read('covers/c.jpg')).toEqual(new Uint8Array([5]));
     await storage.write('covers/d.jpg', new Uint8Array([6]));
     await storage.remove('covers/d.jpg');
+  });
+
+  it('drops a copy it can’t update, so the new cover is read from the folder', async () => {
+    const cache = memoryCache();
+    const { storage, files } = await storageWith(cache);
+    await storage.write('covers/e.jpg', new Uint8Array([7]));
+    cache.write = async () => Promise.reject(new Error('disk full'));
+    await storage.write('covers/e.jpg', new Uint8Array([8]));
+    expect(await files.readBytes('dev1/covers/e.jpg')).toEqual(new Uint8Array([8]));
+    expect(await storage.read('covers/e.jpg')).toEqual(new Uint8Array([8]));
+  });
+
+  it('doesn’t keep a cover that was removed while it was being read', async () => {
+    const cache = memoryCache();
+    const gate: { wait?: Promise<void> | undefined } = {};
+    const { storage, files } = await storageWith(cache, gate);
+    await files.writeBytes('dev1/covers/f.jpg', new Uint8Array([9]));
+    let open!: () => void;
+    gate.wait = new Promise((resolve) => (open = resolve));
+    const reading = storage.read('covers/f.jpg');
+    await new Promise((resolve) => setTimeout(resolve));
+    await storage.remove('covers/f.jpg');
+    open();
+    expect(await reading).toEqual(new Uint8Array([9]));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(cache.copies.size).toBe(0);
+    gate.wait = undefined;
+    await expect(storage.read('covers/f.jpg')).rejects.toThrow();
+  });
+
+  it('forgets the copy of a cover removed from the folder another way (tidying up)', async () => {
+    const cache = memoryCache();
+    const { storage, files } = await storageWith(cache);
+    await storage.write('covers/g.jpg', new Uint8Array([10]));
+    await files.remove('dev1/covers/g.jpg');
+    await storage.forget!('covers/g.jpg');
+    expect(cache.copies.size).toBe(0);
+    await expect(storage.read('covers/g.jpg')).rejects.toThrow();
   });
 });

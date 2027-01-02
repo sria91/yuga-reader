@@ -38,8 +38,32 @@ export function folderStorage(
     const files = source.syncFiles;
     return files && !files.readOnly ? files : null;
   };
-  /** Best effort: without a copy, the cover is read from the folder again. */
-  const keep = (path: string, bytes: Uint8Array) => void cache?.write(path, bytes).catch(() => {});
+  // The cache's work for each path, in order; and each path's changes, so that a read from the
+  // folder that a write or remove overtook doesn't put back what they replaced.
+  const queued = new Map<string, Promise<void>>();
+  const changes = new Map<string, number>();
+  const inTurn = (path: string, work: (cache: CoverCache) => Promise<void>) => {
+    if (!cache) return Promise.resolve();
+    const done = (queued.get(path) ?? Promise.resolve()).then(() => work(cache)).catch(() => {});
+    queued.set(path, done);
+    void done.then(() => queued.get(path) === done && queued.delete(path));
+    return done;
+  };
+  const changed = (path: string) => {
+    const n = (changes.get(path) ?? 0) + 1;
+    changes.set(path, n);
+    return n;
+  };
+  /**
+   * Best effort: without a copy, the cover is read from the folder again. A copy that can't be
+   * updated is dropped, so the folder's is read instead. Kept only if `path` hasn't changed
+   * since `seen`.
+   */
+  const keep = (path: string, bytes: Uint8Array, seen = changes.get(path) ?? 0) =>
+    inTurn(path, async (cache) => {
+      if ((changes.get(path) ?? 0) !== seen) return;
+      await cache.write(path, bytes).catch(() => cache.remove(path));
+    });
 
   async function fromFolder(path: string): Promise<Uint8Array> {
     const files = source.syncFiles;
@@ -54,26 +78,35 @@ export function folderStorage(
     return files.readBytes(await inFolder(path));
   }
 
+  async function forget(path: string) {
+    unsaved.delete(checked(path));
+    changed(path);
+    await inTurn(path, (cache) => cache.remove(path));
+  }
+
   return {
     async write(path, bytes) {
       const files = writable();
       if (files) await files.writeBytes(await inFolder(checked(path)), bytes);
       else unsaved.set(checked(path), bytes.slice());
-      keep(path, bytes);
+      await keep(path, bytes, changed(path));
     },
     async read(path) {
       const kept = unsaved.get(checked(path));
       if (kept) return kept.slice();
+      await queued.get(path);
+      const seen = changes.get(path) ?? 0;
       const cached = await cache?.read(path).catch(() => null);
       if (cached?.byteLength) return cached;
       const bytes = await fromFolder(path);
-      keep(path, bytes);
+      void keep(path, bytes, seen);
       return bytes;
     },
     async remove(path) {
-      unsaved.delete(checked(path));
-      await cache?.remove(checked(path)).catch(() => {});
-      await writable()?.remove(await inFolder(path));
+      // From the folder first: a read that starts after `forget` then finds nothing to keep.
+      await writable()?.remove(await inFolder(checked(path)));
+      await forget(path);
     },
+    forget,
   };
 }

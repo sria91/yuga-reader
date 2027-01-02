@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauri::State;
 use tauri::ipc::{Request, Response};
@@ -34,16 +35,21 @@ impl CoverCache {
         }
     }
 
-    /// Written whole: under a temporary name, then renamed, so a read never sees part of it.
+    /// Written whole: under a temporary name of its own, then renamed over the cover (replacing
+    /// it, on Windows too), so a read never sees part of it, nor two writes one file.
     pub fn write(&self, path: &str, bytes: &[u8]) -> CommandResult<()> {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         let target = storage_path(&self.root, path)?;
         let dir = target.parent().expect("a storage path has a folder");
         fs::create_dir_all(dir)?;
         let name = target.file_name().expect("a storage path has a file name");
-        let partial = dir.join(format!(".{}.partial", name.to_string_lossy()));
-        fs::write(&partial, bytes)?;
-        fs::rename(&partial, &target)?;
-        Ok(())
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let partial = dir.join(format!(".{}.{n}.partial", name.to_string_lossy()));
+        let written = fs::write(&partial, bytes).and_then(|()| fs::rename(&partial, &target));
+        if written.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        Ok(written?)
     }
 
     /// One already gone is fine.
@@ -92,10 +98,26 @@ mod tests {
             cache.read("covers/a.jpg").unwrap().as_deref(),
             Some(&b"two"[..])
         );
-        assert!(!dir.path().join("covers/.a.jpg.partial").exists());
+        let left: Vec<_> = fs::read_dir(dir.path().join("covers")).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the cover, no temporary files");
         cache.remove("covers/a.jpg").unwrap();
         cache.remove("covers/a.jpg").unwrap();
         assert_eq!(cache.read("covers/a.jpg").unwrap(), None);
+    }
+
+    #[test]
+    fn writes_at_once_leave_one_whole_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CoverCache::new(dir.path().to_path_buf());
+        let covers: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 64 * 1024]).collect();
+        std::thread::scope(|s| {
+            for bytes in &covers {
+                s.spawn(|| cache.write("covers/a.jpg", bytes).unwrap());
+            }
+        });
+        let kept = cache.read("covers/a.jpg").unwrap().unwrap();
+        assert!(covers.contains(&kept), "one of the covers, whole");
+        assert_eq!(fs::read_dir(dir.path().join("covers")).unwrap().count(), 1);
     }
 
     #[test]
