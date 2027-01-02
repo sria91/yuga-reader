@@ -1,5 +1,3 @@
-// Yuga Reader: stub replacing foliate-js's pdf.js, which pulls in 13 MB of
-// pdf.js (vendor/pdfjs). PDFs are out of scope for v1 (docs/DEVELOPMENT_PLAN.md §1).
-export const makePDF = async () => {
-  throw new Error('PDF files are not supported');
-};
+// Yuga Reader: replaces foliate-js's pdf.js, which needs pdf.js copied into
+// vendor/pdfjs. Ours is ../../src/pdf.ts, with pdfjs-dist (ADR-0015).
+export { makePDF } from '../../src/pdf.ts'

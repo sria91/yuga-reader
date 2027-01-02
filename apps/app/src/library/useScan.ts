@@ -1,9 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { usePlatform } from '../platform/PlatformContext.tsx';
 import type { FolderAccess, LibraryFolder, PlatformAdapter } from '../platform/types.ts';
 import type { Library, ScanProgress, ScanSummary } from './library.ts';
 import { useOpenLibrary } from '../features/open/openLibraryContext.ts';
+import { drawPdfCoversLater, onPdfCover } from './pdfCovers.ts';
 import { useLibrary } from './useLibrary.ts';
 
 export type ScanState =
@@ -23,6 +24,8 @@ class Scanner {
   private watching = false;
   private controller: AbortController | null = null;
   private listeners = new Set<() => void>();
+
+  constructor(private readonly platform: PlatformAdapter) {}
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -56,6 +59,8 @@ class Scanner {
     } finally {
       this.controller = null;
       onBooksChanged();
+      // New PDFs have no cover till their first page is drawn.
+      void drawPdfCoversLater(this.platform, library);
     }
   }
 
@@ -91,7 +96,7 @@ export function scanFolder(
 const scanners = new WeakMap<PlatformAdapter, Scanner>();
 function scannerFor(platform: PlatformAdapter): Scanner {
   let scanner = scanners.get(platform);
-  if (!scanner) scanners.set(platform, (scanner = new Scanner()));
+  if (!scanner) scanners.set(platform, (scanner = new Scanner(platform)));
   return scanner;
 }
 
@@ -107,6 +112,11 @@ export function useLibraryFolder() {
   const queryClient = useQueryClient();
   const scanner = scannerFor(platform);
   const scan = useSyncExternalStore(scanner.subscribe, () => scanner.state);
+  // A PDF's cover, drawn in the background: show it.
+  useEffect(
+    () => onPdfCover(platform, () => void queryClient.invalidateQueries({ queryKey: ['books'] })),
+    [platform, queryClient],
+  );
 
   const folderQuery = useQuery({
     queryKey: ['library-folder'],

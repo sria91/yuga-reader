@@ -101,7 +101,7 @@ export function LibraryGate({ children }: { children: ReactNode }) {
         <>
           <p className="text-lg font-medium">Your library is in your library folder</p>
           <p className="max-w-sm text-sm text-stone-500 dark:text-stone-400">
-            Allow Yuga to use the folder again to open it.
+            Allow Yuga Reader to use the folder again to open it.
           </p>
           <div className="flex gap-2">
             <button type="button" className={primaryButtonClass} onClick={() => void reconnect()}>
@@ -115,11 +115,11 @@ export function LibraryGate({ children }: { children: ReactNode }) {
       ) : (
         <>
           <p className="text-lg font-medium" role="alert">
-            Yuga couldn’t open your library
+            Yuga Reader couldn’t open your library
           </p>
           <p className="max-w-md text-sm text-stone-500 dark:text-stone-400">{state.error}</p>
           <p className="max-w-md text-sm text-stone-500 dark:text-stone-400">
-            It lives in the library folder: when that is offline, Yuga waits for it.
+            It lives in the library folder: when that is offline, Yuga Reader waits for it.
           </p>
           <div className="flex gap-2">
             <button type="button" className={primaryButtonClass} onClick={() => void open()}>

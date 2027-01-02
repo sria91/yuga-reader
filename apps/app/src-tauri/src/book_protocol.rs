@@ -51,10 +51,18 @@ fn respond(
     };
     match read(&file_ref) {
         Ok(bytes) => with_access(Response::builder())
-            .header(header::CONTENT_TYPE, "application/epub+zip")
+            .header(header::CONTENT_TYPE, media_type(&bytes))
             .body(bytes)
             .expect("valid response"),
         Err(message) => text(StatusCode::NOT_FOUND, message),
+    }
+}
+
+/// From the bytes: a ref needn't end in the file's name (Android's cloud drives).
+fn media_type(bytes: &[u8]) -> &'static str {
+    match yuga_core::detect_format(bytes) {
+        yuga_core::BookFormat::Epub => "application/epub+zip",
+        yuga_core::BookFormat::Pdf => "application/pdf",
     }
 }
 
@@ -89,6 +97,14 @@ mod tests {
         );
         assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert_eq!(response.body(), b"book");
+    }
+
+    #[test]
+    fn serves_a_pdf_as_one_whatever_its_ref() {
+        let response = respond(&Method::GET, "/acc%3D1%3Bdoc%3D17", |_| {
+            Ok(b"%PDF-1.7\n".to_vec())
+        });
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/pdf");
     }
 
     #[test]

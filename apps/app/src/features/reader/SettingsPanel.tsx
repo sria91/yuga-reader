@@ -1,4 +1,10 @@
-import { SETTING_LIMITS, THEMES, type ReaderSettings } from '@yuga/reader';
+import {
+  PAGE_ZOOM_LIMITS,
+  SETTING_LIMITS,
+  THEMES,
+  type OpenedBook,
+  type ReaderSettings,
+} from '@yuga/reader';
 import type { ReactNode } from 'react';
 import { usePanel } from './usePanel.ts';
 
@@ -22,16 +28,33 @@ const FLOW_OPTIONS = [
   { value: 'scrolled', label: 'Scroll' },
 ] as const;
 
+const FIT_OPTIONS = [
+  { value: 'fit-page', label: 'Fit page' },
+  { value: 'fit-width', label: 'Fit width' },
+] as const;
+
+/**
+ * The reader's settings for the book open. A book of fixed pages (a PDF, a
+ * comic) has no text to restyle: it gets zoom instead, and a PDF can have its
+ * pages darkened with the theme.
+ */
 export function SettingsPanel({
   settings,
+  book,
   onChange,
+  onZoom,
   onClose,
 }: {
   settings: ReaderSettings;
+  book: Pick<OpenedBook, 'layout' | 'format'> | null;
   onChange: (patch: Partial<ReaderSettings>) => void;
+  /** One zoom step in (1) or out (-1). */
+  onZoom: (step: 1 | -1) => void;
   onClose: () => void;
 }) {
   const panel = usePanel<HTMLElement>(onClose);
+  const fixed = book?.layout === 'fixed';
+  const zoom = settings.pageZoom;
   return (
     <div className="absolute inset-0 z-10">
       <button
@@ -60,47 +83,87 @@ export function SettingsPanel({
             />
           )}
         />
-        <Choice
-          legend="Font"
-          name="font"
-          options={FONT_OPTIONS}
-          value={settings.fontFamily}
-          onChange={(fontFamily) => onChange({ fontFamily })}
-        />
-        <Stepper
-          label="Text size"
-          value={settings.fontScale}
-          limits={SETTING_LIMITS.fontScale}
-          format={(v) => `${v}%`}
-          decrease="Smaller text"
-          increase="Larger text"
-          onChange={(fontScale) => onChange({ fontScale })}
-        />
-        <Stepper
-          label="Line spacing"
-          value={settings.lineHeight}
-          limits={SETTING_LIMITS.lineHeight}
-          format={(v) => v.toFixed(1)}
-          decrease="Tighter lines"
-          increase="Looser lines"
-          onChange={(lineHeight) => onChange({ lineHeight })}
-        />
-        <Stepper
-          label="Margins"
-          value={settings.marginPct}
-          limits={SETTING_LIMITS.marginPct}
-          format={(v) => `${v}%`}
-          decrease="Narrower margins"
-          increase="Wider margins"
-          onChange={(marginPct) => onChange({ marginPct })}
-        />
-        <Choice
-          legend="Layout"
-          name="flow"
-          options={FLOW_OPTIONS}
-          value={settings.flow}
-          onChange={(flow) => onChange({ flow })}
-        />
+        {fixed && (
+          <>
+            <Choice
+              legend="Zoom"
+              name="zoom"
+              options={FIT_OPTIONS}
+              value={typeof zoom === 'number' ? ('' as never) : zoom}
+              onChange={(pageZoom) => onChange({ pageZoom })}
+            />
+            <Steps
+              label="Page size"
+              value={typeof zoom === 'number' ? `${zoom}%` : 'Fitted'}
+              decrease="Zoom out"
+              increase="Zoom in"
+              canDecrease={typeof zoom !== 'number' || zoom > PAGE_ZOOM_LIMITS.min}
+              canIncrease={typeof zoom !== 'number' || zoom < PAGE_ZOOM_LIMITS.max}
+              onStep={onZoom}
+            />
+          </>
+        )}
+        {book?.format === 'pdf' && settings.theme !== 'light' && (
+          <label className="flex cursor-pointer items-center justify-between gap-2 text-sm">
+            <span>
+              Darken pages
+              <span className="block text-xs opacity-70">
+                The page in the theme’s colours, pictures too
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.darkenPages}
+              onChange={(e) => onChange({ darkenPages: e.target.checked })}
+              className="size-4 accent-current"
+            />
+          </label>
+        )}
+        {!fixed && (
+          <>
+            <Choice
+              legend="Font"
+              name="font"
+              options={FONT_OPTIONS}
+              value={settings.fontFamily}
+              onChange={(fontFamily) => onChange({ fontFamily })}
+            />
+            <Stepper
+              label="Text size"
+              value={settings.fontScale}
+              limits={SETTING_LIMITS.fontScale}
+              format={(v) => `${v}%`}
+              decrease="Smaller text"
+              increase="Larger text"
+              onChange={(fontScale) => onChange({ fontScale })}
+            />
+            <Stepper
+              label="Line spacing"
+              value={settings.lineHeight}
+              limits={SETTING_LIMITS.lineHeight}
+              format={(v) => v.toFixed(1)}
+              decrease="Tighter lines"
+              increase="Looser lines"
+              onChange={(lineHeight) => onChange({ lineHeight })}
+            />
+            <Stepper
+              label="Margins"
+              value={settings.marginPct}
+              limits={SETTING_LIMITS.marginPct}
+              format={(v) => `${v}%`}
+              decrease="Narrower margins"
+              increase="Wider margins"
+              onChange={(marginPct) => onChange({ marginPct })}
+            />
+            <Choice
+              legend="Layout"
+              name="flow"
+              options={FLOW_OPTIONS}
+              value={settings.flow}
+              onChange={(flow) => onChange({ flow })}
+            />
+          </>
+        )}
       </section>
     </div>
   );
@@ -168,6 +231,36 @@ function Stepper({
     const next = Math.round((value + dir * limits.step) * 100) / 100;
     onChange(Math.min(limits.max, Math.max(limits.min, next)));
   };
+  return (
+    <Steps
+      label={label}
+      value={format(value)}
+      decrease={decrease}
+      increase={increase}
+      canDecrease={value > limits.min}
+      canIncrease={value < limits.max}
+      onStep={step}
+    />
+  );
+}
+
+function Steps({
+  label,
+  value,
+  decrease,
+  increase,
+  canDecrease,
+  canIncrease,
+  onStep,
+}: {
+  label: string;
+  value: string;
+  decrease: string;
+  increase: string;
+  canDecrease: boolean;
+  canIncrease: boolean;
+  onStep: (dir: 1 | -1) => void;
+}) {
   const button =
     'size-8 rounded-md bg-current/10 text-base font-medium hover:bg-current/20 disabled:opacity-40';
   return (
@@ -178,20 +271,20 @@ function Stepper({
           type="button"
           aria-label={decrease}
           className={button}
-          disabled={value <= limits.min}
-          onClick={() => step(-1)}
+          disabled={!canDecrease}
+          onClick={() => onStep(-1)}
         >
           −
         </button>
-        <output aria-live="polite" className="w-12 text-center text-sm tabular-nums">
-          {format(value)}
+        <output aria-live="polite" className="w-14 text-center text-sm tabular-nums">
+          {value}
         </output>
         <button
           type="button"
           aria-label={increase}
           className={button}
-          disabled={value >= limits.max}
-          onClick={() => step(1)}
+          disabled={!canIncrease}
+          onClick={() => onStep(1)}
         >
           +
         </button>

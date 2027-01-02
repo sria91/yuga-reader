@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { pdfjsAssets } from '@yuga/reader/vite-plugin';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { defineConfig, type Plugin } from 'vite';
@@ -35,14 +36,28 @@ export default defineConfig({
     react(),
     tailwindcss(),
     versionedIcons(),
+    // pdf.js's character maps, fonts and decoders, at /pdfjs/.
+    pdfjsAssets(),
     // The service worker is only for the web build; Tauri serves assets itself.
     !isTauri &&
       VitePWA({
         registerType: 'autoUpdate',
+        workbox: {
+          // The core's WASM (EPUB and PDF parsing) is over the default 2 MiB.
+          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+          // pdf.js's data files: kept once a PDF has needed them, not all up front.
+          runtimeCaching: [
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/pdfjs/'),
+              handler: 'CacheFirst',
+              options: { cacheName: 'pdfjs' },
+            },
+          ],
+        },
         manifest: {
           name: 'Yuga Reader',
-          short_name: 'Yuga',
-          description: 'EPUB library and reader',
+          short_name: 'Yuga Reader',
+          description: 'EPUB and PDF library and reader',
           theme_color: '#1c1917',
           background_color: '#fafaf9',
           display: 'standalone',

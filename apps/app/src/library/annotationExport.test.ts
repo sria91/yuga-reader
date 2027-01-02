@@ -7,6 +7,7 @@ import {
   bookMarkdown,
   fileStem,
   libraryFile,
+  pageOf,
   type ExportBook,
 } from './annotationExport.ts';
 
@@ -98,6 +99,58 @@ describe('annotationsJson', () => {
       updatedAt: '2026-12-03T00:00:00Z',
     });
     expect(book.annotations[2]).not.toHaveProperty('styles');
+  });
+});
+
+describe('PDF books', () => {
+  const atlas: ExportBook = {
+    id: 'atlas',
+    title: 'Atlas',
+    format: 'pdf',
+    authors: [],
+    annotations: [
+      annotation({ bookId: 'atlas', cfi: 'epubcfi(/6/4!/4/2,/1:0,/1:5)' as Cfi, text: 'A storm' }),
+      annotation({
+        bookId: 'atlas',
+        kind: 'bookmark',
+        cfi: 'epubcfi(/6/6!/4/2/1:0)' as Cfi,
+        text: 'Chapter Three',
+        style: null,
+      }),
+    ],
+  };
+
+  it('reads a page from a PDF CFI', () => {
+    expect(pageOf('epubcfi(/6/2!/4/2/1:0)')).toBe(1);
+    expect(pageOf('epubcfi(/6/24)')).toBe(12);
+    expect(pageOf('not a cfi')).toBeNull();
+  });
+
+  it('gives each passage’s page, in Markdown and JSON', () => {
+    const markdown = bookMarkdown(atlas, at);
+    expect(markdown).toContain('*Yellow · p. 2*');
+    expect(markdown).toContain('- Chapter Three… (p. 3)');
+    const [book] = JSON.parse(annotationsJson([atlas], at)).books;
+    expect(book.annotations.map((a: { page: number }) => a.page)).toEqual([2, 3]);
+  });
+
+  it('gives pages as the PDF numbers them, when known', () => {
+    const labelled = { ...atlas, pageLabels: ['i', '1', '2'] };
+    expect(bookMarkdown(labelled, at)).toContain('*Yellow · p. 1*');
+    expect(bookMarkdown(labelled, at)).toContain('- Chapter Three… (p. 2)');
+    const [book] = JSON.parse(annotationsJson([labelled], at)).books;
+    expect(
+      book.annotations.map((a: { page: number; pageLabel: string }) => [a.page, a.pageLabel]),
+    ).toEqual([
+      [2, '1'],
+      [3, '2'],
+    ]);
+  });
+
+  it('gives no pages for an EPUB', () => {
+    expect(bookMarkdown(emma, at)).not.toContain('p. ');
+    const [book] = JSON.parse(annotationsJson([emma], at)).books;
+    expect(book.annotations[0]).not.toHaveProperty('page');
   });
 });
 

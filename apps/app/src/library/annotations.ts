@@ -13,6 +13,7 @@ import {
   type Cfi,
   type HighlightStyle,
 } from '@yuga/reader';
+import type { BookFormat } from '../platform/types.ts';
 import type { ExportBook } from './annotationExport.ts';
 import { uuidv7 } from './ids.ts';
 
@@ -144,8 +145,13 @@ export function createAnnotations(db: Database) {
     async exportable(bookId?: string): Promise<ExportBook[]> {
       const only = bookId === undefined ? '' : ' AND book_id = ?';
       const params = bookId === undefined ? [] : [bookId];
-      const books = await db.select<{ id: string; title: string; sort_title: string }>(
-        `SELECT b.id, b.title, b.sort_title FROM books b
+      const books = await db.select<{
+        id: string;
+        title: string;
+        sort_title: string;
+        format: BookFormat;
+      }>(
+        `SELECT b.id, b.title, b.sort_title, b.format FROM books b
          WHERE b.deleted_at IS NULL${only.replace('book_id', 'b.id')} AND EXISTS (
            SELECT 1 FROM annotations a WHERE a.book_id = b.id AND a.deleted_at IS NULL)`,
         params,
@@ -167,6 +173,7 @@ export function createAnnotations(db: Database) {
         .map((b) => ({
           id: b.id,
           title: b.title,
+          format: b.format,
           authors: authors.filter((a) => a.book_id === b.id).map((a) => a.name),
           annotations: (byBook.get(b.id) ?? []).sort(inBookOrder),
         }));

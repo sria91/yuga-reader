@@ -1,0 +1,9 @@
+{
+  "title": "The Synthetic Atlas",
+  "authors": ["Ada Example", "Ben Sample"],
+  "layout": "fixed",
+  "chapters": 3,
+  "hasCover": false,
+  "source": "packages/test-corpus/scripts/make_synthetic.py",
+  "licence": "Synthetic (CC0)"
+}

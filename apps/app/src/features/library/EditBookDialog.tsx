@@ -299,7 +299,7 @@ function EditForm({
       )}
 
       <p className="text-xs break-all text-stone-500 dark:text-stone-400">
-        File: {details.filePath}. Changes are kept by Yuga; the file isn’t changed.
+        File: {details.filePath}. Changes are kept by Yuga Reader; the file isn’t changed.
       </p>
 
       {error && (

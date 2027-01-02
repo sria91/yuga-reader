@@ -8,14 +8,24 @@ use std::time::UNIX_EPOCH;
 
 use crate::{Error, Listing, MAX_BOOK_BYTES, Result, Skipped, SourceFile};
 
-/// Compares bytes, not a string slice: the last five bytes of a name can start
+/// Compares bytes, not a string slice: the last bytes of a name can start
 /// inside a multi-byte character ("Ó Briain, Émile"), which a slice would panic on.
-fn is_epub_name(name: &str) -> bool {
+fn has_extension(name: &str, extension: &[u8]) -> bool {
     let name = name.as_bytes();
-    name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(b".epub")
+    name.len() > extension.len()
+        && name[name.len() - extension.len()..].eq_ignore_ascii_case(extension)
 }
 
-/// Every EPUB under `root`, by the rules in the crate docs. Fails only if
+fn is_epub_name(name: &str) -> bool {
+    has_extension(name, b".epub")
+}
+
+/// A book the library reads: an EPUB or a PDF.
+pub(crate) fn is_book_name(name: &str) -> bool {
+    is_epub_name(name) || has_extension(name, b".pdf")
+}
+
+/// Every book (EPUB or PDF) under `root`, by the rules in the crate docs. Fails only if
 /// `root` itself cannot be read; unreadable subfolders are reported as skipped.
 pub fn list_books(root: &Path, mut on_found: impl FnMut(u32)) -> io::Result<Listing> {
     let mut listing = Listing::default();
@@ -65,7 +75,7 @@ pub fn list_books(root: &Path, mut on_found: impl FnMut(u32)) -> io::Result<List
                 } else {
                     pending.push_back((entry.path(), path));
                 }
-            } else if kind.is_file() && is_epub_name(&name) {
+            } else if kind.is_file() && is_book_name(&name) {
                 let Ok(meta) = entry.metadata() else { continue };
                 if meta.len() > MAX_BOOK_BYTES {
                     listing.skipped.push(Skipped {
@@ -129,12 +139,12 @@ pub fn read_book(root: &Path, file_ref: &str) -> Result<Vec<u8>> {
 }
 
 /// Deletes a book from the folder for good, as asked for removed books. Only
-/// a file the scan could have listed: an `.epub` file, no hidden part on the
+/// a file the scan could have listed: an `.epub` or `.pdf` file, no hidden part on the
 /// way (so never the sync files), not a symlink, inside the folder. A file
 /// already gone counts as deleted.
 pub fn delete_book(root: &Path, file_ref: &str) -> Result<()> {
     let outside = || Error::OutsideFolder(file_ref.to_string());
-    if !is_epub_name(file_ref) || file_ref.contains(['\\', '\0', ':']) {
+    if !is_book_name(file_ref) || file_ref.contains(['\\', '\0', ':']) {
         return Err(outside());
     }
     let mut path = root.to_path_buf();
@@ -177,15 +187,22 @@ mod tests {
     }
 
     #[test]
-    fn lists_epubs_recursively_in_any_case() {
+    fn lists_epubs_and_pdfs_recursively_in_any_case() {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "a.epub", b"one");
+        put(dir.path(), "Papers/Atlas.Pdf", b"two");
+        put(dir.path(), "Papers/pdf", b"x");
+        put(dir.path(), "Papers/.pdf", b"x");
+        put(dir.path(), "Papers/notes.pdf.txt", b"x");
         put(dir.path(), "Fiction/Austen/Emma.EPUB", b"two!");
         put(dir.path(), "Fiction/notes.txt", b"x");
         put(dir.path(), "Fiction/epub", b"x");
         put(dir.path(), "Fiction/.epub", b"x");
         let listing = list_books(dir.path(), |_| {}).unwrap();
-        assert_eq!(paths(&listing), ["Fiction/Austen/Emma.EPUB", "a.epub"]);
+        assert_eq!(
+            paths(&listing),
+            ["Fiction/Austen/Emma.EPUB", "Papers/Atlas.Pdf", "a.epub"]
+        );
         let emma = listing
             .files
             .iter()
@@ -347,14 +364,18 @@ mod tests {
         put(root, ".hidden/b.epub", b"x");
         fs::create_dir_all(root.join("Folder.epub")).unwrap();
 
+        put(root, "Papers/Atlas.PDF", b"book");
         delete_book(root, "Austen/Emma.epub").unwrap();
         assert!(!root.join("Austen/Emma.epub").exists());
         assert!(root.join("Austen").is_dir(), "only the file goes");
+        delete_book(root, "Papers/Atlas.PDF").unwrap();
+        assert!(!root.join("Papers/Atlas.PDF").exists());
         // Already gone: nothing to do.
         delete_book(root, "Austen/Emma.epub").unwrap();
 
         for refused in [
             "notes.txt",
+            "notes.pdf.txt",
             ".yuga-sync/a/library.json",
             ".hidden/b.epub",
             "Folder.epub",

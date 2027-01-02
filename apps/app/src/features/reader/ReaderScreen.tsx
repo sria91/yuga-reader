@@ -3,9 +3,13 @@ import {
   cfiWithin,
   createReader,
   defaultReaderSettings,
+  findPage,
   normalizeSettings,
+  pageName,
+  stepZoom,
   THEMES,
   type HighlightStyle,
+  type OpenedBook,
   type ReaderController,
   type ReaderSettings,
   type RelocateEvent,
@@ -72,6 +76,9 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
   const [title, setTitle] = useState('');
   const [toc, setToc] = useState<TocItem[]>([]);
+  const [opened, setOpened] = useState<OpenedBook | null>(null);
+  const [pageAsked, setPageAsked] = useState(false);
+  const fixedPages = opened?.layout === 'fixed';
   const [location, setLocation] = useState<RelocateEvent | null>(null);
   const [panel, setPanel] = useState<'toc' | 'settings' | 'notes' | 'search' | null>(null);
   const [search, setSearch] = useState<SearchState>(noSearch);
@@ -148,8 +155,10 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
   const exportNotes = async (how: 'markdown' | 'json' | 'copy') => {
     setProblem(null);
     try {
-      const [book] = await library.annotations.exportable(bookId);
-      if (!book) return;
+      const [found] = await library.annotations.exportable(bookId);
+      if (!found) return;
+      // Pages as the PDF numbers them, known while it is open.
+      const book = opened?.pageLabels ? { ...found, pageLabels: opened.pageLabels } : found;
       if (how === 'copy') {
         await navigator.clipboard.writeText(bookMarkdown(book));
         setNotice('Copied as Markdown');
@@ -279,6 +288,12 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
     return () => observer.disconnect();
   }, []);
 
+  /** One zoom step in or out, from the zoom shown when it was fitted. */
+  const zoomBy = (step: 1 | -1) =>
+    changeSettings({
+      pageZoom: stepZoom(settings.pageZoom, step, controller.current?.zoom() ?? 100),
+    });
+
   const changeSettings = (patch: Partial<ReaderSettings>) => {
     const next = normalizeSettings({ ...settings, ...patch });
     setSettings(next);
@@ -396,12 +411,14 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       reader.setAnnotations(highlightsOf(list));
       // Before open, so the first page renders with the reader's settings.
       reader.applySettings(saved);
-      const opened = await reader.open(
+      const result = await reader.open(
         bytes,
         state?.cfi ? { startAt: state.cfi as never } : undefined,
       );
       if (cancelled) return;
-      setToc(opened.toc);
+      setToc(result.toc);
+      setOpened(result);
+      if (result.noText) setNotice('This PDF has no text to search or read aloud.');
       setStatus({ kind: 'ready' });
     })().catch((e: unknown) => {
       if (!cancelled)
@@ -450,13 +467,21 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
         void controller.current?.prev();
+      } else if (fixedPages && (e.key === '+' || e.key === '=' || e.key === '-')) {
+        e.preventDefault();
+        zoomBy(e.key === '-' ? -1 : 1);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [panel, link, noteFor]);
+  });
 
   const percent = location ? Math.round(location.fraction * 100) : null;
+  const pages = opened?.format === 'pdf' ? (opened.pages ?? 0) : 0;
+  const labels = opened?.pageLabels;
+  /** "Page xii (14 of 340)" where the PDF numbers its pages otherwise, else "Page 14 of 340". */
+  const pageText = (page: number) =>
+    labels ? `Page ${pageName(page, labels)} (${page} of ${pages})` : `Page ${page} of ${pages}`;
   // Chrome follows the reading theme; hovers and borders derive from the text colour.
   const theme = THEMES[settings.theme];
   const buttonClass =
@@ -570,7 +595,9 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         {panel === 'settings' && (
           <SettingsPanel
             settings={settings}
+            book={opened}
             onChange={changeSettings}
+            onZoom={zoomBy}
             onClose={() => setPanel(null)}
           />
         )}
@@ -723,18 +750,73 @@ export function ReaderScreen({ bookId, onClose }: { bookId: string; onClose: () 
         >
           Previous
         </button>
-        <p className="min-w-0 flex-1 truncate text-center text-xs opacity-70" aria-live="polite">
-          {location?.tocItem?.label}
-          {percent !== null && <span data-testid="reader-progress"> · {percent}%</span>}
-          {bookStats?.leftS != null && (
-            <span data-testid="reader-time-left"> · {formatDuration(bookStats.leftS)} left</span>
-          )}
-        </p>
+        {pageAsked ? (
+          <form
+            className="flex min-w-0 flex-1 items-center justify-center gap-2 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const asked = String(new FormData(e.currentTarget).get('page') ?? '');
+              const page = findPage(asked, pages, labels);
+              if (page === null) {
+                setNotice(`There is no page “${asked.trim()}” in this book.`);
+                return;
+              }
+              setPageAsked(false);
+              void controller.current?.goToPage(page);
+            }}
+          >
+            <label className="flex items-center gap-1.5">
+              Go to page
+              <input
+                name="page"
+                type="text"
+                // Printed page names can be roman numerals: numbers only if there are none.
+                inputMode={labels ? 'text' : 'numeric'}
+                autoComplete="off"
+                required
+                autoFocus
+                defaultValue={location?.page ? pageName(location.page, labels) : ''}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setPageAsked(false);
+                  }
+                }}
+                className="w-16 rounded border border-current/30 bg-transparent px-1.5 py-0.5 tabular-nums"
+              />
+            </label>
+            <span className="opacity-70">{labels ? `(${pages} pages)` : `of ${pages}`}</span>
+            <button type="submit" className="rounded px-2 py-0.5 font-medium hover:bg-current/10">
+              Go
+            </button>
+          </form>
+        ) : (
+          <p className="min-w-0 flex-1 truncate text-center text-xs opacity-70" aria-live="polite">
+            {location?.tocItem?.label}
+            {pages > 0 && location?.page && (
+              <>
+                {location.tocItem?.label && ' · '}
+                <button
+                  type="button"
+                  className="rounded px-1 underline-offset-2 hover:underline"
+                  aria-label={`${pageText(location.page)}: go to page`}
+                  onClick={() => setPageAsked(true)}
+                >
+                  {pageText(location.page)}
+                </button>
+              </>
+            )}
+            {percent !== null && <span data-testid="reader-progress"> · {percent}%</span>}
+            {bookStats?.leftS != null && (
+              <span data-testid="reader-time-left"> · {formatDuration(bookStats.leftS)} left</span>
+            )}
+          </p>
+        )}
         {readAloud.available && (
           <button
             type="button"
             className={buttonClass}
-            disabled={status.kind !== 'ready'}
+            disabled={status.kind !== 'ready' || opened?.noText}
             aria-label="Read aloud"
             aria-pressed={readAloud.status !== 'idle'}
             onClick={readAloud.status === 'idle' ? readAloud.start : readAloud.stop}

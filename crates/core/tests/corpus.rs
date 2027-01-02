@@ -1,4 +1,4 @@
-//! Checks every book in packages/test-corpus/{core,i18n,hostile} against its
+//! Checks every book (EPUB or PDF) in packages/test-corpus/{core,i18n,hostile} against its
 //! `*.expected.json` (docs/DEVELOPMENT_PLAN.md §6.6).
 
 use std::fs;
@@ -14,7 +14,7 @@ fn corpus_books(tier: &str) -> Vec<PathBuf> {
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "epub"))
+                .filter(|p| p.extension().is_some_and(|x| x == "epub" || x == "pdf"))
                 .collect()
         })
         .unwrap_or_default();
@@ -29,10 +29,19 @@ fn check(book: &Path) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let bytes = fs::read(book).map_err(|e| e.to_string())?;
-    let mut epub = yuga_core::Epub::open(&bytes).map_err(|e| e.to_string())?;
-    let m = epub.metadata().clone();
+    let mut opened = yuga_core::Book::open(&bytes).map_err(|e| e.to_string())?;
+    let m = opened.metadata().clone();
 
     let mut errors = Vec::new();
+    // The format comes from the bytes; the corpus names it by extension.
+    let named = book
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default();
+    let format = serde_json::to_value(m.format).unwrap();
+    if format != named {
+        errors.push(format!("format: named .{named}, read as {format}"));
+    }
     let mut expect = |field: &str, actual: Value| {
         if let Some(want) = expected.get(field)
             && *want != actual
@@ -52,7 +61,7 @@ fn check(book: &Path) -> Result<(), String> {
     expect("language", m.language.clone().into());
     expect("layout", serde_json::to_value(m.layout).unwrap());
     expect("chapters", m.spine_len.into());
-    let has_cover = epub.cover().map_err(|e| e.to_string())?.is_some();
+    let has_cover = opened.cover().map_err(|e| e.to_string())?.is_some();
     expect("hasCover", has_cover.into());
 
     if errors.is_empty() {

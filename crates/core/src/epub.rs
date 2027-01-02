@@ -16,6 +16,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use serde::Serialize;
 
 use crate::container::{ContainerError, open_archive, verify_epub_container};
+use crate::format::BookFormat;
 
 const NS_CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 const NS_OPF: &str = "http://www.idpf.org/2007/opf";
@@ -44,6 +45,9 @@ pub enum EpubError {
     InvalidPackage,
     #[error("path `{0}` points outside the book")]
     PathEscapesRoot(String),
+    /// A PDF that can't be read; the message is the parser's.
+    #[error("not a readable PDF: {0}")]
+    Pdf(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -82,8 +86,9 @@ pub struct CoverRef {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookMetadata {
-    /// `version` attribute of `<package>`, e.g. "2.0" or "3.0".
-    pub epub_version: String,
+    pub format: BookFormat,
+    /// `version` attribute of `<package>`, e.g. "2.0" or "3.0"; `None` for a PDF.
+    pub epub_version: Option<String>,
     pub identifier: Option<String>,
     pub title: Option<String>,
     /// `dc:creator` entries, in document order.
@@ -96,7 +101,7 @@ pub struct BookMetadata {
     pub series: Option<Series>,
     pub layout: Layout,
     pub cover: Option<CoverRef>,
-    /// Number of `<itemref>` entries in the spine.
+    /// Number of `<itemref>` entries in the spine; a PDF's page count.
     pub spine_len: usize,
 }
 
@@ -150,11 +155,6 @@ impl<'a> Epub<'a> {
             Err(e) => Err(e),
         }
     }
-}
-
-/// Convenience: parse just the metadata.
-pub fn read_metadata(bytes: &[u8]) -> Result<BookMetadata, EpubError> {
-    Epub::open(bytes).map(Epub::into_metadata)
 }
 
 fn read_entry(
@@ -371,7 +371,8 @@ fn parse_opf(opf_path: &str, opf: &str) -> Result<BookMetadata, EpubError> {
         child(package, NS_OPF, "spine").map_or(0, |s| children(s, NS_OPF, "itemref").count());
 
     Ok(BookMetadata {
-        epub_version: package.attribute("version").unwrap_or_default().to_owned(),
+        format: BookFormat::Epub,
+        epub_version: Some(package.attribute("version").unwrap_or_default().to_owned()),
         identifier,
         title,
         authors,
@@ -494,6 +495,7 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::read_metadata;
     use crate::test_support::build_zip;
 
     const CONTAINER: &str = r#"<?xml version="1.0"?>
@@ -567,7 +569,7 @@ mod tests {
     #[test]
     fn reads_epub3_metadata() {
         let m = read_metadata(&epub(EPUB3_OPF, &[])).unwrap();
-        assert_eq!(m.epub_version, "3.0");
+        assert_eq!(m.epub_version.as_deref(), Some("3.0"));
         assert_eq!(
             m.identifier.as_deref(),
             Some("urn:uuid:1b4e28ba-2fa1-11d2-883f-0016d3cca427")
@@ -613,7 +615,7 @@ mod tests {
     #[test]
     fn reads_epub2_metadata() {
         let m = read_metadata(&epub(EPUB2_OPF, &[])).unwrap();
-        assert_eq!(m.epub_version, "2.0");
+        assert_eq!(m.epub_version.as_deref(), Some("2.0"));
         assert_eq!(m.identifier.as_deref(), Some("gutenberg-2701"));
         assert_eq!(m.title.as_deref(), Some("Moby Dick"));
         assert_eq!(m.authors[0].sort_name.as_deref(), Some("Melville, Herman"));

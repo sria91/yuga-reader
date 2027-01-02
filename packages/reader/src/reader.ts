@@ -21,6 +21,7 @@ import type {
 import {
   defaultReaderSettings,
   type Cfi,
+  type PageZoom,
   type ReaderController,
   type ReaderEvents,
   type ReaderSettings,
@@ -74,6 +75,7 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
   };
   let settings: ReaderSettings = { ...defaultReaderSettings };
   let opened = false;
+  let pdf = false;
 
   const emitError = (e: unknown) => {
     const error = e instanceof Error ? e : new Error(String(e));
@@ -88,12 +90,14 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       ? { label: loc.tocItem.label ?? '', href: loc.tocItem.href }
       : undefined;
     const text = loc.range ? normalizeText(loc.range.toString()).slice(0, 120) : '';
+    const page = pdf && loc.section ? loc.section.current + 1 : undefined;
     for (const h of handlers.relocate)
       h({
         cfi: loc.cfi as Cfi,
         fraction: loc.fraction ?? 0,
         ...(tocItem && { tocItem }),
         ...(text && { text }),
+        ...(page && { page }),
       });
   });
 
@@ -313,34 +317,54 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
     for (const [name, value] of Object.entries(rendererAttributes(settings))) {
       view.renderer.setAttribute(name, value);
     }
+    if (view.isFixedLayout) view.renderer.setAttribute('zoom', zoomAttribute(settings.pageZoom));
     view.renderer.setStyles?.(readerCss(settings));
-    view.style.background = THEMES[settings.theme].background;
+    const theme = THEMES[settings.theme];
+    view.style.background = theme.background;
+    view.book.setPageColors?.(
+      settings.darkenPages && settings.theme !== 'light'
+        ? { background: theme.background, foreground: theme.text }
+        : null,
+    );
   }
 
   return {
     async open(book, options) {
       if (opened) throw new Error('This reader already has a book open');
-      const bytes = book instanceof Uint8Array ? withoutTrailingBytes(book).slice() : book;
-      const file = new File([bytes], 'book.epub', { type: 'application/epub+zip' });
-      await view.open(file);
+      const raw = book instanceof Uint8Array ? book : new Uint8Array(book);
+      pdf = isPdf(raw);
+      // pdf.js draws pages itself, with no scripts (see src/pdf.ts): only an
+      // EPUB's chapters go through the sanitiser. A PDF's bytes go to pdf.js as
+      // they are, never through a Blob, which WebKit can't read back when large.
+      if (pdf) {
+        const { makePDF } = await import('./pdf.ts');
+        await view.open(await makePDF(raw.slice()));
+      } else {
+        await view.open(
+          new File([withoutTrailingBytes(raw).slice()], 'book.epub', {
+            type: 'application/epub+zip',
+          }),
+        );
+      }
       opened = true;
       // Search parses chapters itself: as they are shown, so its CFIs fit.
       const epub = view.book;
-      if (epub.loadText && epub.loadDocument) {
+      if (!pdf && epub.loadText && epub.loadDocument) {
         epub.loadDocument = sanitizedDocumentLoader({
           loadText: epub.loadText.bind(epub),
         });
       }
 
-      view.book.transformTarget?.addEventListener('data', (event) => {
-        const { detail } = event as unknown as { detail: { type: unknown; data: unknown } };
-        const data = detail.data;
-        detail.data = Promise.all([detail.type, data]).then(async ([type, value]) => {
-          if (typeof type !== 'string' || !isSanitizedType(type)) return value;
-          const text = value instanceof Blob ? await value.text() : String(value ?? '');
-          return sanitizeDocument(text, type);
+      if (!pdf)
+        view.book.transformTarget?.addEventListener('data', (event) => {
+          const { detail } = event as unknown as { detail: { type: unknown; data: unknown } };
+          const data = detail.data;
+          detail.data = Promise.all([detail.type, data]).then(async ([type, value]) => {
+            if (typeof type !== 'string' || !isSanitizedType(type)) return value;
+            const text = value instanceof Blob ? await value.text() : String(value ?? '');
+            return sanitizeDocument(text, type);
+          });
         });
-      });
 
       applyToRenderer();
       const startAt = options?.startAt;
@@ -352,9 +376,15 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
         emitError(e);
         await view.init({ showTextStart: true });
       }
+      const toc = (view.book.toc ?? []).map(toTocItem);
+      if (!pdf) return { toc, layout: view.isFixedLayout ? 'fixed' : 'reflowable', format: 'epub' };
       return {
-        toc: (view.book.toc ?? []).map(toTocItem),
-        layout: view.isFixedLayout ? 'fixed' : 'reflowable',
+        toc,
+        layout: 'fixed',
+        format: 'pdf',
+        pages: view.book.sections?.length ?? 0,
+        ...(view.book.pageLabels && { pageLabels: view.book.pageLabels }),
+        noText: !(await view.book.hasText?.()),
       };
     },
     next: () => view.next(),
@@ -363,6 +393,15 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
       await view.goTo(target);
     },
     goToFraction: (fraction) => view.goToFraction(fraction),
+    zoom() {
+      const scale = opened && view.isFixedLayout ? view.renderer.scale : undefined;
+      return scale ? Math.round(scale * 100) : null;
+    },
+    async goToPage(page) {
+      const count = view.book.sections?.length ?? 0;
+      if (!opened || !count) return;
+      await view.goTo(Math.min(count, Math.max(1, Math.round(page))) - 1);
+    },
     applySettings(partial) {
       settings = { ...settings, ...partial };
       applyToRenderer();
@@ -466,9 +505,30 @@ export async function createReader(container: HTMLElement): Promise<ReaderContro
     destroy() {
       for (const set of Object.values(handlers)) set.clear();
       view.close();
+      view.book?.destroy?.();
       view.remove();
     },
   };
+}
+
+/** Whether `bytes` are a PDF: `%PDF-` in the first KiB, as the core decides. */
+export function isPdf(bytes: Uint8Array): boolean {
+  const head = bytes.subarray(0, 1024);
+  for (let i = 0; i + 5 <= head.length; i++)
+    if (
+      head[i] === 0x25 &&
+      head[i + 1] === 0x50 &&
+      head[i + 2] === 0x44 &&
+      head[i + 3] === 0x46 &&
+      head[i + 4] === 0x2d
+    )
+      return true;
+  return false;
+}
+
+/** foliate-js fixed-layout's `zoom`: a fit, or a scale (1 is the printed size). */
+function zoomAttribute(zoom: PageZoom): string {
+  return typeof zoom === 'number' ? String(zoom / 100) : zoom;
 }
 
 function toTocItem(item: FoliateTocItem): TocItem {

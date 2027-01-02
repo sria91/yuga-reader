@@ -69,8 +69,8 @@ export function CalibreImportDialog({
     >
       <p className="text-sm">
         The books of {where} will take Calibre’s title, authors, series, tags, description,
-        publisher and cover, in place of their details in Yuga, including any you have edited. What
-        Calibre leaves empty is kept.
+        publisher and cover, in place of their details in Yuga Reader, including any you have
+        edited. What Calibre leaves empty is kept.
       </p>
       <p className="text-sm text-stone-600 dark:text-stone-300">
         Calibre’s library isn’t changed. Later changes in Calibre come over when you import again.

@@ -132,6 +132,155 @@ LINKS_CHAPTER = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+def pdf(objects: list[bytes], *, root: int, info: int | None = None) -> bytes:
+    """A PDF from numbered objects (object n is objects[n - 1]), with a classic xref table."""
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for n, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    trailer = b"/Size %d /Root %d 0 R" % (len(objects) + 1, root)
+    if info:
+        trailer += b" /Info %d 0 R" % info
+    out += b"trailer\n<< " + trailer + b" >>\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
+
+
+def pdf_string(text: str) -> bytes:
+    """A literal string; PDFDocEncoding matches Latin-1 for the text used here."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return b"(" + escaped.encode("latin-1") + b")"
+
+
+def pdf_stream(data: bytes, extra: bytes = b"") -> bytes:
+    return b"<< /Length %d%s >>\nstream\n" % (len(data), extra) + data + b"\nendstream"
+
+
+def text_page(lines: list[tuple[int, int, str]]) -> bytes:
+    """Content drawing each (size, y, text) line in Helvetica from the left margin."""
+    ops = [b"BT"]
+    for size, y, text in lines:
+        ops.append(b"/F1 %d Tf 1 0 0 1 72 %d Tm %s Tj" % (size, y, pdf_string(text)))
+    ops.append(b"ET")
+    return b"\n".join(ops)
+
+
+PDF_PAGES = [
+    [
+        (24, 720, "Chapter One"),
+        (12, 680, "The atlas begins at a lighthouse on a grey shore."),
+        (12, 660, "Its keeper draws maps of every ship that passes."),
+        (12, 620, "Go to chapter three"),
+    ],
+    [
+        (24, 720, "Chapter Two"),
+        (12, 680, "A storm scatters the maps across the harbour."),
+        (12, 660, "The keeper gathers them again, one by one."),
+    ],
+    [
+        (24, 720, "Chapter Three"),
+        (12, 680, "Under the last map lies a hidden compass."),
+        (12, 660, "It points home, whichever way it is turned."),
+    ],
+]
+
+
+def write_text_pdf(
+    path: Path,
+    *,
+    title: str,
+    author: str,
+    pages: list[list[tuple[int, int, str]]],
+    outline: bool,
+    link: bool,
+    open_action: bytes | None = None,
+    page_labels: bytes | None = None,
+) -> None:
+    """A text PDF: catalog 1, pages 2, font 3, info 4, then per page a page and its content,
+    then the outline (one entry per page) and the link from page 1 to the last page."""
+    n_pages = len(pages)
+    first_page = 5
+    page_ids = [first_page + 2 * i for i in range(n_pages)]
+    outline_root = first_page + 2 * n_pages
+    link_id = outline_root + 1 + n_pages
+    catalog = b"<< /Type /Catalog /Pages 2 0 R /Lang (en)"
+    if outline:
+        catalog += b" /Outlines %d 0 R /PageMode /UseOutlines" % outline_root
+    if open_action:
+        catalog += b" /OpenAction " + open_action
+    if page_labels:
+        catalog += b" /PageLabels " + page_labels
+    objects = [
+        catalog + b" >>",
+        b"<< /Type /Pages /Count %d /Kids [%s] >>"
+        % (n_pages, b" ".join(b"%d 0 R" % i for i in page_ids)),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        b"<< /Title %s /Author %s /Subject %s /CreationDate (D:20260101000000Z) >>"
+        % (pdf_string(title), pdf_string(author), pdf_string("A three-page synthetic PDF for tests.")),
+    ]
+    for i, lines in enumerate(pages):
+        annots = b" /Annots [%d 0 R]" % link_id if link and i == 0 else b""
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >>"
+            b" /Contents %d 0 R%s >>" % (page_ids[i] + 1, annots)
+        )
+        objects.append(pdf_stream(text_page(lines)))
+    if outline:
+        entries = [outline_root + 1 + i for i in range(n_pages)]
+        objects.append(
+            b"<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count %d >>"
+            % (entries[0], entries[-1], n_pages)
+        )
+        for i, entry in enumerate(entries):
+            siblings = (b" /Prev %d 0 R" % entries[i - 1] if i else b"") + (
+                b" /Next %d 0 R" % entries[i + 1] if i + 1 < n_pages else b""
+            )
+            objects.append(
+                b"<< /Title %s /Parent %d 0 R /Dest [%d 0 R /XYZ 0 792 0]%s >>"
+                % (pdf_string(pages[i][0][2]), outline_root, page_ids[i], siblings)
+            )
+    if link:
+        # Around "Go to chapter three" on page 1.
+        objects.append(
+            b"<< /Type /Annot /Subtype /Link /Rect [70 615 190 635] /Border [0 0 0]"
+            b" /Dest [%d 0 R /XYZ 0 792 0] >>" % page_ids[-1]
+        )
+    path.write_bytes(pdf(objects, root=1, info=4))
+
+
+def write_scanned_pdf(path: Path, *, title: str) -> None:
+    """One page that is a picture only: no text to select, search or read aloud."""
+    width, height = 120, 160
+    rows = b"".join(
+        bytes((200 - y // 2, 190 - y // 2, 170 - y // 2)) * width for y in range(height)
+    )
+    image = zlib.compress(rows, 9)
+    content = b"q 612 0 0 792 0 0 cm /Im1 Do Q"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+        b" /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>",
+        pdf_stream(
+            image,
+            b" /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB"
+            b" /BitsPerComponent 8 /Filter /FlateDecode" % (width, height),
+        ),
+        pdf_stream(content),
+        b"<< /Title %s >>" % pdf_string(title),
+    ]
+    path.write_bytes(pdf(objects, root=1, info=6))
+
+
+def write_expected(path: Path, expected: dict) -> None:
+    path.with_suffix(".expected.json").write_text(json.dumps(expected, indent=2) + "\n")
+    print(f"wrote {path.relative_to(ROOT)}")
+
+
 def main() -> None:
     out = ROOT / "core" / "synthetic-epub3.epub"
     write_epub(
@@ -180,6 +329,74 @@ def main() -> None:
         scripted=False,
         cover_rgb=(40, 120, 60),
         expect="only http, https and mailto links are offered; others do nothing",
+    )
+
+
+    # A PDF book: details in its Info dictionary, an outline, and a link inside it.
+    atlas = ROOT / "core" / "synthetic.pdf"
+    write_text_pdf(
+        atlas,
+        title="The Synthetic Atlas",
+        author="Ada Example; Ben Sample",
+        pages=PDF_PAGES,
+        outline=True,
+        link=True,
+        # Printed as a book is: page 1 is "i", then the text starts at "1".
+        page_labels=b"<< /Nums [0 << /S /r >> 1 << /S /D >>] >>",
+    )
+    write_expected(
+        atlas,
+        {
+            "title": "The Synthetic Atlas",
+            "authors": ["Ada Example", "Ben Sample"],
+            "layout": "fixed",
+            "chapters": 3,
+            "hasCover": False,
+            "source": "packages/test-corpus/scripts/make_synthetic.py",
+            "licence": "Synthetic (CC0)",
+        },
+    )
+
+    # A scanned page: a picture with no text.
+    scanned = ROOT / "hostile" / "scanned.pdf"
+    write_scanned_pdf(scanned, title="A Scanned Page")
+    write_expected(
+        scanned,
+        {
+            "title": "A Scanned Page",
+            "authors": [],
+            "layout": "fixed",
+            "chapters": 1,
+            "hasCover": False,
+            "expect": "opens and turns pages; no text to highlight, search or read aloud",
+            "source": "packages/test-corpus/scripts/make_synthetic.py",
+            "licence": "Synthetic (CC0)",
+        },
+    )
+
+    # JavaScript on opening: it must never run.
+    scripted = ROOT / "hostile" / "javascript.pdf"
+    write_text_pdf(
+        scripted,
+        title="Hostile PDF Script",
+        author="Ada Example",
+        pages=[[(24, 720, "Scripts stay asleep"), (12, 680, "Nothing here should run.")]],
+        outline=False,
+        link=False,
+        open_action=b"<< /S /JavaScript /JS (app.alert\\('pdf script ran'\\); this.print\\(\\);) >>",
+    )
+    write_expected(
+        scripted,
+        {
+            "title": "Hostile PDF Script",
+            "authors": ["Ada Example"],
+            "layout": "fixed",
+            "chapters": 1,
+            "hasCover": False,
+            "expect": "the OpenAction JavaScript never runs",
+            "source": "packages/test-corpus/scripts/make_synthetic.py",
+            "licence": "Synthetic (CC0)",
+        },
     )
 
 

@@ -3,7 +3,7 @@
 //! changes are still reported to `on_change` for any listener.
 //!
 //! The watcher only says that something changed, not what. Only what a scan could notice
-//! counts: EPUB files, and folders made, removed or renamed. Hidden files (such
+//! counts: book files (EPUB or PDF), and folders made, removed or renamed. Hidden files (such
 //! as `.DS_Store`), other files (covers, Calibre's `metadata.opf`), reads, and
 //! changes to attributes are ignored. A burst of events (a folder of books
 //! being copied in) is reported at most once per [`THROTTLE`].
@@ -116,7 +116,7 @@ fn path_matters(path: &Path, kind: &EventKind, since: SystemTime) -> bool {
         // Only a folder made, removed or renamed changes the books in it.
         return !matches!(kind, EventKind::Modify(_)) || made_moved_or_gone;
     }
-    if is_epub(path) {
+    if is_book(path) {
         if attributes_only {
             return false;
         }
@@ -130,9 +130,9 @@ fn path_matters(path: &Path, kind: &EventKind, since: SystemTime) -> bool {
     metadata.is_none() && !attributes_only && !has_file_extension(path)
 }
 
-fn is_epub(path: &Path) -> bool {
+fn is_book(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("epub"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("epub") || e.eq_ignore_ascii_case("pdf"))
 }
 
 /// Whether the name ends like a file's, such as `.jpg` or `.opf`.

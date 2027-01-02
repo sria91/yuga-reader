@@ -81,6 +81,9 @@ const isSyncPath = (path: string) => {
 const notFound = (e: unknown) => e instanceof DOMException && e.name === 'NotFoundError';
 
 const isEpubName = (name: string) => name.length > 5 && name.toLowerCase().endsWith('.epub');
+/** A book the library reads: an EPUB or a PDF. */
+const isBookName = (name: string) =>
+  isEpubName(name) || (name.length > 4 && name.toLowerCase().endsWith('.pdf'));
 const tooLarge = 'Larger than 512 MiB';
 const unpacked = 'An unpacked EPUB folder (as Apple Books keeps them); zip it to read it here';
 
@@ -288,7 +291,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
             if (entry.kind === 'directory') {
               if (isEpubName(entry.name)) listing.skipped.push({ path, reason: unpacked });
               else pending.push([entry, path]);
-            } else if (isEpubName(entry.name)) books.push([path, entry]);
+            } else if (isBookName(entry.name)) books.push([path, entry]);
           }
           // Sizes and dates, a folder at a time: one by one, a large library lists slowly.
           const files = await Promise.all(books.map(([, handle]) => handle.getFile()));
@@ -321,7 +324,7 @@ function handleSource(showDirectoryPicker: DirectoryPicker): LibrarySource {
     async deleteBook(ref) {
       const parts = checkedRef(ref);
       const name = parts.at(-1)!;
-      if (parts.some((p) => p.startsWith('.')) || !/\.epub$/i.test(name)) {
+      if (parts.some((p) => p.startsWith('.')) || !isBookName(name)) {
         throw new Error(`Not a book in the library folder: \`${ref}\``);
       }
       let dir = await granted();
@@ -439,7 +442,7 @@ function inputSource(): LibrarySource {
               }
               continue;
             }
-            if (parts.some((p) => p.startsWith('.')) || !isEpubName(parts.at(-1) ?? '')) continue;
+            if (parts.some((p) => p.startsWith('.')) || !isBookName(parts.at(-1) ?? '')) continue;
             const path = parts.join('/');
             // A folder named *.epub (an unpacked book) shows up as its files.
             const bundle = parts.slice(0, -1).findIndex(isEpubName);

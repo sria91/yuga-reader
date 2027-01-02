@@ -42,7 +42,7 @@ pub async fn library_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = app
             .state::<LibraryFolder<Wry>>()
-            .read(&file_ref)
+            .read_for_scan(&file_ref)
             .map_err(|e| CommandError::Invalid(e.to_string()))?;
         inspect(&bytes)
     })
@@ -50,10 +50,24 @@ pub async fn library_inspect(
     .map_err(|e| CommandError::Invalid(e.to_string()))?
 }
 
+/// `invoke('library_cancel_scan_reads')`: the scan was stopped, so the books
+/// it is still waiting for (a cloud drive downloading them) are given up.
+#[tauri::command]
+pub async fn library_cancel_scan_reads(app: AppHandle<Wry>) -> CommandResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<LibraryFolder<Wry>>()
+            .cancel_scan_reads()
+            .map_err(|e| CommandError::Invalid(e.to_string()))
+    })
+    .await
+    .map_err(|e| CommandError::Invalid(e.to_string()))?
+}
+
 fn inspect(bytes: &[u8]) -> CommandResult<SourceInspection> {
-    let mut epub = yuga_core::Epub::open(bytes)?;
-    // A broken cover never keeps a book out of the library.
-    let cover = epub
+    let mut book = yuga_core::Book::open(bytes)?;
+    // A broken cover never keeps a book out of the library. A PDF has none
+    // here: the app renders its first page.
+    let cover = book
         .cover()
         .ok()
         .flatten()
@@ -69,7 +83,7 @@ fn inspect(bytes: &[u8]) -> CommandResult<SourceInspection> {
         });
     Ok(SourceInspection {
         content_hash: yuga_core::content_hash(bytes),
-        metadata: epub.into_metadata(),
+        metadata: book.into_metadata(),
         cover,
     })
 }
@@ -97,7 +111,23 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_is_not_an_epub() {
+    fn inspects_a_pdf_without_a_cover() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packages/test-corpus/core/synthetic.pdf"
+        ))
+        .unwrap();
+        let inspection = inspect(&bytes).unwrap();
+        assert_eq!(inspection.metadata.format, yuga_core::BookFormat::Pdf);
+        assert_eq!(
+            inspection.metadata.title.as_deref(),
+            Some("The Synthetic Atlas")
+        );
+        assert!(inspection.cover.is_none());
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_book() {
         assert!(matches!(inspect(b"not a book"), Err(CommandError::Epub(_))));
     }
 }

@@ -12,6 +12,8 @@ export interface FoliateLocation {
   tocItem?: { label?: string; href?: string } | null;
   /** What is on screen. */
   range?: Range | null;
+  /** The section (a PDF's page) shown, from 0, of how many. */
+  section?: { current: number; total: number };
 }
 
 /** An annotation as foliate-js keys it: by its CFI. */
@@ -31,9 +33,19 @@ export interface FoliateBook {
   metadata?: { title?: unknown; language?: string };
   rendition?: { layout?: string };
   transformTarget?: EventTarget;
+  sections?: unknown[];
+  /** PDFs (src/pdf.ts): redraws pages in these colours, or as printed (null). */
+  setPageColors?(colors: { background: string; foreground: string } | null): void;
+  /** PDFs: the pages' printed numbers, if not counted from 1. */
+  pageLabels?: string[] | null;
+  /** PDFs: whether any page has text. */
+  hasText?(): Promise<boolean>;
+  destroy?(): void;
 }
 
 export interface FoliateRenderer extends HTMLElement {
+  /** Fixed layout (patches/0002): the scale pages are drawn at. */
+  scale?: number;
   setStyles?(css: string | [string, string]): void;
   next(): Promise<void>;
   prev(): Promise<void>;
@@ -60,7 +72,8 @@ export interface FoliateView extends HTMLElement {
   renderer: FoliateRenderer;
   lastLocation: FoliateLocation | null;
   isFixedLayout: boolean;
-  open(book: File | Blob): Promise<void>;
+  /** A file to parse, or a book already made (a PDF, src/pdf.ts). */
+  open(book: File | Blob | object): Promise<void>;
   init(options: { lastLocation?: string; showTextStart?: boolean }): Promise<void>;
   goTo(target: string | number): Promise<unknown>;
   goToFraction(fraction: number): Promise<void>;

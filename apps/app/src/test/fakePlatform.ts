@@ -9,6 +9,7 @@ import type {
 import { isValidStoragePath } from '../platform/types.ts';
 
 export const emptyMetadata: BookMetadata = {
+  format: 'epub',
   epubVersion: '3.0',
   identifier: null,
   title: null,
@@ -29,7 +30,7 @@ export const fakeThumbnail = (image: Uint8Array) =>
 
 /**
  * Fake core: a "book" is its UTF-8 bytes. `inspect` looks the text up in
- * `books` (unknown text = not an EPUB); the content hash is the text itself.
+ * `books` (unknown text = not a book); the content hash is the text itself.
  * `thumbnail` decodes anything except images starting with `<` (as SVG would).
  */
 export function fakeCore(
@@ -167,7 +168,8 @@ export function memorySource() {
     async deleteBook(ref: string) {
       if (state.permission !== 'granted') throw new Error('No access to the folder');
       if (state.deleteError) throw new Error(state.deleteError);
-      if (!/\.epub$/i.test(ref)) throw new Error(`Not a book in the library folder: \`${ref}\``);
+      if (!/\.(epub|pdf)$/i.test(ref))
+        throw new Error(`Not a book in the library folder: \`${ref}\``);
       files.delete(ref);
       state.deleted.push(ref);
     },

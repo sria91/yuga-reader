@@ -106,6 +106,7 @@ export function createTauriAdapter(): PlatformAdapter {
         cover: cover && { bytes: new Uint8Array(cover.bytes), thumbnail: cover.thumbnail },
       };
     },
+    cancelInspections: () => invoke<void>('library_cancel_scan_reads'),
     watch(onChange, onSync) {
       const changed = new Channel<'books' | 'sync'>();
       changed.onmessage = (what) => (what === 'sync' ? onSync?.() : onChange());

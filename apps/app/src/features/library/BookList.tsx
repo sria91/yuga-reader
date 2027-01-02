@@ -1,7 +1,7 @@
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { BookSummary } from '../../library/library.ts';
-import { BookCover } from './BookCover.tsx';
+import { BookCover, FormatMark } from './BookCover.tsx';
 
 /** Each row: a 40 × 60 px cover and its padding. */
 const ROW = 76;
@@ -152,6 +152,7 @@ function BookRow({
         </span>
         <span className="min-w-0">
           <span id={titleId} className="line-clamp-1 text-sm font-medium">
+            {book.format === 'pdf' && <FormatMark className="me-1.5 align-[1px]" />}
             {book.title}
           </span>
           {book.authors && (

@@ -69,6 +69,7 @@ pub fn run() {
             core_cmds::core_extract_cover,
             core_cmds::core_thumbnail,
             scan::library_inspect,
+            scan::library_cancel_scan_reads,
             db::db_select,
             db::db_execute,
             db::db_batch,

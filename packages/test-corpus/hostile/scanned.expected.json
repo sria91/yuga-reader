@@ -1,0 +1,10 @@
+{
+  "title": "A Scanned Page",
+  "authors": [],
+  "layout": "fixed",
+  "chapters": 1,
+  "hasCover": false,
+  "expect": "opens and turns pages; no text to highlight, search or read aloud",
+  "source": "packages/test-corpus/scripts/make_synthetic.py",
+  "licence": "Synthetic (CC0)"
+}

@@ -24,6 +24,18 @@ export const SETTING_LIMITS = {
   speechRate: { min: 0.5, max: 2, step: 0.25 },
 } as const;
 
+/** A fixed-layout page's zoom: fitted to the screen, or a percentage of its printed size. */
+export type PageZoom = 'fit-page' | 'fit-width' | number;
+export const PAGE_ZOOM_LIMITS = { min: 50, max: 400, step: 25 } as const;
+
+/** The zoom after `pageZoom` one step in (1) or out (-1), from `fitted` (the fitted zoom, in percent). */
+export function stepZoom(pageZoom: PageZoom, step: 1 | -1, fitted = 100): number {
+  const { min, max, step: by } = PAGE_ZOOM_LIMITS;
+  const from = typeof pageZoom === 'number' ? pageZoom : fitted;
+  const next = step === 1 ? Math.floor(from / by) * by + by : Math.ceil(from / by) * by - by;
+  return Math.min(max, Math.max(min, next));
+}
+
 export interface ReaderSettings {
   flow: Flow;
   theme: Theme;
@@ -35,6 +47,14 @@ export interface ReaderSettings {
   marginPct: number;
   /** Reading aloud: 1 is the voice's normal speed. */
   speechRate: number;
+  /** Fixed-layout books (PDFs, comics): how big a page is drawn. */
+  pageZoom: PageZoom;
+  /**
+   * PDFs: show pages in the theme's colours when it is dark or sepia, dark
+   * ink as its text and paper as its background, pictures too. Off, pages
+   * stay as printed.
+   */
+  darkenPages: boolean;
 }
 
 export const defaultReaderSettings: ReaderSettings = {
@@ -45,6 +65,8 @@ export const defaultReaderSettings: ReaderSettings = {
   lineHeight: 1.5,
   marginPct: 6,
   speechRate: 1,
+  pageZoom: 'fit-page',
+  darkenPages: false,
 };
 
 /**
@@ -52,6 +74,13 @@ export const defaultReaderSettings: ReaderSettings = {
  * missing values fall back to the defaults, and numbers are clamped and
  * rounded to their step. Settings come from storage and may be old or edited.
  */
+function zoom(x: unknown): PageZoom {
+  if (x === 'fit-page' || x === 'fit-width') return x;
+  if (typeof x !== 'number' || !Number.isFinite(x)) return defaultReaderSettings.pageZoom;
+  const { min, max, step } = PAGE_ZOOM_LIMITS;
+  return Math.round(Math.min(max, Math.max(min, x)) / step) * step;
+}
+
 export function normalizeSettings(value: unknown): ReaderSettings {
   const v = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
   const pick = <T extends string>(allowed: readonly T[], x: unknown, fallback: T): T =>
@@ -71,6 +100,9 @@ export function normalizeSettings(value: unknown): ReaderSettings {
     lineHeight: num('lineHeight'),
     marginPct: num('marginPct'),
     speechRate: num('speechRate'),
+    pageZoom: zoom(v.pageZoom),
+    darkenPages:
+      typeof v.darkenPages === 'boolean' ? v.darkenPages : defaultReaderSettings.darkenPages,
   };
 }
 
@@ -88,6 +120,8 @@ export interface RelocateEvent {
   tocItem?: Pick<TocItem, 'label' | 'href'>;
   /** How the page begins, up to 120 characters: a bookmark's label. */
   text?: string;
+  /** PDFs: the page shown, from 1. */
+  page?: number;
 }
 
 export interface ReaderEvents {
@@ -114,17 +148,35 @@ export interface ReaderEvents {
   'annotation-moved': (id: string, cfi: Cfi) => void;
 }
 
+export type BookFormat = 'epub' | 'pdf';
+
+export interface OpenedBook {
+  toc: TocItem[];
+  layout: 'reflowable' | 'fixed';
+  format: BookFormat;
+  /** PDFs: the number of pages. */
+  pages?: number;
+  /**
+   * PDFs: each page's printed number, as the PDF names them ("xii", "1"),
+   * when they differ from counting pages from 1 (see `pageName`).
+   */
+  pageLabels?: string[];
+  /** PDFs: true when no page has text (a scan), so nothing can be selected, searched or read aloud. */
+  noText?: boolean;
+}
+
 export interface ReaderController {
   /** Opens at `startAt`, or at the start of the main text. Falls back to the start if `startAt` is invalid. */
-  open(
-    book: ArrayBuffer | Uint8Array,
-    options?: { startAt?: Cfi },
-  ): Promise<{ toc: TocItem[]; layout: 'reflowable' | 'fixed' }>;
+  open(book: ArrayBuffer | Uint8Array, options?: { startAt?: Cfi }): Promise<OpenedBook>;
   next(): Promise<void>;
   prev(): Promise<void>;
   /** A CFI or a TOC href. */
   goTo(target: Cfi | string): Promise<void>;
   goToFraction(fraction: number): Promise<void>;
+  /** PDFs: shows page `page`, from 1 (clamped to the book). */
+  goToPage(page: number): Promise<void>;
+  /** Fixed-layout books: the zoom shown, as a percentage of the printed size. */
+  zoom(): number | null;
   applySettings(settings: Partial<ReaderSettings>): void;
   /** The book's highlights, replacing any shown before; drawn as their chapters load. */
   setAnnotations(annotations: ReaderAnnotation[]): void;
@@ -174,7 +226,16 @@ export {
   type ReaderAnnotation,
   type TextSelection,
 } from './annotations.ts';
-export { createReader } from './reader.ts';
+export { createReader, isPdf } from './reader.ts';
+
+/**
+ * A PDF's first page, as a JPEG at most `maxHeight` pixels high: its cover.
+ * pdf.js loads only when this is first called.
+ */
+export async function renderPdfCover(bytes: Uint8Array, maxHeight?: number): Promise<Blob> {
+  const { renderPdfCover } = await import('./pdf.ts');
+  return renderPdfCover(bytes, maxHeight);
+}
 export {
   parseSsml,
   SPEECH_COLOUR,
@@ -189,5 +250,6 @@ export {
   type SearchUpdate,
 } from './search.ts';
 export { safeExternalUrl } from './links.ts';
+export { findPage, pageName } from './pages.ts';
 export { BOOK_CSP, sanitizeDocument } from './sanitize.ts';
 export { THEMES } from './styles.ts';

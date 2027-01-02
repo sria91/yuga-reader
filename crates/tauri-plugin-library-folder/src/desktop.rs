@@ -104,6 +104,16 @@ impl<R: Runtime> LibraryFolder<R> {
         walk::read_book(&self.root()?, file_ref)
     }
 
+    /// As `read`: a file on disk never waits on a drive, so there is nothing to give up.
+    pub fn read_for_scan(&self, file_ref: &str) -> Result<Vec<u8>> {
+        self.read(file_ref)
+    }
+
+    /// Nothing to give up on the desktop: reads don't wait on a drive.
+    pub fn cancel_scan_reads(&self) -> Result<()> {
+        Ok(())
+    }
+
     pub fn delete_book(&self, file_ref: &str) -> Result<()> {
         walk::delete_book(&self.root()?, file_ref)
     }

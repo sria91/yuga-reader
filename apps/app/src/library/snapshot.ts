@@ -28,7 +28,9 @@ export interface LibrarySnapshot {
 /** A snapshot from a newer Yuga than this one: its rows may not fit this one's tables. */
 export class NewerLibraryError extends Error {
   constructor() {
-    super('This library was saved by a newer version of Yuga Reader. Update Yuga to open it.');
+    super(
+      'This library was saved by a newer version of Yuga Reader. Update Yuga Reader to open it.',
+    );
     this.name = 'NewerLibraryError';
   }
 }

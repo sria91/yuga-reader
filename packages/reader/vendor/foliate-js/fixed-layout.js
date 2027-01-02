@@ -94,7 +94,7 @@ export class FixedLayout extends HTMLElement {
                 this.dispatchEvent(new CustomEvent('load', { detail: { doc, index } }))
                 const { width, height } = getViewport(doc, this.defaultViewport)
                 resolve({
-                    element, iframe,
+                    element, iframe, index,
                     width: parseFloat(width),
                     height: parseFloat(height),
                     onZoom,
@@ -131,11 +131,20 @@ export class FixedLayout extends HTMLElement {
                             left.height ?? blankHeight,
                             right.height ?? blankHeight)))
             ) || 1
+        // Yuga Reader patch (patches/0002): the scale drawn, for zooming from a fit.
+        this.scale = scale
 
         const transform = frame => {
             let { element, iframe, width, height, blank, onZoom } = frame
             if (!iframe) return
-            if (onZoom) onZoom({ doc: frame.iframe.contentDocument, scale })
+            // Yuga Reader patch (patches/0002): a page drawn at its zoom (a PDF's) gets its
+            // overlay once drawn the first time, and redraws it after each zoom.
+            if (onZoom) {
+                const drawn = Promise.resolve(onZoom({ doc: frame.iframe.contentDocument, scale }))
+                    .catch(e => console.error(e))
+                if (!frame.rendered) frame.rendered = drawn.then(() => this.#attachOverlayer(frame))
+                else drawn.then(() => frame.overlayer?.redraw())
+            } else frame.rendered ??= Promise.resolve(this.#attachOverlayer(frame))
             const iframeScale = onZoom ? scale : 1
             Object.assign(iframe.style, {
                 width: `${width * iframeScale}px`,
@@ -151,7 +160,9 @@ export class FixedLayout extends HTMLElement {
                 display: 'block',
                 flexShrink: '0',
                 marginBlock: 'auto',
+                position: 'relative',
             })
+            this.#fitOverlayer(frame)
             if (portrait && frame !== target) {
                 element.style.display = 'none'
             }
@@ -162,6 +173,27 @@ export class FixedLayout extends HTMLElement {
             transform(left)
             transform(right)
         }
+    }
+    // Yuga Reader patch (patches/0002): highlights, search marks and the spoken
+    // sentence, over each page as the paginator has them over its view.
+    #attachOverlayer(frame) {
+        const doc = frame.iframe?.contentDocument
+        if (frame.blank || !doc || frame.overlayer) return
+        this.dispatchEvent(new CustomEvent('create-overlayer', {
+            detail: {
+                doc, index: frame.index,
+                attach: overlayer => {
+                    frame.overlayer = overlayer
+                    frame.element.append(overlayer.element)
+                    this.#fitOverlayer(frame)
+                },
+            },
+        }))
+    }
+    #fitOverlayer({ iframe, overlayer }) {
+        if (!overlayer) return
+        const { width, height, transform } = iframe.style
+        Object.assign(overlayer.element.style, { width, height, transform, transformOrigin: 'top left' })
     }
     async #showSpread({ left, right, center, side }) {
         this.#root.replaceChildren()
@@ -283,6 +315,8 @@ export class FixedLayout extends HTMLElement {
             const right = { index: indexR, src: srcR }
             await this.#showSpread({ left, right, side })
         }
+        // Yuga Reader patch (patches/0002): shown once drawn, so its text is there.
+        await Promise.all([this.#center, this.#left, this.#right].map(f => f?.rendered))
         this.#reportLocation(reason)
     }
     async select(target) {
@@ -305,11 +339,29 @@ export class FixedLayout extends HTMLElement {
         const s = this.rtl ? this.#goRight() : this.#goLeft()
         if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
     }
+    // Yuga Reader patch (patches/0002): each page's index and overlay, the one shown first.
     getContents() {
-        return Array.from(this.#root.querySelectorAll('iframe'), frame => ({
-            doc: frame.contentDocument,
-            // TODO: index, overlayer
-        }))
+        const frames = this.#center ? [this.#center]
+            : this.#side === 'left' ? [this.#left, this.#right] : [this.#right, this.#left]
+        return frames
+            .filter(frame => frame && !frame.blank && frame.iframe?.contentDocument)
+            .map(({ index, iframe, overlayer }) => ({ index, doc: iframe.contentDocument, overlayer }))
+    }
+    // Yuga Reader patch (patches/0002): what the paginator offers for reading aloud.
+    // A page is a section; a range is on a page shown, or on its other side.
+    async nextSection() {
+        return this.goToSpread(this.#index + 1, this.rtl ? 'right' : 'left', 'page')
+    }
+    async prevSection() {
+        return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
+    }
+    async scrollToAnchor(anchor) {
+        const doc = anchor?.startContainer?.ownerDocument
+        const frame = [this.#left, this.#right].find(f => f?.iframe?.contentDocument === doc)
+        if (!frame || frame.element.style.display !== 'none') return
+        this.#side = frame === this.#left ? 'left' : 'right'
+        this.#render()
+        this.#reportLocation('page')
     }
     destroy() {
         this.#observer.unobserve(this)

@@ -1,6 +1,7 @@
 import { defaultReaderSettings } from '@yuga/reader';
 import { describe, expect, it, vi } from 'vitest';
 import { calibreBook, createFakeLibraryPlatform, fakeThumbnail } from '../test/fakePlatform.ts';
+import { drawPdfCoversLater, onPdfCover } from './pdfCovers.ts';
 import { NOT_DOWNLOADED, type CalibreBook } from '../platform/types.ts';
 import {
   authorSortName,
@@ -448,6 +449,141 @@ describe('library scan', () => {
   });
 });
 
+describe('PDF books', () => {
+  const PDF_BOOKS = {
+    ...BOOKS,
+    atlasPdf: {
+      format: 'pdf' as const,
+      epubVersion: null,
+      layout: 'fixed' as const,
+      title: 'Emma',
+      authors: [{ name: 'Jane Austen', sortName: null, role: 'aut' }],
+      spineLen: 120,
+    },
+    bareScan: { format: 'pdf' as const, epubVersion: null, layout: 'fixed' as const },
+  };
+  const formats = async (platform: Awaited<ReturnType<typeof createFakeLibraryPlatform>>) =>
+    Object.fromEntries(
+      (
+        await platform.db.select<{ file_path: string; format: string; layout: string }>(
+          'SELECT file_path, format, layout FROM books',
+        )
+      ).map((r) => [r.file_path, `${r.format} ${r.layout}`]),
+    );
+
+  it('adds an EPUB and a PDF of one work as two books, each marked with its format', async () => {
+    const platform = await createFakeLibraryPlatform(PDF_BOOKS, {
+      'Austen/Emma.epub': 'emma',
+      'Austen/Emma.pdf': 'atlasPdf',
+    });
+    const library = createLibrary(platform);
+    expect(await library.scan()).toMatchObject({ added: 2, duplicates: [], failed: [] });
+    expect(await formats(platform)).toEqual({
+      'Austen/Emma.epub': 'epub reflowable',
+      'Austen/Emma.pdf': 'pdf fixed',
+    });
+    const all = await library.listBooks();
+    expect(all.map((b) => `${b.title} ${b.format}`).sort()).toEqual(['Emma epub', 'Emma pdf']);
+    // Not copies of one another: only books of the same format are.
+    expect(await library.listBooks({ status: 'duplicates' })).toEqual([]);
+    expect((await library.listBooks({ format: 'pdf' })).map((b) => b.format)).toEqual(['pdf']);
+    expect((await library.listBooks({ format: 'epub' })).map((b) => b.format)).toEqual(['epub']);
+  });
+
+  it('names a PDF without a title after its file', async () => {
+    const platform = await createFakeLibraryPlatform(PDF_BOOKS, {
+      'Scans/Tax_Return.PDF': 'bareScan',
+    });
+    const library = createLibrary(platform);
+    await library.scan();
+    expect(await titles(library)).toEqual(['Tax Return']);
+  });
+
+  it('adds both files of a Calibre book in two formats, without reading either', async () => {
+    const EPUB = 'Jane Austen/Emma (1)/Emma - Jane Austen.epub';
+    const PDF = 'Jane Austen/Emma (1)/Emma - Jane Austen.pdf';
+    const platform = await createFakeLibraryPlatform(PDF_BOOKS, {
+      [EPUB]: 'emma',
+      [PDF]: 'atlasPdf',
+    });
+    platform.source.calibreLibrary = {
+      libraries: [''],
+      books: [
+        calibreBook(EPUB, { key: 'uuid-emma', title: 'Emma' }),
+        calibreBook(PDF, { key: 'uuid-emma:pdf', title: 'Emma' }),
+      ],
+    };
+    const library = createLibrary(platform);
+    expect(await library.scan()).toMatchObject({ added: 2, duplicates: [], failed: [] });
+    expect(platform.source.reads).toEqual([]);
+    expect(await formats(platform)).toEqual({ [EPUB]: 'epub reflowable', [PDF]: 'pdf fixed' });
+  });
+
+  it('draws a PDF’s first page as its cover, once, leaving one it can’t draw', async () => {
+    const platform = await createFakeLibraryPlatform(
+      { ...PDF_BOOKS, brokenPdf: { ...PDF_BOOKS.bareScan, title: 'Broken' } },
+      { 'Emma.epub': 'emma', 'Emma.pdf': 'atlasPdf', 'Broken.pdf': 'brokenPdf' },
+    );
+    const library = createLibrary(platform);
+    await library.scan();
+    const before = await platform.db.select<{ file_path: string; updated_at: string }>(
+      'SELECT file_path, updated_at FROM books ORDER BY file_path',
+    );
+    const drawn: string[] = [];
+    const draw = async (bytes: Uint8Array) => {
+      const text = new TextDecoder().decode(bytes);
+      drawn.push(text);
+      if (text === 'brokenPdf') throw new Error('Invalid PDF structure');
+      return new Blob([`page 1 of ${text}`]);
+    };
+    const shown = vi.fn();
+    const stop = onPdfCover(platform, shown);
+    await drawPdfCoversLater(platform, library, draw);
+    stop();
+    // Only the PDFs, the EPUB's own cover kept.
+    expect(drawn.sort()).toEqual(['atlasPdf', 'brokenPdf']);
+    expect(shown).toHaveBeenCalledTimes(1);
+    const covers = Object.fromEntries(
+      (
+        await platform.db.select<{ file_path: string; cover_path: string | null }>(
+          'SELECT file_path, cover_path FROM books',
+        )
+      ).map((r) => [r.file_path, r.cover_path]),
+    );
+    expect(covers['Broken.pdf']).toBeNull();
+    expect(covers['Emma.pdf']).toMatch(/^covers\/.+\.jpg$/);
+    expect(platform.storage.files.get(covers['Emma.pdf']!)).toEqual(
+      fakeThumbnail(new TextEncoder().encode('page 1 of atlasPdf')),
+    );
+    // Not an edit: when the books changed stays.
+    expect(
+      await platform.db.select('SELECT file_path, updated_at FROM books ORDER BY file_path'),
+    ).toEqual(before);
+
+    // Each tried once this session: the broken one isn't drawn again and again.
+    await drawPdfCoversLater(platform, library, draw);
+    expect(drawn).toHaveLength(2);
+  });
+
+  it('keeps a cover set while a PDF’s first page was being drawn', async () => {
+    const platform = await createFakeLibraryPlatform(PDF_BOOKS, { 'Emma.pdf': 'atlasPdf' });
+    const library = createLibrary(platform);
+    await library.scan();
+    const [book] = await library.listBooks();
+    await drawPdfCoversLater(platform, library, async () => {
+      await library.replaceCover(book!.id, new TextEncoder().encode('chosen'));
+      return new Blob(['page 1']);
+    });
+    const [after] = await library.listBooks();
+    expect(platform.storage.files.get(after!.coverPath!)).toEqual(
+      fakeThumbnail(new TextEncoder().encode('chosen')),
+    );
+    expect([...platform.storage.files.keys()].filter((k) => k.startsWith('covers/'))).toEqual([
+      after!.coverPath,
+    ]);
+  });
+});
+
 describe('library', () => {
   it('lists books newest first with primary authors and covers', async () => {
     const { library } = await scanned({ 'a.epub': 'pride', 'b.epub': 'emma' });
@@ -738,21 +874,26 @@ describe('listing books', () => {
       status: 'reading',
       collection: null,
       layout: 'list',
+      format: null,
     });
     expect(await library.getLibraryView()).toEqual({
       sort: 'author',
       status: 'reading',
       collection: null,
       layout: 'list',
+      format: null,
     });
+    await library.saveLibraryView({ ...defaultLibraryView, format: 'pdf' });
+    expect((await library.getLibraryView()).format).toBe('pdf');
     await platform.db.execute(
-      `UPDATE settings SET value_json = '{"sort":"price","status":"reading","layout":"table"}' WHERE key = 'library-view'`,
+      `UPDATE settings SET value_json = '{"sort":"price","status":"reading","layout":"table","format":"mobi"}' WHERE key = 'library-view'`,
     );
     expect(await library.getLibraryView()).toEqual({
       sort: 'added',
       status: 'reading',
       collection: null,
       layout: 'grid',
+      format: null,
     });
   });
 });
@@ -1377,6 +1518,61 @@ describe('stopping', () => {
 
     expect(await library.scan()).toMatchObject({ added: 1, removed: 1 });
     expect((await library.scan()).stopped).toBeUndefined();
+  });
+
+  it('stops while a cloud drive is still listing the folder, changing nothing', async () => {
+    const { platform, library } = await scanned({ 'a.epub': 'pride' });
+    // A listing that never ends, as on a slow cloud drive.
+    platform.source.list = () => new Promise(() => {});
+    const controller = new AbortController();
+    const scan = library.scan(undefined, controller.signal);
+    controller.abort();
+    expect(await scan).toMatchObject({ added: 0, removed: 0, stopped: true });
+    expect((await library.listBooks()).map((b) => b.title)).toEqual(['Pride and Prejudice']);
+  });
+
+  it('gives up the books a stopped scan is still waiting for from the drive', async () => {
+    const platform = await createFakeLibraryPlatform(BOOKS, {
+      'a.epub': 'pride',
+      'b.epub': 'emma',
+    });
+    const cancelled = vi.fn(async () => {});
+    const controller = new AbortController();
+    Object.assign(platform.source, {
+      // Downloads that never end, as a large book on a slow drive.
+      inspect: () => {
+        controller.abort();
+        return new Promise(() => {});
+      },
+      cancelInspections: cancelled,
+    });
+    const library = createLibrary(platform);
+    expect(await library.scan(undefined, controller.signal)).toMatchObject({
+      added: 0,
+      stopped: true,
+    });
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    // A scan that isn't stopped gives nothing up.
+    cancelled.mockClear();
+    Object.assign(platform.source, { inspect: undefined });
+    await library.scan();
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+
+  it('stops while Calibre’s details are still coming from a cloud drive', async () => {
+    const platform = await createFakeLibraryPlatform(BOOKS, { 'a.epub': 'pride' });
+    platform.source.calibreLibrary = { libraries: [''], books: [] };
+    const controller = new AbortController();
+    platform.source.calibre!.books = () => {
+      controller.abort();
+      return new Promise(() => {});
+    };
+    const library = createLibrary(platform);
+    expect(await library.scan(undefined, controller.signal)).toMatchObject({
+      added: 0,
+      stopped: true,
+    });
+    expect(platform.source.reads).toEqual([]);
   });
 
   it('stops an import between covers, keeping the details and covers done', async () => {
